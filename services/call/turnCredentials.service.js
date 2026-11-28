@@ -1,14 +1,21 @@
 import crypto from "crypto";
+import logger from "../../config/logger.js";
+
+const turnLogger = logger.child({ component: "voice-call-turn" });
 
 const DEFAULT_STUN_URLS = [
   "stun:stun.l.google.com:19302",
   "stun:stun1.l.google.com:19302",
+  "stun:stun2.l.google.com:19302",
+  "stun:stun.cloudflare.com:3478",
 ];
 
 let meteredCache = {
   iceServers: null,
   expiresAt: 0,
 };
+
+let warnedNoTurnInProd = false;
 
 function parseCsvUrls(raw, fallback = []) {
   if (!raw || typeof raw !== "string") return fallback;
@@ -19,9 +26,49 @@ function parseCsvUrls(raw, fallback = []) {
   return parsed.length > 0 ? parsed : fallback;
 }
 
+function filterValidIceUrls(urls, allowedPrefixes) {
+  return urls.filter((url) => {
+    if (typeof url !== "string") return false;
+    const normalized = url.trim().toLowerCase();
+    return allowedPrefixes.some((prefix) => normalized.startsWith(prefix));
+  });
+}
+
+function classifyRelayCapabilities(iceServers) {
+  let hasTurn = false;
+  let hasTcpTurn = false;
+  let hasTlsTurn = false;
+
+  for (const server of iceServers) {
+    const rawUrls = Array.isArray(server?.urls)
+      ? server.urls
+      : typeof server?.urls === "string"
+        ? [server.urls]
+        : [];
+    for (const rawUrl of rawUrls) {
+      const url = String(rawUrl || "").trim().toLowerCase();
+      if (url.startsWith("turns:")) {
+        hasTurn = true;
+        hasTlsTurn = true;
+        hasTcpTurn = true;
+      } else if (url.startsWith("turn:")) {
+        hasTurn = true;
+        if (url.includes("transport=tcp")) {
+          hasTcpTurn = true;
+        }
+      }
+    }
+  }
+
+  return { hasTurn, hasTcpTurn, hasTlsTurn };
+}
+
 function generateCoturnEphemeralCredentials(actorId, ttlSeconds) {
   const secret = String(process.env.TURN_SHARED_SECRET || "").trim();
-  const urls = parseCsvUrls(process.env.TURN_URLS);
+  const urls = filterValidIceUrls(parseCsvUrls(process.env.TURN_URLS), [
+    "turn:",
+    "turns:",
+  ]);
   if (!secret || urls.length === 0) return null;
 
   const expiry = Math.floor(Date.now() / 1000) + ttlSeconds;
@@ -70,13 +117,25 @@ async function fetchMeteredTurnCredentials() {
     if (!Array.isArray(servers) || servers.length === 0) {
       return null;
     }
+    const sanitized = servers.filter(
+      (entry) =>
+        entry &&
+        (typeof entry.urls === "string" ||
+          (Array.isArray(entry.urls) && entry.urls.length > 0))
+    );
+    if (sanitized.length === 0) {
+      return null;
+    }
     meteredCache = {
-      iceServers: servers,
+      iceServers: sanitized,
       expiresAt: now + 5 * 60 * 1000, // Cache for 5 minutes
     };
-    return servers;
+    return sanitized;
   } catch (err) {
-    console.warn("[TURN] Failed to fetch Metered TURN credentials:", err.message);
+    turnLogger.warn(
+      { err: err?.message },
+      "Failed to fetch Metered TURN credentials"
+    );
     return null;
   } finally {
     clearTimeout(timeout);
@@ -84,7 +143,10 @@ async function fetchMeteredTurnCredentials() {
 }
 
 function getStaticTurnCredentials() {
-  const urls = parseCsvUrls(process.env.TURN_URLS);
+  const urls = filterValidIceUrls(parseCsvUrls(process.env.TURN_URLS), [
+    "turn:",
+    "turns:",
+  ]);
   const username = String(process.env.TURN_USERNAME || "").trim();
   const credential = String(process.env.TURN_CREDENTIAL || "").trim();
   if (urls.length === 0 || !username || !credential) return null;
@@ -100,41 +162,62 @@ function getStaticTurnCredentials() {
 
 /**
  * Returns short-lived ICE server configuration (STUN + TURN) for an authenticated caller/callee.
- * Never hardcodes TURN secrets in frontend bundles.
+ * Never hardcodes TURN secrets in frontend bundles or logs sensitive credentials.
  */
 export async function getIceServersForActor(actorId) {
   const ttlSeconds = Math.max(
     120,
-    Math.min(3600, Number(process.env.TURN_TTL_SECONDS) || 600)
+    Math.min(3600, Number(process.env.TURN_TTL_SECONDS) || 1800)
   );
-  const stunUrls = parseCsvUrls(process.env.STUN_URLS, DEFAULT_STUN_URLS);
-  const iceServers = [{ urls: stunUrls }];
-  let hasTurn = false;
+  const rawStunUrls = parseCsvUrls(process.env.STUN_URLS, DEFAULT_STUN_URLS);
+  const stunUrls = filterValidIceUrls(rawStunUrls, ["stun:", "stuns:"]);
+  const iceServers = [{ urls: stunUrls.length > 0 ? stunUrls : DEFAULT_STUN_URLS }];
+  let provider = "stun_only";
 
   // Priority 1: Coturn HMAC ephemeral credentials (recommended self-hosted open-source)
   const coturn = generateCoturnEphemeralCredentials(actorId, ttlSeconds);
   if (coturn) {
     iceServers.push(...coturn);
-    hasTurn = true;
+    provider = "coturn";
   } else {
-    // Priority 2: Metered.ca managed free/paid TURN API
+    // Priority 2: Metered.ca managed TURN API
     const metered = await fetchMeteredTurnCredentials();
     if (metered) {
       iceServers.push(...metered);
-      hasTurn = true;
+      provider = "metered";
     } else {
       // Priority 3: Static TURN credentials via server env vars
       const staticTurn = getStaticTurnCredentials();
       if (staticTurn) {
         iceServers.push(...staticTurn);
-        hasTurn = true;
+        provider = "static";
       }
     }
   }
 
+  const { hasTurn, hasTcpTurn, hasTlsTurn } = classifyRelayCapabilities(iceServers);
+
+  if (!hasTurn && process.env.NODE_ENV === "production" && !warnedNoTurnInProd) {
+    warnedNoTurnInProd = true;
+    turnLogger.warn(
+      "No TURN relay servers configured; calls behind restrictive mobile NATs/firewalls may fail to connect"
+    );
+  }
+
+  const configuredPolicy = String(process.env.ICE_TRANSPORT_POLICY || "all")
+    .trim()
+    .toLowerCase();
+  const iceTransportPolicy =
+    hasTurn && configuredPolicy === "relay" ? "relay" : "all";
+
   return {
     iceServers,
     ttlSeconds,
+    expiresAt: new Date(Date.now() + ttlSeconds * 1000).toISOString(),
     hasTurn,
+    hasTcpTurn,
+    hasTlsTurn,
+    provider,
+    iceTransportPolicy,
   };
 }

@@ -1,7 +1,10 @@
 import crypto from "crypto";
 import prisma from "../../config/prisma.js";
+import logger from "../../config/logger.js";
 import { sendIncomingCallFirebasePush } from "../firebasePush.service.js";
 import { emitToUser, emitToSamkaRider } from "../../socket/socketServer.js";
+
+const callLogger = logger.child({ component: "voice-call" });
 
 export const CALL_STATES = Object.freeze({
   IDLE: "idle",
@@ -73,7 +76,11 @@ const MAX_CALL_DURATION_MS = Math.max(
 );
 const DISCONNECT_GRACE_MS = Math.max(
   5000,
-  Number(process.env.CALL_DISCONNECT_GRACE_MS) || 15000
+  Number(process.env.CALL_DISCONNECT_GRACE_MS) || 20000
+);
+const CONNECTED_DISCONNECT_GRACE_MS = Math.max(
+  15000,
+  Number(process.env.CALL_CONNECTED_DISCONNECT_GRACE_MS) || 45000
 );
 
 // Rate limiting: max 6 call initiations per 2 minutes per actor
@@ -194,7 +201,95 @@ export function serializeCallSession(session, viewerRole = null) {
     expiresAt: session.expiresAt ? session.expiresAt.toISOString() : null,
     durationSeconds: session.durationSeconds ?? null,
     createdAt: session.createdAt ? session.createdAt.toISOString() : null,
+    serverNow: new Date().toISOString(),
   };
+}
+
+function sanitizeDiagnosticMetrics(metrics) {
+  if (!metrics || typeof metrics !== "object") return undefined;
+  const safe = {};
+  const numericFields = [
+    "rttMs",
+    "jitterMs",
+    "packetLossPct",
+    "packetsSent",
+    "packetsReceived",
+    "bytesReceived",
+    "iceRestartCount",
+    "recoveryAttempt",
+    "elapsedSeconds",
+  ];
+  for (const key of numericFields) {
+    const val = Number(metrics[key]);
+    if (Number.isFinite(val) && val >= 0) {
+      safe[key] = Math.round(val * 100) / 100;
+    }
+  }
+  const stringFields = [
+    "connectionState",
+    "iceConnectionState",
+    "signalingState",
+    "iceGatheringState",
+    "localCandidateType",
+    "remoteCandidateType",
+    "candidateProtocol",
+    "quality",
+    "networkType",
+    "reason",
+  ];
+  for (const key of stringFields) {
+    if (typeof metrics[key] === "string" && metrics[key].trim()) {
+      safe[key] = metrics[key].trim().slice(0, 64);
+    }
+  }
+  return Object.keys(safe).length > 0 ? safe : undefined;
+}
+
+async function expireSessionIfStale(session) {
+  if (!session || TERMINAL_CALL_STATES.includes(session.status)) {
+    return { expired: false, session };
+  }
+  const nowMs = Date.now();
+  if (
+    session.status === CALL_STATES.RINGING &&
+    session.expiresAt &&
+    session.expiresAt.getTime() <= nowMs
+  ) {
+    const terminated = await markSessionTerminal(
+      session,
+      CALL_STATES.MISSED,
+      "ring_timeout",
+      "system"
+    );
+    return { expired: true, session: terminated };
+  }
+  if (
+    session.status === CALL_STATES.CONNECTING &&
+    session.acceptedAt &&
+    nowMs - session.acceptedAt.getTime() > CONNECT_TIMEOUT_MS + 5000
+  ) {
+    const terminated = await markSessionTerminal(
+      session,
+      CALL_STATES.FAILED,
+      "connection_timeout",
+      "system"
+    );
+    return { expired: true, session: terminated };
+  }
+  if (
+    session.status === CALL_STATES.CONNECTED &&
+    session.connectedAt &&
+    nowMs - session.connectedAt.getTime() > MAX_CALL_DURATION_MS + 5000
+  ) {
+    const terminated = await markSessionTerminal(
+      session,
+      CALL_STATES.ENDED,
+      "max_duration_reached",
+      "system"
+    );
+    return { expired: true, session: terminated };
+  }
+  return { expired: false, session };
 }
 
 function normalizeRiderInfo(assignedRider) {
@@ -594,14 +689,9 @@ export async function initiateCall({
       return serializeCallSession(existingActive, actor.role);
     }
 
-    // Expire stale calls whose expiresAt already passed
-    if (
-      existingActive.status === CALL_STATES.RINGING &&
-      existingActive.expiresAt &&
-      existingActive.expiresAt.getTime() <= Date.now()
-    ) {
-      await markSessionTerminal(existingActive, CALL_STATES.MISSED, "ring_timeout", "system");
-    } else {
+    // Expire stale calls (ringing past expiresAt, or orphaned connecting/connected after server restart)
+    const staleCheck = await expireSessionIfStale(existingActive);
+    if (!staleCheck.expired) {
       throw createCallError(
         existingActive.callerRole === actor.role
           ? "You already have an active call in progress"
@@ -643,6 +733,18 @@ export async function initiateCall({
   scheduleCallTimeout(session.id, RING_TIMEOUT_MS, CALL_STATES.RINGING, async (stale) => {
     await markSessionTerminal(stale, CALL_STATES.MISSED, "no_answer", "system");
   });
+
+  callLogger.info(
+    {
+      event: "call_initiated",
+      callId: session.id,
+      orderId: session.orderId,
+      callerRole,
+      calleeRole,
+      expiresAt: expiresAt.toISOString(),
+    },
+    "Voice call initiated"
+  );
 
   // Notify caller (ringing) & callee (incoming) via Socket.IO
   await emitToSessionParticipant(
@@ -702,8 +804,12 @@ async function markSessionTerminal(session, nextStatus, reason, endedByRole) {
     ? Math.max(0, Math.round((now.getTime() - session.connectedAt.getTime()) / 1000))
     : 0;
 
-  const updated = await prisma.callSession.update({
-    where: { id: session.id },
+  // Atomic guard: only the first concurrent caller transitions from an active state to terminal
+  const updateResult = await prisma.callSession.updateMany({
+    where: {
+      id: session.id,
+      status: { in: ACTIVE_CALL_STATES },
+    },
     data: {
       status: nextStatus,
       endReason: reason || nextStatus,
@@ -712,6 +818,27 @@ async function markSessionTerminal(session, nextStatus, reason, endedByRole) {
       durationSeconds,
     },
   });
+
+  const updated = await prisma.callSession.findUnique({ where: { id: session.id } });
+  if (!updated) return session;
+
+  if (updateResult.count === 0) {
+    return updated;
+  }
+
+  callLogger.info(
+    {
+      event: "call_terminated",
+      callId: updated.id,
+      orderId: updated.orderId,
+      status: updated.status,
+      endReason: updated.endReason,
+      endedByRole: updated.endedByRole,
+      durationSeconds: updated.durationSeconds,
+      hadConnectedAt: Boolean(updated.connectedAt),
+    },
+    "Voice call terminated"
+  );
 
   const socketEvent =
     nextStatus === CALL_STATES.REJECTED
@@ -775,13 +902,38 @@ export async function acceptCall({ actor, callId }) {
   });
 
   const now = new Date();
-  const updated = await prisma.callSession.update({
-    where: { id: session.id },
+  const acceptResult = await prisma.callSession.updateMany({
+    where: {
+      id: session.id,
+      status: CALL_STATES.RINGING,
+    },
     data: {
       status: CALL_STATES.CONNECTING,
       acceptedAt: now,
     },
   });
+
+  const updated = await prisma.callSession.findUnique({ where: { id: session.id } });
+  if (!updated) {
+    throw createCallError("Call session not found", 404, "CALL_NOT_FOUND");
+  }
+  if (acceptResult.count === 0) {
+    if (updated.status === CALL_STATES.CONNECTING || updated.status === CALL_STATES.CONNECTED) {
+      return serializeCallSession(updated, actor.role);
+    }
+    throw createCallError("This call is no longer ringing", 409, "CALL_NOT_ACTIVE");
+  }
+
+  clearDisconnectGrace(updated.id, actor.role);
+  callLogger.info(
+    {
+      event: "call_accepted",
+      callId: updated.id,
+      orderId: updated.orderId,
+      acceptedByRole: actor.role,
+    },
+    "Voice call accepted"
+  );
 
   scheduleCallTimeout(
     updated.id,
@@ -839,23 +991,58 @@ export async function rejectCall({ actor, callId, reason = "rejected_by_callee" 
   return serializeCallSession(rejected, actor.role);
 }
 
-export async function markCallConnected({ actor, callId }) {
+export async function markCallConnected({ actor, callId, diagnostics = null }) {
   const session = await prisma.callSession.findUnique({ where: { id: callId } });
   assertActorBelongsToSession(session, actor);
 
+  clearDisconnectGrace(session.id, actor.role);
+
+  // Idempotent: never overwrite the original authoritative connectedAt timestamp
   if (session.status === CALL_STATES.CONNECTED) {
     return serializeCallSession(session, actor.role);
   }
 
   assertValidTransition(session.status, CALL_STATES.CONNECTED);
   const now = new Date();
-  const updated = await prisma.callSession.update({
-    where: { id: session.id },
+
+  // Atomic write-once guard so simultaneous connected reports from caller & callee
+  // establish a single authoritative connectedAt timestamp and broadcast once.
+  const updateResult = await prisma.callSession.updateMany({
+    where: {
+      id: session.id,
+      status: CALL_STATES.CONNECTING,
+      connectedAt: null,
+    },
     data: {
       status: CALL_STATES.CONNECTED,
       connectedAt: now,
     },
   });
+
+  const updated = await prisma.callSession.findUnique({ where: { id: session.id } });
+  if (!updated) {
+    throw createCallError("Call session not found", 404, "CALL_NOT_FOUND");
+  }
+
+  if (updateResult.count === 0) {
+    if (updated.status === CALL_STATES.CONNECTED) {
+      return serializeCallSession(updated, actor.role);
+    }
+    throw createCallError("Call session is no longer connecting", 409, "INVALID_STATE_TRANSITION");
+  }
+
+  const safeDiagnostics = sanitizeDiagnosticMetrics(diagnostics);
+  callLogger.info(
+    {
+      event: "call_connected",
+      callId: updated.id,
+      orderId: updated.orderId,
+      reportedByRole: actor.role,
+      connectedAt: updated.connectedAt?.toISOString(),
+      ...(safeDiagnostics ? { metrics: safeDiagnostics } : {}),
+    },
+    "Voice call connected"
+  );
 
   scheduleCallTimeout(
     updated.id,
@@ -882,6 +1069,79 @@ export async function markCallConnected({ actor, callId }) {
   ]);
 
   return serializeCallSession(updated, actor.role);
+}
+
+export async function notifyPeerReconnecting({
+  actor,
+  callId,
+  reconnecting = true,
+  attempt = 0,
+  reason = null,
+}) {
+  const { session, peerRole } = await verifySignalingAccess(actor, callId);
+  clearDisconnectGrace(session.id, actor.role);
+
+  const safeAttempt = Math.max(0, Math.min(20, Number(attempt) || 0));
+  const safeReason =
+    typeof reason === "string" && reason.trim() ? reason.trim().slice(0, 64) : null;
+
+  callLogger.info(
+    {
+      event: reconnecting ? "call_reconnecting" : "call_recovered",
+      callId: session.id,
+      role: actor.role,
+      attempt: safeAttempt,
+      reason: safeReason,
+      status: session.status,
+    },
+    reconnecting ? "Voice call peer reconnecting" : "Voice call peer recovered"
+  );
+
+  await emitToSessionParticipant(session, peerRole, "call:reconnecting", {
+    callId: session.id,
+    fromRole: actor.role,
+    reconnecting: Boolean(reconnecting),
+    attempt: safeAttempt,
+    reason: safeReason,
+    connectedAt: session.connectedAt ? session.connectedAt.toISOString() : null,
+    serverNow: new Date().toISOString(),
+  });
+
+  return {
+    callId: session.id,
+    status: session.status,
+    connectedAt: session.connectedAt ? session.connectedAt.toISOString() : null,
+    serverNow: new Date().toISOString(),
+  };
+}
+
+export async function reportCallDiagnostics({ actor, callId, event, metrics }) {
+  if (!callId || !UUID_REGEX.test(String(callId).trim())) {
+    throw createCallError("Invalid call session ID", 400, "INVALID_CALL_ID");
+  }
+  const session = await prisma.callSession.findUnique({
+    where: { id: String(callId).trim() },
+  });
+  assertActorBelongsToSession(session, actor);
+
+  const safeEvent =
+    typeof event === "string" && event.trim()
+      ? event.trim().slice(0, 64)
+      : "client_stats";
+  const safeMetrics = sanitizeDiagnosticMetrics(metrics);
+
+  callLogger.info(
+    {
+      event: "call_diagnostics",
+      diagnosticEvent: safeEvent,
+      callId: session.id,
+      orderId: session.orderId,
+      role: actor.role,
+      status: session.status,
+      ...(safeMetrics ? { metrics: safeMetrics } : {}),
+    },
+    "Voice call diagnostic telemetry"
+  );
 }
 
 export async function endCall({ actor, callId, reason = "ended_by_user" }) {
@@ -947,16 +1207,35 @@ export async function getActiveCallForActor(actor) {
 
   if (!session) return null;
 
-  if (
-    session.status === CALL_STATES.RINGING &&
-    session.expiresAt &&
-    session.expiresAt.getTime() <= Date.now()
-  ) {
-    await markSessionTerminal(session, CALL_STATES.MISSED, "expired", "system");
+  const staleCheck = await expireSessionIfStale(session);
+  if (staleCheck.expired) {
     return null;
   }
 
   return serializeCallSession(session, actor.role);
+}
+
+/**
+ * Reconciles call state for a reconnecting or foreground-resuming participant.
+ * If callId is provided, returns that specific session even if it already reached
+ * a terminal state so the client can immediately clean up stale UI.
+ */
+export async function syncCallStateForActor(actor, callId = null) {
+  if (callId && UUID_REGEX.test(String(callId).trim())) {
+    const session = await prisma.callSession.findUnique({
+      where: { id: String(callId).trim() },
+    });
+    if (session) {
+      assertActorBelongsToSession(session, actor);
+      const staleCheck = await expireSessionIfStale(session);
+      const finalSession = staleCheck.session || session;
+      if (ACTIVE_CALL_STATES.includes(finalSession.status)) {
+        clearDisconnectGrace(finalSession.id, actor.role);
+      }
+      return serializeCallSession(finalSession, actor.role);
+    }
+  }
+  return getActiveCallForActor(actor);
 }
 
 /**
@@ -1000,14 +1279,32 @@ export async function terminateActiveCallsForOrder({
 }
 
 /**
- * Handles socket disconnect for a participant with a grace period for network drops.
+ * Handles socket disconnect for a participant with a state-aware grace period for network drops.
+ * Active connected calls receive a longer grace window because WebRTC audio flows independently
+ * of Socket.IO during transient cellular/Wi-Fi handoffs and background transitions.
  */
 export async function scheduleDisconnectTermination(actor) {
   const active = await getActiveCallForActor(actor);
   if (!active) return;
 
+  const graceMs =
+    active.status === CALL_STATES.CONNECTED
+      ? CONNECTED_DISCONNECT_GRACE_MS
+      : DISCONNECT_GRACE_MS;
+
   const key = `${active.callId}:${actor.role}`;
   clearDisconnectGrace(active.callId, actor.role);
+
+  callLogger.info(
+    {
+      event: "call_disconnect_grace_scheduled",
+      callId: active.callId,
+      role: actor.role,
+      status: active.status,
+      graceMs,
+    },
+    "Scheduled disconnect grace timer for call participant"
+  );
 
   const timer = setTimeout(async () => {
     disconnectTimers.delete(key);
@@ -1023,9 +1320,12 @@ export async function scheduleDisconnectTermination(actor) {
         "system"
       );
     } catch (err) {
-      console.warn("[CALL] Disconnect grace termination error:", err.message);
+      callLogger.warn(
+        { callId: active.callId, err: err?.message },
+        "Disconnect grace termination error"
+      );
     }
-  }, DISCONNECT_GRACE_MS);
+  }, graceMs);
 
   if (typeof timer.unref === "function") timer.unref();
   disconnectTimers.set(key, timer);

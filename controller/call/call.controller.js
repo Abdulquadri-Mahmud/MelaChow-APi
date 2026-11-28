@@ -5,7 +5,9 @@ import {
   getActiveCallForActor,
   getCallForActor,
   initiateCall,
+  markCallConnected,
   rejectCall,
+  reportCallDiagnostics,
 } from "../../services/call/callSession.service.js";
 
 function handleCallError(res, err) {
@@ -40,6 +42,7 @@ export async function getActiveCall(req, res) {
     return res.status(200).json({
       success: true,
       session,
+      serverNow: new Date().toISOString(),
     });
   } catch (err) {
     return handleCallError(res, err);
@@ -52,6 +55,7 @@ export async function getCallById(req, res) {
     return res.status(200).json({
       success: true,
       session,
+      serverNow: new Date().toISOString(),
     });
   } catch (err) {
     return handleCallError(res, err);
@@ -91,6 +95,22 @@ export async function acceptCallHttp(req, res) {
   }
 }
 
+export async function markCallConnectedHttp(req, res) {
+  try {
+    const session = await markCallConnected({
+      actor: req.callActor,
+      callId: req.params.callId,
+      diagnostics: req.body?.diagnostics,
+    });
+    return res.status(200).json({
+      success: true,
+      session,
+    });
+  } catch (err) {
+    return handleCallError(res, err);
+  }
+}
+
 export async function rejectCallHttp(req, res) {
   try {
     const session = await rejectCall({
@@ -117,6 +137,22 @@ export async function endCallHttp(req, res) {
     return res.status(200).json({
       success: true,
       session,
+    });
+  } catch (err) {
+    return handleCallError(res, err);
+  }
+}
+
+export async function reportCallDiagnosticsHttp(req, res) {
+  try {
+    await reportCallDiagnostics({
+      actor: req.callActor,
+      callId: req.params.callId,
+      event: req.body?.event,
+      metrics: req.body?.metrics,
+    });
+    return res.status(200).json({
+      success: true,
     });
   } catch (err) {
     return handleCallError(res, err);

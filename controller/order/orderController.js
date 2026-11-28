@@ -41,6 +41,12 @@ import {
 import { postgresPaymentRepository } from "../../services/postgres/payment.repository.js";
 import { applyTransferOutcome } from "../../services/transferReconciliation.service.js";
 import { cancelQueuedSamkaDeliveryForVendorOrder, dispatchSamkaDelivery, queueSamkaDelivery, usesSamkaLogistics } from "../../services/logistics/samkaLogistics.service.js";
+import {
+  trackOrderPaymentConfirmed,
+  trackOrderRefunded,
+  trackOrderStatusTransition,
+  trackPaymentFailed,
+} from "../../services/analytics/posthog.service.js";
 
 // Helper function to normalize metadata from Paystack (Object or String)
 // Kept for backward compatibility if needed, though pendingOrder strategy supercedes it.
@@ -124,6 +130,16 @@ const handlePostgresPaymentVerification = async ({ reference, userId = null, pos
 
   if (providerState === "failed") {
     const failedOrder = await postgresPaymentRepository.markOrderPaymentFailed(order, payData);
+    trackPaymentFailed({
+      userId: order.user?.legacyMongoId || order.userId,
+      order: failedOrder,
+      paymentReference: reference,
+      transactionAmount: failedOrder.total,
+      walletAmount: failedOrder.walletAmount || 0,
+      paystackAmount: failedOrder.paystackAmount || 0,
+      failureStage: "verification",
+      failureReasonCategory: String(payData?.status || "gateway_failed").toLowerCase(),
+    });
     return {
       statusCode: 400,
       body: {
@@ -137,6 +153,15 @@ const handlePostgresPaymentVerification = async ({ reference, userId = null, pos
 
   await postgresPaymentRepository.validateSuccessfulPaymentForOrder(order, payData);
   const fulfillment = await postgresPaymentRepository.fulfillPaidOrder(reference);
+
+  if (!fulfillment.idempotent) {
+    trackOrderPaymentConfirmed(fulfillment.order, {
+      userId: fulfillment.notificationContext?.userId || order.user?.legacyMongoId || order.userId,
+      paymentReference: reference,
+      verificationSource: "paystack_verify",
+      restaurantIds: (fulfillment.notificationContext?.vendors || []).map((v) => v.vendorId).filter(Boolean),
+    });
+  }
 
   if (!fulfillment.idempotent && fulfillment.notificationContext) {
     const { dispatchFulfilledOrderNotifications } = await import("../../services/postgres/payment.repository.js");
@@ -1268,6 +1293,14 @@ export const verifyPaymentV2 = async (req, res) => {
           await PaymentLock.deleteOne({ reference }).catch(e => console.error("Lock release failed:", e.message));
         }
         console.error(`[V2] Payment validation failed for Order ${order.orderId}:`, validationErr.message);
+        trackPaymentFailed({
+          userId: order.userId,
+          order,
+          paymentReference: reference,
+          transactionAmount: order.total,
+          failureStage: "verification",
+          failureReasonCategory: String(validationErr.code || "validation_failed").toLowerCase(),
+        });
         return res.status(validationErr.statusCode || 400).json({
           success: false,
           message: validationErr.message,
@@ -1316,6 +1349,14 @@ export const verifyPaymentV2 = async (req, res) => {
       await releasePromoReservationsForOrder(order._id);
 
       console.error(`❌ [V2] Payment failed for Order ${order.orderId}`);
+      trackPaymentFailed({
+        userId: order.userId,
+        order,
+        paymentReference: reference,
+        transactionAmount: order.total,
+        failureStage: "verification",
+        failureReasonCategory: String(payData?.status || "gateway_failed").toLowerCase(),
+      });
       return res.status(400).json({
         success: false,
         message: "Payment not successful",
@@ -1722,6 +1763,21 @@ export const updateVendorOrderStatus = async (req, res) => {
 
       const { notificationContext, ...payload } = response;
 
+      trackOrderStatusTransition({
+        userId: notificationContext?.userId,
+        order: {
+          orderId: notificationContext?.orderId,
+          total: notificationContext?.totalAmount,
+          items: notificationContext?.items,
+        },
+        newStatus: status,
+        previousStatus: response.previousStatus,
+        actor: "vendor",
+        restaurantId: notificationContext?.restaurantId || vendorId,
+        vendorOrderId: notificationContext?.vendorOrderLegacyId || vendorOrderId,
+        cancellationReasonCategory: status === "cancelled" ? "vendor_cancel" : undefined,
+      });
+
       if (status === "cancelled" && usesSamkaLogistics()) {
         await cancelQueuedSamkaDeliveryForVendorOrder(payload.vendorOrder?._id || payload.vendorOrder?.id || vendorOrderId, "Vendor cancelled the order");
       }
@@ -1898,6 +1954,21 @@ export const updateVendorOrderStatus = async (req, res) => {
       const userId = String(populatedOrder.userOrderId.userId);
       const orderId = populatedOrder.userOrderId.orderId;
       const restaurantName = populatedOrder.restaurantId.storeName;
+
+      trackOrderStatusTransition({
+        userId,
+        order: {
+          orderId,
+          total: populatedOrder.userOrderId.total,
+          items: populatedOrder.items,
+        },
+        newStatus: status,
+        previousStatus,
+        actor: "vendor",
+        restaurantId: populatedOrder.restaurantId._id,
+        vendorOrderId: populatedOrder._id,
+        cancellationReasonCategory: status === "cancelled" ? "vendor_cancel" : undefined,
+      });
 
       console.log(`🔔 Sending notification - User: ${userId}, Order: ${orderId}`);
 
@@ -2091,6 +2162,19 @@ export const completeVendorOrder = async (req, res) => {
 
     if (populatedOrder && populatedOrder.userOrderId && populatedOrder.userOrderId.userId) {
       // Emit Socket.IO event for real-time updates
+      trackOrderStatusTransition({
+        userId: populatedOrder.userOrderId.userId,
+        order: {
+          orderId: populatedOrder.userOrderId.orderId,
+          total: populatedOrder.userOrderId.total,
+          items: populatedOrder.items,
+        },
+        newStatus: "completed",
+        previousStatus,
+        actor: "vendor",
+        restaurantId: populatedOrder.restaurantId._id,
+        vendorOrderId: populatedOrder._id,
+      });
       try {
         emitOrderStatusUpdate(
           {
@@ -2382,6 +2466,14 @@ export const paystackWebhook = async (req, res) => {
             providerEventId,
             message: "Paystack charge.success webhook fulfilled Postgres order",
           });
+          if (!fulfillment.idempotent) {
+            trackOrderPaymentConfirmed(fulfillment.order, {
+              userId: fulfillment.notificationContext?.userId || postgresOrder.user?.legacyMongoId || postgresOrder.userId,
+              paymentReference: reference,
+              verificationSource: "paystack_webhook",
+              restaurantIds: (fulfillment.notificationContext?.vendors || []).map((v) => v.vendorId).filter(Boolean),
+            });
+          }
           if (!fulfillment.idempotent && fulfillment.notificationContext) {
             const { dispatchFulfilledOrderNotifications } = await import("../../services/postgres/payment.repository.js");
             dispatchFulfilledOrderNotifications(fulfillment).catch((err) => {
@@ -2535,6 +2627,25 @@ export const cancelOrder = async (req, res) => {
                     await sendVendorNotification(vendorOrder.restaurant?.legacyMongoId || vendorOrder.restaurantId, result.order.legacyMongoId || result.order.id, "vendor_order_cancelled", { orderId: result.order.orderCode, customerName: "the customer" });
                 } catch (pushErr) { console.warn("Postgres cancellation notification failed:", pushErr.message); }
             }
+            trackOrderStatusTransition({
+                userId,
+                order: result.order,
+                newStatus: "cancelled",
+                previousStatus: "pending",
+                actor: "customer",
+                cancellationReasonCategory: "customer_cancel",
+                inKobo: true,
+            });
+            if (result.refund) {
+                trackOrderRefunded({
+                    userId,
+                    order: result.order,
+                    refundAmount: result.refund.amount,
+                    reason: "customer_cancel",
+                    refundStatus: result.refund.status,
+                    inKobo: true,
+                });
+            }
             return res.status(200).json({ success: true, message: "Order cancelled successfully and funds refunded to your wallet.", refundAmount: Number(result.refund?.amount || 0) / 100, refundStatus: result.refund?.status });
         }
 
@@ -2565,6 +2676,15 @@ export const cancelOrder = async (req, res) => {
                 message: "Failed to process refund. Order was not cancelled."
             });
         }
+
+        trackOrderStatusTransition({
+            userId,
+            order,
+            newStatus: "cancelled",
+            previousStatus: "pending",
+            actor: "customer",
+            cancellationReasonCategory: "customer_cancel",
+        });
 
         // 🔔 Notify Vendors (Real-time update to their dashboards)
         try {

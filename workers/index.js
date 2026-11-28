@@ -3,6 +3,7 @@ import { bullmqRedisConnection } from '../config/redis.js';
 import { QUEUE_NAMES } from '../config/queue.js';
 import logger from '../config/logger.js';
 import { refundOrderToWallet, refundVendorOrderToWallet } from '../services/refund.service.js';
+import { trackOrderRefunded, trackOrderStatusTransition } from '../services/analytics/posthog.service.js';
 import { usePostgresOrderWrites } from '../services/postgres/compat.js';
 import { broadcastTimeoutWorker } from './broadcastTimeout.worker.js';
 import './deliveryWatchdog.worker.js';
@@ -106,8 +107,27 @@ const orderAutoCancelWorker = new Worker(
             if (vendorOrderCount <= 1) {
                 await refundOrderToWallet(order._id, 'auto_cancel');
             } else {
-                await refundVendorOrderToWallet(order._id, vendorOrder._id, 'auto_cancel');
+                const partialRefund = await refundVendorOrderToWallet(order._id, vendorOrder._id, 'auto_cancel');
+                if (partialRefund) {
+                    trackOrderRefunded({
+                        userId: order.userId,
+                        order,
+                        refundAmount: partialRefund.refundAmount,
+                        reason: 'vendor_timeout',
+                        refundStatus: 'completed',
+                    });
+                }
             }
+            trackOrderStatusTransition({
+                userId: order.userId,
+                order,
+                newStatus: 'cancelled',
+                previousStatus: 'pending',
+                actor: 'system',
+                restaurantId: vendorOrder.restaurantId,
+                vendorOrderId: vendorOrder._id,
+                cancellationReasonCategory: 'vendor_timeout',
+            });
             logger.info({ orderId: order._id, vendorOrderId }, 'Auto-cancel refund completed');
 
             const vendor = await Vendor.findById(vendorOrder.restaurantId).select('storeName');

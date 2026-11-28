@@ -7,8 +7,11 @@ import {
   getActiveCallForActor,
   initiateCall,
   markCallConnected,
+  notifyPeerReconnecting,
   rejectCall,
+  reportCallDiagnostics,
   scheduleDisconnectTermination,
+  syncCallStateForActor,
   verifySignalingAccess,
 } from "../services/call/callSession.service.js";
 
@@ -27,7 +30,10 @@ function buildSocketCallActor(socket) {
       role: "customer",
       provider: "melachow",
       actorId: String(socket.postgresUserId || socket.userId),
-      legacyId: socket.userId ? String(socket.userId) : null,
+      legacyId:
+        socket.userId && String(socket.userId) !== String(socket.postgresUserId || socket.userId)
+          ? String(socket.userId)
+          : null,
       name: socket.userName || "Customer",
     };
   }
@@ -52,6 +58,30 @@ function formatError(err) {
       ? err.message
       : "Unable to process call request. Please try again.",
   };
+}
+
+function sanitizeGeneration(value) {
+  const num = Number(value);
+  return Number.isInteger(num) && num >= 0 && num <= 1000 ? num : undefined;
+}
+
+async function countRemainingActorSockets(io, actor) {
+  if (actor.role === "rider") {
+    const sockets = await io.in(`samka_rider_${actor.actorId}`).fetchSockets();
+    return sockets.length;
+  }
+  const rooms = [`user_${actor.actorId}`];
+  if (actor.legacyId && actor.legacyId !== actor.actorId) {
+    rooms.push(`user_${actor.legacyId}`);
+  }
+  const uniqueIds = new Set();
+  for (const room of rooms) {
+    const sockets = await io.in(room).fetchSockets();
+    for (const s of sockets) {
+      uniqueIds.add(s.id);
+    }
+  }
+  return uniqueIds.size;
 }
 
 /**
@@ -114,14 +144,17 @@ export function registerCallSocketHandlers(io, socket) {
 
   socket.on("call:offer", async (payload = {}, ack) => {
     try {
-      if (!payload.callId || !payload.sdp) {
+      if (!payload.callId || !payload.sdp || typeof payload.sdp !== "object") {
         throw Object.assign(new Error("Invalid call offer payload"), { statusCode: 400 });
       }
       const { session, peerRole } = await verifySignalingAccess(actor, payload.callId);
+      clearDisconnectGrace(session.id, actor.role);
       await emitToSessionParticipant(session, peerRole, "call:offer", {
         callId: session.id,
         sdp: payload.sdp,
         fromRole: actor.role,
+        iceRestart: Boolean(payload.iceRestart),
+        generation: sanitizeGeneration(payload.generation),
       });
       safeAck(ack, { success: true });
     } catch (err) {
@@ -131,14 +164,17 @@ export function registerCallSocketHandlers(io, socket) {
 
   socket.on("call:answer", async (payload = {}, ack) => {
     try {
-      if (!payload.callId || !payload.sdp) {
+      if (!payload.callId || !payload.sdp || typeof payload.sdp !== "object") {
         throw Object.assign(new Error("Invalid call answer payload"), { statusCode: 400 });
       }
       const { session, peerRole } = await verifySignalingAccess(actor, payload.callId);
+      clearDisconnectGrace(session.id, actor.role);
       await emitToSessionParticipant(session, peerRole, "call:answer", {
         callId: session.id,
         sdp: payload.sdp,
         fromRole: actor.role,
+        iceRestart: Boolean(payload.iceRestart),
+        generation: sanitizeGeneration(payload.generation),
       });
       safeAck(ack, { success: true });
     } catch (err) {
@@ -148,7 +184,7 @@ export function registerCallSocketHandlers(io, socket) {
 
   socket.on("call:ice-candidate", async (payload = {}, ack) => {
     try {
-      if (!payload.callId || !payload.candidate) {
+      if (!payload.callId || !payload.candidate || typeof payload.candidate !== "object") {
         throw Object.assign(new Error("Invalid ICE candidate payload"), { statusCode: 400 });
       }
       const { session, peerRole } = await verifySignalingAccess(actor, payload.callId);
@@ -156,6 +192,7 @@ export function registerCallSocketHandlers(io, socket) {
         callId: session.id,
         candidate: payload.candidate,
         fromRole: actor.role,
+        generation: sanitizeGeneration(payload.generation),
       });
       safeAck(ack, { success: true });
     } catch (err) {
@@ -165,8 +202,60 @@ export function registerCallSocketHandlers(io, socket) {
 
   socket.on("call:connected", async (payload = {}, ack) => {
     try {
-      const session = await markCallConnected({ actor, callId: payload.callId });
+      const session = await markCallConnected({
+        actor,
+        callId: payload.callId,
+        diagnostics: payload.diagnostics,
+      });
       safeAck(ack, { success: true, session });
+    } catch (err) {
+      safeAck(ack, formatError(err));
+    }
+  });
+
+  socket.on("call:reconnecting", async (payload = {}, ack) => {
+    try {
+      if (!payload.callId) {
+        throw Object.assign(new Error("Call ID required"), { statusCode: 400 });
+      }
+      const result = await notifyPeerReconnecting({
+        actor,
+        callId: payload.callId,
+        reconnecting: payload.reconnecting !== false,
+        attempt: payload.attempt,
+        reason: payload.reason,
+      });
+      safeAck(ack, { success: true, ...result });
+    } catch (err) {
+      safeAck(ack, formatError(err));
+    }
+  });
+
+  socket.on("call:sync", async (payload = {}, ack) => {
+    try {
+      const session = await syncCallStateForActor(actor, payload.callId || null);
+      if (session?.callId) {
+        clearDisconnectGrace(session.callId, actor.role);
+      }
+      safeAck(ack, {
+        success: true,
+        session,
+        serverNow: new Date().toISOString(),
+      });
+    } catch (err) {
+      safeAck(ack, formatError(err));
+    }
+  });
+
+  socket.on("call:diagnostics", async (payload = {}, ack) => {
+    try {
+      await reportCallDiagnostics({
+        actor,
+        callId: payload.callId,
+        event: payload.event,
+        metrics: payload.metrics,
+      });
+      safeAck(ack, { success: true });
     } catch (err) {
       safeAck(ack, formatError(err));
     }
@@ -213,13 +302,9 @@ export function registerCallSocketHandlers(io, socket) {
 
   socket.on("disconnect", async () => {
     try {
-      // Only start disconnect grace timer if the actor has NO other active sockets in their room
-      const room =
-        actor.role === "rider"
-          ? `samka_rider_${actor.actorId}`
-          : `user_${actor.actorId}`;
-      const remaining = await io.in(room).fetchSockets();
-      if (remaining.length === 0) {
+      // Only start disconnect grace timer if the actor has NO other active sockets in any of their rooms
+      const remainingCount = await countRemainingActorSockets(io, actor);
+      if (remainingCount === 0) {
         await scheduleDisconnectTermination(actor);
       }
     } catch {

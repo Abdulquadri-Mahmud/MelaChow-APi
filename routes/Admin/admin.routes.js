@@ -12,6 +12,7 @@ import {
 } from "../../controller/Admin/admin.controller.js";
 import { adminAuth, financeAdminOnly, superAdminOnly } from '../../middleware/adminAuth.js';
 import { getOperationalVelocity } from "../../controller/Admin/dashboard.controller.js";
+import { getProductAnalyticsSummary } from "../../controller/Admin/productAnalytics.controller.js";
 import { getVendorMetrics } from "../../controller/Admin/vendorMetrics.controller.js";
 import { getUserMetrics } from "../../controller/Admin/userMetrics.controller.js";
 import { getCategoryMetrics } from "../../controller/Admin/categoryMetrics.controller.js";
@@ -80,6 +81,7 @@ router.get("/activities", adminAuth, getRecentActivities);
 
 // Admin Dashboard Analytics
 router.get("/dashboard/operational-velocity", adminAuth, getOperationalVelocity);
+router.get("/analytics/product-funnel", adminAuth, getProductAnalyticsSummary);
 
 // User Management Routes
 router.get("/users/metrics", adminAuth, getUserMetrics);

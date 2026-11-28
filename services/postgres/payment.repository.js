@@ -1,5 +1,6 @@
 import prisma from "../../config/prisma.js";
 import { koboToNaira } from "../../utils/moneyContract.js";
+import { trackOrderRefunded, trackPaymentFailed } from "../analytics/posthog.service.js";
 
 const toBigIntKobo = (amount) => BigInt(Math.round(Number(amount || 0)));
 
@@ -1063,6 +1064,25 @@ export const postgresPaymentRepository = {
         const safeError = new Error(
           `Your wallet balance changed before payment completed, so your ₦${(paystackPaidKobo / 100).toLocaleString()} Paystack payment has been credited to your MelaChow Wallet. Please place your order again.`
         );
+        trackPaymentFailed({
+          userId,
+          order: { id: orderId, orderCode },
+          paymentReference: ref,
+          paymentMethod: "wallet_paystack_split",
+          transactionAmount: paystackPaidKobo,
+          paystackAmount: paystackPaidKobo,
+          failureStage: "fulfillment",
+          failureReasonCategory: "split_wallet_insufficient",
+          inKobo: true,
+        });
+        trackOrderRefunded({
+          userId,
+          order: { id: orderId, orderCode },
+          refundAmount: paystackPaidKobo,
+          reason: "split_wallet_insufficient_credit",
+          refundStatus: "completed",
+          inKobo: true,
+        });
         safeError.code = "SPLIT_WALLET_INSUFFICIENT_CREDITED";
         safeError.statusCode = 409;
         throw safeError;

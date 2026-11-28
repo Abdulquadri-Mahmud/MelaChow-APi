@@ -5,6 +5,7 @@ import Wallet from '../model/wallet/wallet.mode.js';
 import Refund from '../model/refund.model.js';
 import logger from '../config/logger.js';
 import { restoreOptionStockForOrder, restorePortionStockForOrder } from './optionStock.service.js';
+import { trackOrderRefunded } from './analytics/posthog.service.js';
 
 const COMMISSION_RETENTION_STATUSES = [
     'accepted', 'preparing', 'ready_for_pickup',
@@ -151,6 +152,14 @@ export const refundOrderToWallet = async (orderId, reason) => {
 
         await session.commitTransaction();
         session.endSession();
+
+        trackOrderRefunded({
+            userId: order.userId,
+            order,
+            refundAmount,
+            reason,
+            refundStatus: refund.status,
+        });
 
         if (walletCreditSucceeded) {
             logger.info({

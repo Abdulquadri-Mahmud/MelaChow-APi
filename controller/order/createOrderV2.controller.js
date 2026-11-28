@@ -33,6 +33,12 @@ import prisma from "../../config/prisma.js";
 import { postgresOrderCreationRepository } from "../../services/postgres/orderCreation.repository.js";
 import { postgresPaymentRepository } from "../../services/postgres/payment.repository.js";
 import { reserveOptionStockForOrder, restoreOptionStockForOrder, reservePortionStockForOrder } from "../../services/optionStock.service.js";
+import {
+  trackOrderCreated,
+  trackOrderPaymentConfirmed,
+  trackPaymentFailed,
+  trackPaymentInitiated,
+} from "../../services/analytics/posthog.service.js";
 
 // Max number of claims allowed from the same IP address.
 // Set to 3 to allow legitimate students sharing campus/hostel WiFi
@@ -2190,6 +2196,10 @@ export const updateOrderAfterPayment = async (orderId, paymentReference) => {
         session.endSession();
 
         console.log(`✅ Order ${order.orderId} updated to paid`);
+        trackOrderPaymentConfirmed(order, {
+            paymentReference: paymentReference || order.paymentReference,
+            verificationSource: "paystack_fulfillment",
+        });
 
         // Queue vendor auto-cancellation checks after payment confirmation
         // The worker checks each VendorOrder status before cancelling.
@@ -2290,6 +2300,16 @@ export const createOrderController = async (req, res) => {
             const paystackAmountKobo = Math.max(0, totalKobo - walletAmountKobo);
             const isSplitWalletPaystack = walletAmountKobo > 0 && paystackAmountKobo > 0;
 
+            if (!result.idempotent) {
+                trackOrderCreated(result.order, {
+                    userId,
+                    paymentMethod: isSplitWalletPaystack ? "wallet_paystack_split" : (useWallet && paystackAmountKobo === 0) ? "wallet" : "paystack",
+                    walletAmount: walletAmountKobo / 100,
+                    paystackAmount: paystackAmountKobo / 100,
+                    useWallet: Boolean(useWallet),
+                });
+            }
+
             if ((useWallet && paystackAmountKobo === 0) || totalKobo === 0) {
                 reference = `WALLET_${result.order.orderId}`;
                 await postgresPaymentRepository.initializeOrderPaymentReference({
@@ -2309,6 +2329,25 @@ export const createOrderController = async (req, res) => {
                     },
                 });
                 const fulfilled = await postgresPaymentRepository.fulfillPaidOrder(reference, { walletPayment: walletAmountKobo > 0 });
+                if (!fulfilled.idempotent) {
+                    trackPaymentInitiated({
+                        userId,
+                        order: fulfilled.order,
+                        paymentReference: reference,
+                        paymentMethod: "wallet",
+                        transactionAmount: totalKobo / 100,
+                        walletAmount: walletAmountKobo / 100,
+                        paystackAmount: 0,
+                    });
+                    trackOrderPaymentConfirmed(fulfilled.order, {
+                        userId,
+                        paymentReference: reference,
+                        paymentMethod: "wallet",
+                        walletAmount: walletAmountKobo / 100,
+                        paystackAmount: 0,
+                        verificationSource: "wallet_checkout",
+                    });
+                }
                 if (!fulfilled.idempotent && fulfilled.notificationContext) {
                     const { dispatchFulfilledOrderNotifications } = await import("../../services/postgres/payment.repository.js");
                     dispatchFulfilledOrderNotifications(fulfilled).catch((err) => {
@@ -2396,6 +2435,17 @@ export const createOrderController = async (req, res) => {
                     }
                 );
             } catch (paystackError) {
+                trackPaymentFailed({
+                    userId,
+                    order: result.order,
+                    paymentReference: reference,
+                    paymentMethod: isSplitWalletPaystack ? "wallet_paystack_split" : "paystack",
+                    transactionAmount: totalKobo / 100,
+                    walletAmount: walletAmountKobo / 100,
+                    paystackAmount: paystackAmountKobo / 100,
+                    failureStage: "initialization",
+                    failureReasonCategory: "provider_init_failed",
+                });
                 await postgresPaymentRepository.recordInitializationFailed({
                     reference,
                     message: paystackError.response?.data?.message || paystackError.message || "Payment initialization failed",
@@ -2412,6 +2462,15 @@ export const createOrderController = async (req, res) => {
                 authorizationUrl: data.authorization_url,
                 accessCode: data.access_code,
                 providerPayload: data,
+            });
+            trackPaymentInitiated({
+                userId,
+                order: result.order,
+                paymentReference: data.reference || reference,
+                paymentMethod: isSplitWalletPaystack ? "wallet_paystack_split" : "paystack",
+                transactionAmount: totalKobo / 100,
+                walletAmount: walletAmountKobo / 100,
+                paystackAmount: paystackAmountKobo / 100,
             });
 
             return res.status(result.idempotent ? 200 : 201).json({
@@ -2449,8 +2508,32 @@ export const createOrderController = async (req, res) => {
             deviceId: deviceId || req.headers["x-melachow-device-id"] || null,
         });
 
+        trackOrderCreated(order, {
+            userId,
+            useWallet: Boolean(useWallet),
+            walletAmount: order.paymentStatus === "paid" && useWallet ? order.total : 0,
+            paystackAmount: order.paymentStatus === "paid" && useWallet ? 0 : order.total,
+        });
+
         // If paid via wallet, it's already fulfilled atomically in createOrderV2
         if (order.paymentStatus === "paid") {
+            trackPaymentInitiated({
+                userId,
+                order,
+                paymentReference: order.paymentReference,
+                paymentMethod: "wallet",
+                transactionAmount: order.total,
+                walletAmount: order.total,
+                paystackAmount: 0,
+            });
+            trackOrderPaymentConfirmed(order, {
+                userId,
+                paymentReference: order.paymentReference,
+                paymentMethod: "wallet",
+                walletAmount: order.total,
+                paystackAmount: 0,
+                verificationSource: "wallet_checkout",
+            });
             return res.status(201).json({
                 success: true,
                 message: "Order created and paid successfully",
@@ -2525,6 +2608,15 @@ export const createOrderController = async (req, res) => {
             authorizationUrl: data.authorization_url,
             accessCode: data.access_code,
         });
+        trackPaymentInitiated({
+            userId,
+            order,
+            paymentReference: data.reference || reference,
+            paymentMethod: "paystack",
+            transactionAmount: order.total,
+            walletAmount: 0,
+            paystackAmount: order.total,
+        });
 
         return res.status(201).json({
             success: true,
@@ -2554,6 +2646,26 @@ export const createOrderController = async (req, res) => {
         }
 
         console.error("Create Order Controller Error:", error);
+        const errText = String(error?.response?.data?.message || error?.message || "");
+        const walletFailureReason =
+            /wallet not found/i.test(errText)
+                ? "wallet_not_found"
+                : /insufficient wallet balance|wallet balance is ₦0/i.test(errText)
+                    ? "insufficient_wallet_balance"
+                    : /split_wallet_insufficient/i.test(String(error?.code || ""))
+                        ? "split_wallet_insufficient"
+                        : null;
+        if (walletFailureReason || reference) {
+            trackPaymentFailed({
+                userId: req.userId,
+                order,
+                paymentReference: reference,
+                paymentMethod: req.body?.useWallet ? "wallet" : "paystack",
+                transactionAmount: order?.total,
+                failureStage: "initialization",
+                failureReasonCategory: walletFailureReason || "initialization_failed",
+            });
+        }
         const transactionTimedOut = error?.code === "P2028"
             || /transaction already closed|expired transaction|interactive transaction timeout/i.test(String(error?.message || ""));
         return res.status(transactionTimedOut ? 503 : 400).json({

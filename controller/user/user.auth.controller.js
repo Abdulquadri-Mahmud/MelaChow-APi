@@ -5,6 +5,7 @@ import { sendAuthCookies } from '../../utils/sendTokenCookie.js';
 import { blockToken, isTokenBlocked } from '../../middleware/tokenBlocklist.js';
 import { wrapLayout } from '../../services/emailTemplate.service.js';
 import { attributeReferral } from '../../services/referral.service.js';
+import { trackUserSignupCompleted } from '../../services/analytics/posthog.service.js';
 import {
     authenticateIdentity,
     postgresUserIdentityEnabled,
@@ -230,6 +231,7 @@ export const setPassword = async (req, res) => {
             const accessToken = generateAccessToken(tokenId, 'user');
             const refreshToken = generateRefreshToken(tokenId, 'user');
             sendAuthCookies(res, accessToken, refreshToken, 'user');
+            trackUserSignupCompleted({ userId: tokenId });
             return res.status(200).json({ message: 'Password set successfully', user: publicUser(result.user), accessToken });
         }
 
@@ -262,6 +264,7 @@ export const setPassword = async (req, res) => {
 
         // Set HttpOnly cookie
         sendAuthCookies(res, accessToken, refreshToken, 'user');
+        trackUserSignupCompleted({ userId: String(user._id) });
 
         // Return user data (exclude password)
         const userResponse = user.toObject();

@@ -73,6 +73,7 @@ import { reconcileStaleWithdrawals } from "./services/transferReconciliation.ser
 import { RIDER_SWEEP_CRON, VENDOR_SWEEP_CRON } from "./config/payouts.js";
 import { releaseExpiredOptionStockReservations, releaseExpiredPortionStockReservations } from "./services/optionStock.service.js";
 import { cancelStalePostgresOrders } from "./jobs/postgresOrderTimeout.job.js";
+import { shutdownPostHog } from "./services/analytics/posthog.service.js";
 
 // Environment loaded via ./config/env.js import above
 
@@ -770,6 +771,11 @@ const startServer = async () => {
       logger.info("SIGTERM received, shutting down gracefully...");
       server.close(async () => {
         try {
+          await shutdownPostHog();
+        } catch (e) {
+          logger.warn({ err: e.message }, "PostHog shutdown error");
+        }
+        try {
           await redisClient.quit();
           logger.info("Redis main client disconnected");
         } catch (e) {
@@ -783,6 +789,11 @@ const startServer = async () => {
     process.on("SIGINT", () => {
       logger.info("SIGINT received‚ shutting down...");
       server.close(async () => {
+        try {
+          await shutdownPostHog();
+        } catch (e) {
+          logger.warn({ err: e.message }, "PostHog shutdown error");
+        }
         try {
           await redisClient.quit();
         } catch (e) {}

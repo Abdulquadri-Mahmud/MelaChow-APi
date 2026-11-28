@@ -19,6 +19,7 @@ import { riderHistoryRepository } from "../services/postgres/riderHistory.reposi
 import { usePostgresWalletReads } from "../services/postgres/compat.js";
 import { walletRepository } from "../services/postgres/wallet.repository.js";
 import { sendRiderApprovalEmail, sendRiderSuspensionEmail } from "../config/riderAccount.mailer.js";
+import { trackOrderStatusTransition } from "../services/analytics/posthog.service.js";
 
 export const createRider = async (req, res, next) => {
     try {
@@ -915,6 +916,16 @@ export const markPickedUp = async (req, res, next) => {
         // where req.rider.vendorId is null
         const pickupVendorId = (order.items?.[0]?.restaurantId || order.vendorId)?.toString() || null;
 
+        trackOrderStatusTransition({
+            userId: order.user?.legacyMongoId || order.userId,
+            order,
+            newStatus: "out_for_delivery",
+            previousStatus: "rider_assigned",
+            actor: "rider",
+            restaurantId: pickupVendorId,
+            inKobo: order?.moneyUnit === "kobo",
+        });
+
         // Emit real-time status update to customer tracking page
         try {
             const io = getIO();
@@ -1193,6 +1204,15 @@ export const confirmDelivery = async (req, res, next) => {
         const { order, payoutCredited, isVendorManagedDelivery, payoutBlockedReason, escrowReleaseFailures = [] } = usePostgresRiderAssignmentWrites()
             ? await riderSelfRepository.markDelivered(actualOrderId, riderId)
             : await riderService.markDelivered(actualOrderId, riderId);
+
+        trackOrderStatusTransition({
+            userId: order?.user?.legacyMongoId || order?.userId,
+            order,
+            newStatus: "delivered",
+            previousStatus: "out_for_delivery",
+            actor: "rider",
+            inKobo: order?.moneyUnit === "kobo",
+        });
 
         // Immediately evaluate & issue referral reward credit when rider marks Delivered
         import('../services/referral.service.js')
