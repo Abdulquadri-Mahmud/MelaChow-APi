@@ -241,6 +241,7 @@ async function runHogqlQuery(config, sql, name) {
           kind: "HogQLQuery",
           query: sql,
         },
+        refresh: "force_blocking",
         name: `melachow_admin_${name}`,
       },
       {

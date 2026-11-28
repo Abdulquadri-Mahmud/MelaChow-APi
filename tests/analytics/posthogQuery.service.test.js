@@ -161,9 +161,11 @@ describe("PostHog Admin Query Service", () => {
 
   test("caches responses per (project, days, environment) and bypasses cache when refresh=true", async () => {
     let callCount = 0;
+    let observedRefresh = null;
     __setHttpClientForTests({
       post: async (_url, body) => {
         callCount += 1;
+        observedRefresh = body.refresh;
         if (body.name === "melachow_admin_funnel") {
           return {
             data: {
@@ -184,6 +186,7 @@ describe("PostHog Admin Query Service", () => {
 
     const first = await fetchProductAnalyticsSummary({ days: 7, environment: "production", env });
     expect(first.cached).toBe(false);
+    expect(observedRefresh).toBe("force_blocking");
     expect(callCount).toBe(8);
 
     const second = await fetchProductAnalyticsSummary({ days: 7, environment: "production", env });
