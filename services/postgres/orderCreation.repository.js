@@ -3,6 +3,7 @@ import prisma from "../../config/prisma.js";
 import { koboToNaira, orderItemToNaira } from "../../utils/moneyContract.js";
 import { assertVendorIsOpen } from "../../utils/vendorOpenStatus.js";
 import { quoteVendorDelivery } from "../deliveryPricing.service.js";
+import { reserveRewardCreditsInTx } from "../referral.service.js";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -342,7 +343,10 @@ const orderShape = (order) => ({
   deliveryFee: koboToNaira(order.deliveryFee),
   serviceFee: koboToNaira(order.serviceFee),
   total: koboToNaira(order.total),
+  walletAmount: koboToNaira(order.walletAmountKobo || 0),
+  paystackAmount: koboToNaira(Math.max(0, Number(order.total || 0) - Number(order.walletAmountKobo || 0))),
   appliedDiscount: order.appliedDiscount,
+  rewardCredit: koboToNaira(order.rewardCreditKobo || 0),
   paymentReference: order.paymentReference,
   paymentStatus: order.paymentStatus,
   orderStatus: order.orderStatus,
@@ -364,6 +368,9 @@ export const postgresOrderCreationRepository = {
     idempotencyKey = null,
     orderCode = null,
     discountCode = null,
+    useWallet = false,
+    walletAmount = null,
+    useRewardCredits = false,
     promoIdentity = {},
     rawIp = "unknown",
   }) {
@@ -496,15 +503,54 @@ export const postgresOrderCreationRepository = {
         reservedDiscount = discount;
       }
       const finalOrderCode = orderCode || generateOrderCode();
+      const orderUuid = crypto.randomUUID();
+      const foodDiscountKobo =
+        appliedDiscount && appliedDiscount.scope !== "DELIVERY_FEE"
+          ? Math.round(Number(appliedDiscount.amount || 0) * 100)
+          : 0;
+      const remainingFoodSubtotalKobo = Math.max(0, subtotal - foodDiscountKobo);
+
+      const { appliedKobo: rewardCreditKobo } = await reserveRewardCreditsInTx(tx, {
+        userId: customerId,
+        orderId: orderUuid,
+        orderCode: finalOrderCode,
+        foodSubtotalKobo: remainingFoodSubtotalKobo,
+        useRewardCredits: Boolean(useRewardCredits),
+        hasCoupon: Boolean(reservedDiscount),
+        hasFreeDelivery: Boolean(selectedPromo),
+        platformConfig,
+      });
+      total = Math.max(0, total - rewardCreditKobo);
+
+      let walletAmountKobo = 0;
+      if (useWallet && total > 0) {
+        const customerWallet = await tx.wallet.findUnique({
+          where: { ownerId_ownerModel: { ownerId: customerId, ownerModel: "User" } },
+          select: { id: true, balance: true },
+        });
+        const availableWalletKobo = Math.max(0, Math.floor(Number(customerWallet?.balance || 0)));
+        if (availableWalletKobo <= 0) {
+          throw new Error("Your wallet balance is ₦0. Turn off wallet payment or fund your wallet first.");
+        }
+        const parsedRequestedNaira = walletAmount != null && walletAmount !== "" ? Number(walletAmount) : null;
+        const requestedWalletKobo =
+          parsedRequestedNaira != null && Number.isFinite(parsedRequestedNaira) && parsedRequestedNaira > 0
+            ? Math.round(parsedRequestedNaira * 100)
+            : availableWalletKobo;
+        walletAmountKobo = Math.min(availableWalletKobo, total, requestedWalletKobo);
+      }
 
       const order = await tx.order.create({
         data: {
+          id: orderUuid,
           userId: customerId,
           deliveryAddress: normalizeAddress(deliveryAddress),
           phone,
           subtotal,
           deliveryFee: totalDeliveryFee,
           serviceFee,
+          rewardCreditKobo,
+          walletAmountKobo,
           total,
           orderCode: finalOrderCode,
           paymentStatus: "pending",

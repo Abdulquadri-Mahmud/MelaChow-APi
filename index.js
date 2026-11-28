@@ -56,6 +56,9 @@ import supportTicketRoutes from "./routes/supportTicket.routes.js";
 import qrRoutes from "./routes/qr.routes.js";
 import adminSupportTicketRoutes from "./routes/Admin/supportTicket.routes.js";
 import adminSupportKnowledgeRoutes from "./routes/Admin/supportKnowledge.routes.js";
+import referralRoutes from "./routes/referral.routes.js";
+import adminReferralRoutes from "./routes/Admin/referral.routes.js";
+import { expireStaleReferralsAndCredits } from "./services/referral.service.js";
 import http from 'http';
 import redisClient from './config/redis.js';
 import './config/queue.js';
@@ -70,6 +73,7 @@ import { reconcileStaleWithdrawals } from "./services/transferReconciliation.ser
 import { RIDER_SWEEP_CRON, VENDOR_SWEEP_CRON } from "./config/payouts.js";
 import { releaseExpiredOptionStockReservations, releaseExpiredPortionStockReservations } from "./services/optionStock.service.js";
 import { cancelStalePostgresOrders } from "./jobs/postgresOrderTimeout.job.js";
+import { shutdownPostHog } from "./services/analytics/posthog.service.js";
 
 // Environment loaded via ./config/env.js import above
 
@@ -162,7 +166,9 @@ app.use((req, res, next) => {
   const unsafe = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
   const origin = req.get('Origin');
   const isTrustedNativeApp = origin && nativeAppOrigins.has(origin);
-  if (unsafe && req.get('Sec-Fetch-Site') === 'cross-site' && !isTrustedNativeApp) {
+  const hasBearerAuth = typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ');
+  const isAllowlistedBearer = Boolean(origin && allowedOrigins.includes(origin) && hasBearerAuth);
+  if (unsafe && req.get('Sec-Fetch-Site') === 'cross-site' && !isTrustedNativeApp && !isAllowlistedBearer) {
     return res.status(403).json({ success: false, message: 'Cross-site request blocked' });
   }
   return next();
@@ -450,6 +456,7 @@ app.use("/api/public", platformConfigPublicRoutes);
 app.use("/api/integrations/logistics", samkaLogisticsRoutes);
 app.use("/api/support", supportTicketRoutes);
 app.use("/api/qr", qrRoutes);
+app.use("/api/referrals", referralRoutes);
 
 // Vendors routes
 app.use("/api/vendors", vendorRoutes);
@@ -476,6 +483,7 @@ app.use('/api/admin/finance', platformFinanceRouter);
 app.use('/api/admin/support', adminSupportTicketRoutes);
 app.use('/api/admin/support', adminSupportKnowledgeRoutes);
 app.use('/api/admin/logistics', samkaLogisticsAdminRoutes);
+app.use('/api/admin/referrals', adminReferralRoutes);
 
 // Transactions
 app.use("/api/transactions", transactionRoutes);
@@ -568,6 +576,12 @@ const startServer = async () => {
       if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");
       await prisma.$queryRaw`SELECT 1`;
       await assertSamkaSchemaReady();
+      try {
+        const { ensureReferralSchemaReady } = await import("./services/referral.service.js");
+        await ensureReferralSchemaReady();
+      } catch (refSchemaErr) {
+        logger.warn({ err: refSchemaErr.message }, "Referral schema startup ensure failed (will retry lazily)");
+      }
       logger.info("PostgreSQL connected as primary database; logistics schema verified");
     } else {
       await connectDB();
@@ -681,6 +695,24 @@ const startServer = async () => {
     );
     console.log("PostgreSQL order timeout sweep registered (every minute)");
 
+    if (dbProvider === "postgres") {
+      cron.schedule(
+        "*/30 * * * *",
+        async () => {
+          try {
+            const summary = await expireStaleReferralsAndCredits();
+            if (summary.expiredAttributions || summary.expiredCredits || summary.remindedCount) {
+              logger.info(summary, "Referral & reward credit expiry sweep completed");
+            }
+          } catch (err) {
+            logger.warn({ err: err.message }, "Referral expiry sweep failed");
+          }
+        },
+        { timezone: "Africa/Lagos" }
+      );
+      console.log("Referral & reward credit expiry sweep registered (every 30 minutes)");
+    }
+
     if (usesSamkaLogistics()) {
       cron.schedule(
         "* * * * *",
@@ -739,6 +771,11 @@ const startServer = async () => {
       logger.info("SIGTERM received, shutting down gracefully...");
       server.close(async () => {
         try {
+          await shutdownPostHog();
+        } catch (e) {
+          logger.warn({ err: e.message }, "PostHog shutdown error");
+        }
+        try {
           await redisClient.quit();
           logger.info("Redis main client disconnected");
         } catch (e) {
@@ -752,6 +789,11 @@ const startServer = async () => {
     process.on("SIGINT", () => {
       logger.info("SIGINT received‚ shutting down...");
       server.close(async () => {
+        try {
+          await shutdownPostHog();
+        } catch (e) {
+          logger.warn({ err: e.message }, "PostHog shutdown error");
+        }
         try {
           await redisClient.quit();
         } catch (e) {}

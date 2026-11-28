@@ -4,6 +4,7 @@ import prisma from "../../config/prisma.js";
 import { processSamkaCallback } from "../../services/logistics/samkaLogistics.service.js";
 import { sendDeliveryOTP, verifyDeliveryOTP } from "../../services/otp.service.js";
 import { emitDeliveryLocationUpdate, emitOrderStatusUpdate } from "../../socket/events/orderEvents.js";
+import { trackOrderStatusTransition } from "../../services/analytics/posthog.service.js";
 
 const rawBody = (req) => Buffer.isBuffer(req.body) ? req.body.toString("utf8") : JSON.stringify(req.body || {});
 
@@ -54,7 +55,30 @@ export const receiveSamkaCallback = async (req, res) => {
     const result = await processSamkaCallback({ eventType, externalDeliveryId: callback.deliveryId, sourceOrderId: callback.sourceOrderId, data: callback.data || {}, payload: callback });
     const order = result.delivery?.vendorOrder?.userOrder;
     if (order && result.riderLocation) emitDeliveryLocationUpdate(order.orderCode, order.userId, result.riderLocation);
-    if (order && result.statusChanged) emitOrderStatusUpdate({ orderId: order.orderCode, userId: order.userId, orderStatus: result.status, rider: ["delivered", "completed"].includes(result.status) ? null : result.rider || null }, order.orderStatus);
+    if (order && result.statusChanged) {
+      emitOrderStatusUpdate({ orderId: order.orderCode, userId: order.userId, orderStatus: result.status, rider: ["delivered", "completed"].includes(result.status) ? null : result.rider || null }, order.orderStatus);
+      trackOrderStatusTransition({
+        userId: order.user?.legacyMongoId || order.userId,
+        order,
+        newStatus: result.status,
+        previousStatus: order.orderStatus,
+        actor: "logistics",
+        restaurantId: result.delivery?.vendorOrder?.restaurantId,
+        vendorOrderId: result.delivery?.vendorOrderId,
+        cancellationReasonCategory: result.status === "cancelled" ? "logistics_cancel" : undefined,
+        inKobo: true,
+      });
+      if (["delivered", "completed"].includes(result.status)) {
+        import("../../services/referral.service.js")
+          .then(({ evaluateAndIssueReferralRewardForOrder }) =>
+            evaluateAndIssueReferralRewardForOrder({
+              orderToken: order.id || order.orderCode,
+              trigger: result.status === "completed" ? "on_completed" : "on_delivered",
+            })
+          )
+          .catch(() => {});
+      }
+    }
     return res.status(204).end();
   } catch (error) {
     await prisma.logisticsCallbackEvent.delete({ where: { eventId } }).catch(() => null);

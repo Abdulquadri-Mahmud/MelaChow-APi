@@ -7,7 +7,9 @@ import {
   getCallById,
   getIceServers,
   initiateCallHttp,
+  markCallConnectedHttp,
   rejectCallHttp,
+  reportCallDiagnosticsHttp,
 } from "../controller/call/call.controller.js";
 
 const router = express.Router();
@@ -21,7 +23,9 @@ router.get("/active", getActiveCall);
 router.get("/:callId", getCallById);
 router.post("/initiate", initiateCallHttp);
 router.post("/:callId/accept", acceptCallHttp);
+router.post("/:callId/connected", markCallConnectedHttp);
 router.post("/:callId/reject", rejectCallHttp);
 router.post("/:callId/end", endCallHttp);
+router.post("/:callId/diagnostics", reportCallDiagnosticsHttp);
 
 export default router;
