@@ -4,6 +4,8 @@ import { getPostgisDistancesFromAddress } from "./geography.js";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const idOf = (row) => row?.legacyMongoId || row?.id;
+const hasCoord = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value));
+const isValidLatLng = (lat, lng) => hasCoord(lat) && hasCoord(lng) && Number(lat) >= -90 && Number(lat) <= 90 && Number(lng) >= -180 && Number(lng) <= 180;
 const stateNames = (value) => {
   const raw = String(value || "").trim();
   const short = raw.replace(/\s+state$/i, "").trim();
@@ -11,10 +13,10 @@ const stateNames = (value) => {
 };
 
 export const nearbyVendorsRepository = {
-  async list({ city, state, addressId, userId }) {
+  async list({ city, state, addressId, userId, lat, lng }) {
     const now = new Date();
     const addressToken = addressId ? String(addressId).trim() : "";
-    const address = addressToken
+    const savedAddress = addressToken
       ? await prisma.userAddress.findFirst({
           where: {
             ...(uuidPattern.test(addressToken) ? { id: addressToken } : { legacyMongoId: addressToken }),
@@ -22,9 +24,16 @@ export const nearbyVendorsRepository = {
           },
         })
       : userId ? await prisma.userAddress.findFirst({ where: { userId }, orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }] }) : null;
+    const savedHasCoords = isValidLatLng(savedAddress?.latitude, savedAddress?.longitude);
+    const queryHasCoords = isValidLatLng(lat, lng);
+    const address = savedHasCoords
+      ? savedAddress
+      : queryHasCoords
+        ? { ...(savedAddress || {}), id: savedAddress?.id || null, latitude: Number(lat), longitude: Number(lng) }
+        : savedAddress;
     const targetCity = city || address?.cityName || address?.cityText;
     const targetState = state || address?.stateName || address?.stateText;
-    const addressHasCoordinates = Number.isFinite(Number(address?.latitude)) && Number.isFinite(Number(address?.longitude));
+    const addressHasCoordinates = savedHasCoords || queryHasCoords;
     if (!addressHasCoordinates && (!targetCity || !targetState)) return [];
     const locationWhere = addressHasCoordinates
       ? {}
@@ -45,7 +54,9 @@ export const nearbyVendorsRepository = {
       orderBy: [{ rating: "desc" }, { createdAt: "desc" }],
     });
     const globalConfig = await getGlobalDeliveryConfig();
-    const postgisDistances = address ? await getPostgisDistancesFromAddress({ addressId: address.id, vendorIds: vendors.map((vendor) => vendor.id) }) : new Map();
+    const postgisDistances = savedHasCoords && savedAddress?.id
+      ? await getPostgisDistancesFromAddress({ addressId: savedAddress.id, vendorIds: vendors.map((vendor) => vendor.id) })
+      : new Map();
     const quotes = address ? await Promise.all(vendors.map((vendor) => quoteVendorDelivery({ vendor, address, checkout: false, globalConfig, estimatedDistanceMeters: postgisDistances.get(vendor.id) }))) : [];
     const quoteByVendor = new Map(quotes.map((quote) => [String(quote.vendorId), quote]));
     return vendors.map((vendor) => {

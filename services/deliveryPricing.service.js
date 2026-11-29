@@ -20,7 +20,8 @@ export const DEFAULT_DISTANCE_DELIVERY_CONFIG = Object.freeze({
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const toKobo = (naira) => Math.round(Number(naira || 0) * 100);
-const validCoordinate = (lat, lng) => Number.isFinite(Number(lat)) && Number(lat) >= -90 && Number(lat) <= 90 && Number.isFinite(Number(lng)) && Number(lng) >= -180 && Number(lng) <= 180;
+const hasCoordValue = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value));
+const validCoordinate = (lat, lng) => hasCoordValue(lat) && hasCoordValue(lng) && Number(lat) >= -90 && Number(lat) <= 90 && Number(lng) >= -180 && Number(lng) <= 180;
 const resolveToken = async (model, token) => {
   if (!token) return null;
   return model.findFirst({ where: uuid.test(String(token)) ? { id: String(token) } : { legacyMongoId: String(token) } });
@@ -68,7 +69,9 @@ export const haversineDistanceMeters = (a, b) => {
 
 const vendorPoint = (vendor) => {
   const address = vendor.address && typeof vendor.address === "object" ? vendor.address : {};
-  return { lat: Number(vendor.pickupLatitude ?? address.latitude ?? address.coordinates?.lat), lng: Number(vendor.pickupLongitude ?? address.longitude ?? address.coordinates?.lng) };
+  const rawLat = vendor.pickupLatitude ?? address.latitude ?? address.coordinates?.lat;
+  const rawLng = vendor.pickupLongitude ?? address.longitude ?? address.coordinates?.lng;
+  return { lat: hasCoordValue(rawLat) ? Number(rawLat) : NaN, lng: hasCoordValue(rawLng) ? Number(rawLng) : NaN };
 };
 
 const flatFallback = (vendor, config) => vendor.platformDeliveryFeeOverride ?? toKobo(config.fallbackFlatFeeNaira);
@@ -76,7 +79,10 @@ const flatFallback = (vendor, config) => vendor.platformDeliveryFeeOverride ?? t
 export const quoteVendorDelivery = async ({ vendor, address, checkout = false, globalConfig: suppliedGlobalConfig, estimatedDistanceMeters = null }) => {
   const vendorIdentity = { vendorId: vendor.legacyMongoId || vendor.id, vendorUuid: vendor.id };
   const origin = vendorPoint(vendor);
-  const destination = { lat: Number(address?.latitude), lng: Number(address?.longitude) };
+  const destination = {
+    lat: hasCoordValue(address?.latitude) ? Number(address.latitude) : NaN,
+    lng: hasCoordValue(address?.longitude) ? Number(address.longitude) : NaN,
+  };
   const coordinatesAvailable = validCoordinate(origin.lat, origin.lng) && validCoordinate(destination.lat, destination.lng);
   const geographicDistanceMeters = coordinatesAvailable
     ? (estimatedDistanceMeters == null ? haversineDistanceMeters(origin, destination) : Number(estimatedDistanceMeters))
@@ -104,7 +110,7 @@ export const quoteVendorDelivery = async ({ vendor, address, checkout = false, g
   const distanceMeters = geographicDistanceMeters;
   const calculated = calculateDistanceDeliveryFee(distanceMeters, config);
   const deliverable = calculated.distanceKm <= radiusKm;
-  const quoteId = `dq_${crypto.createHash("sha256").update(`${vendor.id}:${address.id}:${distanceMeters}:${calculated.deliveryFeeKobo}`).digest("hex").slice(0, 20)}`;
+  const quoteId = `dq_${crypto.createHash("sha256").update(`${vendor.id}:${address?.id || "coords"}:${distanceMeters}:${calculated.deliveryFeeKobo}`).digest("hex").slice(0, 20)}`;
   return { ...vendorIdentity, quoteId, deliveryFeeKobo: calculated.deliveryFeeKobo, distanceMeters, distanceKm: calculated.distanceKm, billableDistanceKm: calculated.billableDistanceKm, durationSeconds, estimatedDurationMinutes: durationSeconds ? Math.ceil(durationSeconds / 60) : null, source, deliverable, radiusKm, pricingSnapshot: { pricingMode: "distance", source, distanceMeters, billableDistanceKm: calculated.billableDistanceKm, baseFeeKobo: toKobo(config.baseFeeNaira), includedDistanceKm: config.includedDistanceKm, additionalFeePerKmKobo: toKobo(config.additionalFeePerKmNaira), minimumFeeKobo: toKobo(config.minimumFeeNaira), maximumFeeKobo: toKobo(config.maximumFeeNaira), roundingMode: config.roundingMode, roundingStepKm: config.roundingStepKm } };
 };
 

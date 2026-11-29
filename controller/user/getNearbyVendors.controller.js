@@ -56,8 +56,21 @@ export const getNearbyVendorsForUser = async (req, res) => {
         let state = req.query.state;
 
         if (usePostgresReads()) {
-            const vendors = await nearbyVendorsRepository.list({ city, state, addressId: req.query.addressId, userId: req.postgresUserId });
-            if ((!city || !state) && !req.postgresUserId) return res.status(400).json({ success: false, message: "Select a delivery address or provide city and state." });
+            const hasCoords =
+                req.query.lat !== undefined && req.query.lat !== "" && Number.isFinite(Number(req.query.lat)) &&
+                req.query.lng !== undefined && req.query.lng !== "" && Number.isFinite(Number(req.query.lng));
+            const hasAddressLookup = Boolean(req.query.addressId || req.postgresUserId || hasCoords);
+            if ((!city || !state) && !hasAddressLookup) {
+                return res.status(400).json({ success: false, message: "Select a delivery address or provide city and state." });
+            }
+            const vendors = await nearbyVendorsRepository.list({
+                city,
+                state,
+                addressId: req.query.addressId,
+                userId: req.postgresUserId,
+                lat: hasCoords ? Number(req.query.lat) : undefined,
+                lng: hasCoords ? Number(req.query.lng) : undefined,
+            });
             return res.json({ success: true, userLocation: { city, state }, count: vendors.length, vendors });
         }
 
