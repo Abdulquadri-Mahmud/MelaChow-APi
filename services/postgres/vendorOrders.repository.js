@@ -76,16 +76,48 @@ const vendorDeliveryFeeShape = (fee) => ({
   deliveryFee: koboToNaira(fee.deliveryFee),
 });
 
-const riderShape = (rider) => {
-  if (!rider) return null;
+const riderShape = (rider, provider = "melachow") => {
+  if (!rider || typeof rider !== "object") return null;
+  const fullName =
+    rider.fullName ||
+    rider.name ||
+    `${rider.firstname || ""} ${rider.lastname || ""}`.trim() ||
+    null;
+  const shaped = compactObject({
+    _id: legacyId(rider) || rider.riderId || null,
+    id: rider.id || rider.riderId || legacyId(rider) || null,
+    name: fullName,
+    fullName,
+    phone: rider.phone || rider.phoneNumber || null,
+    vehicleType: rider.vehicleType || rider.vehicle?.type || null,
+    vehiclePlate:
+      rider.vehiclePlate ||
+      rider.plateNumber ||
+      rider.licensePlate ||
+      rider.vehicle?.plateNumber ||
+      null,
+    vehicleOwnership: rider.vehicleOwnership || null,
+    avatar: rider.avatar || rider.profileImageUrl || null,
+    rating: rider.rating ?? rider.averageRating ?? null,
+    status: rider.status || null,
+    provider: rider.provider || provider,
+  });
+  return Object.keys(shaped).length ? shaped : null;
+};
+
+const logisticsDeliveryShape = (delivery) => {
+  if (!delivery) return null;
+  const provider = delivery.provider || "samka";
   return compactObject({
-    _id: legacyId(rider),
-    name: rider.name,
-    phone: rider.phone,
-    vehicleType: rider.vehicleType,
-    vehicleOwnership: rider.vehicleOwnership,
-    avatar: rider.avatar,
-    status: rider.status,
+    id: delivery.id,
+    provider,
+    externalDeliveryId: delivery.externalDeliveryId,
+    externalStatus: delivery.externalStatus,
+    dispatchStatus: delivery.dispatchStatus,
+    assignedRider: riderShape(delivery.assignedRider, provider),
+    lastSyncedAt: delivery.lastSyncedAt,
+    createdAt: delivery.createdAt,
+    updatedAt: delivery.updatedAt,
   });
 };
 
@@ -102,6 +134,8 @@ const userOrderShape = (order) => {
     subtotal: koboToNaira(order.subtotal),
     deliveryFee: koboToNaira(order.deliveryFee),
     serviceFee: koboToNaira(order.serviceFee),
+    walletAmount: koboToNaira(order.walletAmountKobo),
+    rewardCredit: koboToNaira(order.rewardCreditKobo),
     appliedDiscount: order.appliedDiscount,
     freeDeliveryPromo: order.freeDeliveryPromo,
     vendorDeliveryPromo: order.vendorDeliveryPromo,
@@ -143,6 +177,21 @@ const vendorOrderShape = (vendorOrder) => {
     ? new Date(parsedBaseMs + autoCancelMinutes * 60 * 1000).toISOString()
     : null;
 
+  const acceptedAssignment = Array.isArray(vendorOrder.riderAssignments)
+    ? vendorOrder.riderAssignments.find((entry) => entry.status === "accepted" && entry.rider)
+    : null;
+  const logisticsDelivery = logisticsDeliveryShape(vendorOrder.logisticsDelivery);
+  const resolvedRider =
+    riderShape(vendorOrder.rider, "melachow") ||
+    riderShape(vendorOrder.userOrder?.rider, "melachow") ||
+    logisticsDelivery?.assignedRider ||
+    riderShape(
+      vendorOrder.userOrder?.riderAssignment?.rider,
+      vendorOrder.userOrder?.riderAssignment?.provider || "samka",
+    ) ||
+    riderShape(acceptedAssignment?.rider, "melachow") ||
+    null;
+
   return {
     _id: legacyId(vendorOrder),
     restaurantId: vendorOrder.restaurant?.legacyMongoId || vendorOrder.restaurantId,
@@ -155,7 +204,9 @@ const vendorOrderShape = (vendorOrder) => {
     escrowAmount: koboToNaira(vendorOrder.escrowAmount),
     escrowReleased: vendorOrder.escrowReleased,
     orderStatus: vendorOrder.orderStatus,
-    riderId: riderShape(vendorOrder.rider) || vendorOrder.riderId,
+    riderId: resolvedRider || vendorOrder.riderId,
+    rider: resolvedRider,
+    logisticsDelivery,
     cityId: vendorOrder.cityId,
     stateId: vendorOrder.stateId,
     autoCancelMinutes,
@@ -174,6 +225,49 @@ const vendorOrderInclude = {
       legacyMongoId: true,
     },
   },
+  rider: {
+    select: {
+      id: true,
+      legacyMongoId: true,
+      name: true,
+      phone: true,
+      vehicleType: true,
+      vehicleOwnership: true,
+      avatar: true,
+      status: true,
+    },
+  },
+  logisticsDelivery: {
+    select: {
+      id: true,
+      provider: true,
+      externalDeliveryId: true,
+      externalStatus: true,
+      dispatchStatus: true,
+      assignedRider: true,
+      lastSyncedAt: true,
+      createdAt: true,
+      updatedAt: true,
+    },
+  },
+  riderAssignments: {
+    orderBy: { createdAt: "desc" },
+    take: 5,
+    include: {
+      rider: {
+        select: {
+          id: true,
+          legacyMongoId: true,
+          name: true,
+          phone: true,
+          vehicleType: true,
+          vehicleOwnership: true,
+          avatar: true,
+          status: true,
+        },
+      },
+    },
+  },
   userOrder: {
     include: {
       user: {
@@ -186,6 +280,18 @@ const vendorOrderInclude = {
           phone: true,
           email: true,
           avatar: true,
+        },
+      },
+      rider: {
+        select: {
+          id: true,
+          legacyMongoId: true,
+          name: true,
+          phone: true,
+          vehicleType: true,
+          vehicleOwnership: true,
+          avatar: true,
+          status: true,
         },
       },
       items: {
@@ -280,7 +386,11 @@ export const vendorOrdersRepository = {
     const customerOrder = customerOrderShape(order);
     const customerVendorOrders = vendorOrders.map(vendorOrderShape);
     if (["delivered", "completed"].includes(String(order.orderStatus || "").toLowerCase())) {
-      customerVendorOrders.forEach((vendorOrder) => { vendorOrder.riderId = null; });
+      customerVendorOrders.forEach((vendorOrder) => {
+        vendorOrder.riderId = null;
+        vendorOrder.rider = null;
+        vendorOrder.logisticsDelivery = null;
+      });
     }
     return {
       order: customerOrder,
@@ -296,38 +406,130 @@ export const vendorOrdersRepository = {
     const changedBy = options.changedBy || "customer";
     const userId = await resolveId(prisma.user, userToken);
     if (!userId) return { error: "not_found" };
-    const order = await prisma.order.findFirst({
-      where: { userId, ...(uuidPattern.test(String(orderToken)) ? { id: String(orderToken) } : /^[0-9a-fA-F]{24}$/.test(String(orderToken)) ? { legacyMongoId: String(orderToken) } : { orderCode: String(orderToken) }) },
-      include: { vendorOrders: { include: { restaurant: { select: { id: true, legacyMongoId: true } } } } },
-    });
-    if (!order) return { error: "not_found" };
-    if (order.orderStatus !== "pending") return { error: "not_pending" };
-    const existingRefund = await prisma.refund.findFirst({ where: { orderId: order.id } });
-    if (existingRefund) return { order, refund: existingRefund, vendorOrders: order.vendorOrders };
 
-    let refund;
-    await prisma.$transaction(async (tx) => {
+    const whereOrder = {
+      userId,
+      ...(uuidPattern.test(String(orderToken))
+        ? { id: String(orderToken) }
+        : /^[0-9a-fA-F]{24}$/.test(String(orderToken))
+          ? { legacyMongoId: String(orderToken) }
+          : { orderCode: String(orderToken) }),
+    };
+
+    return prisma.$transaction(async (tx) => {
+      // Read order & existing refund INSIDE Serializable transaction to eliminate double-refund / cancel-vs-accept races
+      const order = await tx.order.findFirst({
+        where: whereOrder,
+        include: { vendorOrders: { include: { restaurant: { select: { id: true, legacyMongoId: true } } } } },
+      });
+      if (!order) return { error: "not_found" };
+
+      const refundKey = `order_cancel_refund:${order.id}`;
+      const existingRefund = await tx.refund.findFirst({
+        where: { OR: [{ idempotencyKey: refundKey }, { orderId: order.id }] },
+      });
+      if (existingRefund) return { order, refund: existingRefund, vendorOrders: order.vendorOrders };
+      if (order.orderStatus !== "pending") return { error: "not_pending" };
+
+      const hasReleasedEscrow = (order.vendorOrders || []).some((vo) => vo.escrowReleased);
+      if (hasReleasedEscrow) return { error: "escrow_already_released" };
+
+      // Atomic conditional transition: only transition if still pending
+      const statusLog = Array.isArray(order.statusLog) ? order.statusLog : [];
+      const orderTransition = await tx.order.updateMany({
+        where: { id: order.id, orderStatus: "pending" },
+        data: {
+          orderStatus: "cancelled",
+          statusLog: [...statusLog, { status: "cancelled", changedBy, timestamp: new Date().toISOString() }],
+        },
+      });
+      if (orderTransition.count !== 1) return { error: "not_pending" };
+
       let credited = order.paymentStatus !== "paid";
-      if (order.paymentStatus === "paid") {
+      let refund = null;
+      if (order.paymentStatus === "paid" && Number(order.total || 0) > 0) {
         const adminWallet = await tx.wallet.findFirst({ where: { ownerModel: "Admin" }, orderBy: { createdAt: "asc" } });
         if (adminWallet) {
-          const debit = await tx.wallet.updateMany({ where: { id: adminWallet.id, balance: { gte: order.total } }, data: { balance: { decrement: order.total } } });
+          const debit = await tx.wallet.updateMany({
+            where: { id: adminWallet.id, balance: { gte: order.total } },
+            data: { balance: { decrement: order.total } },
+          });
           if (debit.count === 1) {
-            const userWallet = await tx.wallet.upsert({ where: { ownerId_ownerModel: { ownerId: order.userId, ownerModel: "User" } }, create: { ownerId: order.userId, ownerModel: "User", balance: order.total }, update: { balance: { increment: order.total } } });
-            await tx.walletTransaction.createMany({ data: [
-              { walletId: adminWallet.id, type: "debit", amount: order.total, transactionType: "refund", orderId: order.id, description: `Cancellation refund for ${order.orderCode}`, metadata: { source, reason } },
-              { walletId: userWallet.id, type: "credit", amount: order.total, transactionType: "refund", orderId: order.id, description: `Refund for cancelled Order ${order.orderCode}`, metadata: { source, reason } },
-            ] });
+            const userWallet = await tx.wallet.upsert({
+              where: { ownerId_ownerModel: { ownerId: order.userId, ownerModel: "User" } },
+              create: { ownerId: order.userId, ownerModel: "User", balance: order.total },
+              update: { balance: { increment: order.total } },
+            });
+            await tx.walletTransaction.createMany({
+              data: [
+                {
+                  walletId: adminWallet.id,
+                  type: "debit",
+                  amount: order.total,
+                  transactionType: "refund",
+                  orderId: order.id,
+                  reference: order.paymentReference || order.orderCode,
+                  idempotencyKey: `${refundKey}:admin_debit`,
+                  description: `Cancellation refund for ${order.orderCode}`,
+                  metadata: { source, reason },
+                },
+                {
+                  walletId: userWallet.id,
+                  type: "credit",
+                  amount: order.total,
+                  transactionType: "refund",
+                  orderId: order.id,
+                  reference: order.paymentReference || order.orderCode,
+                  idempotencyKey: `${refundKey}:user_credit`,
+                  description: `Refund for cancelled Order ${order.orderCode}`,
+                  metadata: { source, reason },
+                },
+              ],
+            });
             credited = true;
           }
         }
+
+        if (credited) {
+          await tx.order.update({
+            where: { id: order.id },
+            data: { paymentStatus: "refunded" },
+          });
+          if (order.paymentReference) {
+            await tx.paymentAttempt.updateMany({
+              where: { reference: order.paymentReference },
+              data: { status: "refunded", recoveryState: "refunded", refundedAt: new Date() },
+            });
+          }
+        }
+
+        refund = await tx.refund.create({
+          data: {
+            orderId: order.id,
+            userId: order.userId,
+            amount: BigInt(order.total),
+            reason,
+            status: credited ? "completed" : "pending",
+            idempotencyKey: refundKey,
+            paymentReference: order.paymentReference || null,
+            refundChannel: "wallet",
+            walletAmountKobo: BigInt(order.total),
+            externalAmountKobo: 0n,
+            reconciliationStatus: credited ? "reconciled" : "requires_review",
+            reconciledAt: credited ? new Date() : null,
+            completedAt: credited ? new Date() : null,
+            metadata: { walletCreditSucceeded: credited, source },
+          },
+        });
       }
-      const statusLog = Array.isArray(order.statusLog) ? order.statusLog : [];
-      await tx.order.update({ where: { id: order.id }, data: { orderStatus: "cancelled", paymentStatus: order.paymentStatus === "paid" && credited ? "refunded" : order.paymentStatus, statusLog: [...statusLog, { status: "cancelled", changedBy, timestamp: new Date().toISOString() }] } });
-      await tx.vendorOrder.updateMany({ where: { userOrderId: order.id, orderStatus: { notIn: ["delivered", "completed"] } }, data: { orderStatus: "cancelled" } });
-      if (order.paymentStatus === "paid") refund = await tx.refund.create({ data: { orderId: order.id, userId: order.userId, amount: BigInt(order.total), reason, status: credited ? "completed" : "pending", metadata: { walletCreditSucceeded: credited, source } } });
+
+      await tx.vendorOrder.updateMany({
+        where: { userOrderId: order.id, orderStatus: { notIn: ["delivered", "completed"] } },
+        data: { orderStatus: "cancelled", escrowAmount: 0 },
+      });
+
+      return { order, refund: refund || { amount: 0, status: "not_required" }, vendorOrders: order.vendorOrders };
     }, { isolationLevel: "Serializable" });
-    return { order, refund: refund || { amount: 0, status: "not_required" }, vendorOrders: order.vendorOrders };
   },
 
   async autoCancelStalePendingOrders({ olderThanMinutes = 10, limit = 50 } = {}) {

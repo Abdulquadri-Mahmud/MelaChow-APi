@@ -829,37 +829,96 @@ export const adminOrdersRepository = {
     const adminLegacyId = adminId ? String(adminId) : "";
 
     let refundResult = null;
-    await prisma.$transaction(async (tx) => {
-      let paymentStatus = order.paymentStatus;
-      if (status === "cancelled" && order.paymentStatus === "paid") {
-        const existing = await tx.refund.findFirst({ where: { orderId: order.id } });
+    const txOutcome = await prisma.$transaction(async (tx) => {
+      const freshOrder = await tx.order.findUnique({
+        where: { id: order.id },
+        include: { vendorOrders: true },
+      });
+      if (!freshOrder) return { error: { success: false, status: 404, message: "Order not found" } };
+
+      let paymentStatus = freshOrder.paymentStatus;
+      if (status === "cancelled" && freshOrder.paymentStatus === "paid") {
+        const hasReleasedEscrow = (freshOrder.vendorOrders || []).some((vo) => vo.escrowReleased);
+        if (hasReleasedEscrow) {
+          return {
+            error: {
+              success: false,
+              status: 409,
+              message: "Cannot cancel and auto-refund an order whose vendor escrow has already been released. Use Support Wallet Refund with liability allocation instead.",
+            },
+          };
+        }
+
+        const refundKey = `order_cancel_refund:${freshOrder.id}`;
+        const existing = await tx.refund.findFirst({
+          where: { OR: [{ idempotencyKey: refundKey }, { orderId: freshOrder.id }] },
+        });
         if (existing) {
           refundResult = { status: existing.status, amount: Number(existing.amount) };
-          paymentStatus = existing.status === "completed" ? "refunded" : order.paymentStatus;
+          paymentStatus = existing.status === "completed" ? "refunded" : freshOrder.paymentStatus;
         } else {
-          const refundAmount = order.total;
+          const refundAmount = freshOrder.total;
           const adminWallet = await tx.wallet.findFirst({ where: { ownerModel: "Admin" }, orderBy: { createdAt: "asc" } });
           let credited = false;
-          if (adminWallet) {
+          if (adminWallet && refundAmount > 0) {
             const debited = await tx.wallet.updateMany({ where: { id: adminWallet.id, balance: { gte: refundAmount } }, data: { balance: { decrement: refundAmount } } });
             if (debited.count === 1) {
-              const userWallet = await tx.wallet.upsert({ where: { ownerId_ownerModel: { ownerId: order.userId, ownerModel: "User" } }, create: { ownerId: order.userId, ownerModel: "User", balance: refundAmount }, update: { balance: { increment: refundAmount } } });
+              const userWallet = await tx.wallet.upsert({ where: { ownerId_ownerModel: { ownerId: freshOrder.userId, ownerModel: "User" } }, create: { ownerId: freshOrder.userId, ownerModel: "User", balance: refundAmount }, update: { balance: { increment: refundAmount } } });
               await tx.walletTransaction.createMany({ data: [
-                { walletId: adminWallet.id, type: "debit", amount: refundAmount, transactionType: "refund", orderId: order.id, description: `Refund to customer for Order ${order.orderCode} - ${reason || "admin_cancel"}`, metadata: { source: "postgres_admin_cancel_refund" } },
-                { walletId: userWallet.id, type: "credit", amount: refundAmount, transactionType: "refund", orderId: order.id, description: `Refund for cancelled Order ${order.orderCode}`, metadata: { source: "postgres_admin_cancel_refund" } },
+                { walletId: adminWallet.id, type: "debit", amount: refundAmount, transactionType: "refund", orderId: freshOrder.id, reference: freshOrder.paymentReference || freshOrder.orderCode, idempotencyKey: `${refundKey}:admin_debit`, description: `Refund to customer for Order ${freshOrder.orderCode} - ${reason || "admin_cancel"}`, metadata: { source: "postgres_admin_cancel_refund", adminId: adminLegacyId } },
+                { walletId: userWallet.id, type: "credit", amount: refundAmount, transactionType: "refund", orderId: freshOrder.id, reference: freshOrder.paymentReference || freshOrder.orderCode, idempotencyKey: `${refundKey}:user_credit`, description: `Refund for cancelled Order ${freshOrder.orderCode}`, metadata: { source: "postgres_admin_cancel_refund", adminId: adminLegacyId } },
               ] });
               credited = true;
               paymentStatus = "refunded";
             }
           }
-          const refund = await tx.refund.create({ data: { orderId: order.id, userId: order.userId, amount: BigInt(refundAmount), reason: reason || "admin_cancel", status: credited ? "completed" : "pending", metadata: { originalTotal: refundAmount, commissionRetained: 0, orderStatusAtCancellation: previousStatus, walletCreditSucceeded: credited, notes: credited ? "Full refund credited to customer wallet" : "Admin wallet missing or insufficient; manual wallet credit required" } } });
+          const refund = await tx.refund.create({
+            data: {
+              orderId: freshOrder.id,
+              userId: freshOrder.userId,
+              amount: BigInt(refundAmount),
+              reason: reason || "admin_cancel",
+              status: credited ? "completed" : "pending",
+              idempotencyKey: refundKey,
+              paymentReference: freshOrder.paymentReference || null,
+              refundChannel: "wallet",
+              walletAmountKobo: BigInt(refundAmount),
+              externalAmountKobo: 0n,
+              reconciliationStatus: credited ? "reconciled" : "requires_review",
+              reconciledAt: credited ? new Date() : null,
+              completedAt: credited ? new Date() : null,
+              metadata: { originalTotal: refundAmount, commissionRetained: 0, orderStatusAtCancellation: previousStatus, walletCreditSucceeded: credited, notes: credited ? "Full refund credited to customer wallet" : "Admin wallet missing or insufficient; manual wallet credit required" },
+            },
+          });
+          if (credited && freshOrder.paymentReference) {
+            await tx.paymentAttempt.updateMany({
+              where: { reference: freshOrder.paymentReference },
+              data: { status: "refunded", recoveryState: "refunded", refundedAt: new Date() },
+            });
+          }
           refundResult = { status: refund.status, amount: Number(refund.amount) };
         }
       }
 
-      await tx.order.update({ where: { id: order.id }, data: { orderStatus: status, paymentStatus, statusLog: [...statusLog, { status, changedBy: `admin:${adminLegacyId}`, timestamp: new Date().toISOString() }] } });
-      await tx.vendorOrder.updateMany({ where: { userOrderId: order.id }, data: { orderStatus: status } });
+      const freshLog = Array.isArray(freshOrder.statusLog) ? freshOrder.statusLog : statusLog;
+      await tx.order.update({ where: { id: freshOrder.id }, data: { orderStatus: status, paymentStatus, statusLog: [...freshLog, { status, changedBy: `admin:${adminLegacyId}`, timestamp: new Date().toISOString() }] } });
+      await tx.vendorOrder.updateMany({
+        where: { userOrderId: freshOrder.id, ...(status === "cancelled" ? { orderStatus: { notIn: ["delivered", "completed"] } } : {}) },
+        data: { orderStatus: status, ...(status === "cancelled" ? { escrowAmount: 0 } : {}) },
+      });
+      await tx.activityLog.create({
+        data: {
+          actorId: uuidPattern.test(adminLegacyId) ? adminLegacyId : null,
+          actorModel: "Admin",
+          action: "ADMIN_ORDER_STATUS_OVERRIDE",
+          targetId: freshOrder.id,
+          targetModel: "Order",
+          metadata: { orderCode: freshOrder.orderCode, previousStatus, newStatus: status, reason: reason || "", refund: refundResult },
+        },
+      });
+      return { ok: true };
     }, { isolationLevel: "Serializable" });
+    if (txOutcome?.error) return txOutcome.error;
 
     return {
       success: true,
@@ -971,19 +1030,121 @@ export const adminOrdersRepository = {
     const statusLog = Array.isArray(vendorOrder.userOrder.statusLog) ? vendorOrder.userOrder.statusLog : [];
 
     const ensureSamkaHandoff = usesSamkaLogistics() && isPlatformManaged && status === "ready_for_pickup";
-    const [updatedVendorOrder] = await prisma.$transaction([
-      prisma.vendorOrder.update({
+    const { updatedVendorOrder, refundResult } = await prisma.$transaction(async (tx) => {
+      const freshOrder = await tx.order.findUnique({
+        where: { id: vendorOrder.userOrderId },
+        include: { vendorOrders: { select: { id: true, orderStatus: true, escrowReleased: true } } },
+      });
+
+      const updatedVO = await tx.vendorOrder.update({
         where: { id: vendorOrder.id },
-        data: { orderStatus: status },
+        data: {
+          orderStatus: status,
+          ...(status === "cancelled" ? { escrowAmount: 0 } : {}),
+        },
         include: {
           restaurant: { select: { id: true, legacyMongoId: true, storeName: true, deliveryManagedBy: true } },
           userOrder: { select: { id: true, legacyMongoId: true, orderCode: true, total: true, userId: true } },
         },
-      }),
-      prisma.order.update({
+      });
+
+      let nextPaymentStatus = freshOrder?.paymentStatus;
+      let txRefund = null;
+
+      // CRITICAL FIX: When a vendor cancels a paid order in PostgreSQL (and escrow has not been released),
+      // atomically refund the customer's wallet and create an idempotent Refund record so funds are never trapped.
+      if (
+        status === "cancelled" &&
+        parentStatus === "cancelled" &&
+        freshOrder &&
+        freshOrder.paymentStatus === "paid" &&
+        !(freshOrder.vendorOrders || []).some((vo) => vo.escrowReleased)
+      ) {
+        const refundKey = `order_cancel_refund:${freshOrder.id}`;
+        const existingRefund = await tx.refund.findFirst({
+          where: { OR: [{ idempotencyKey: refundKey }, { orderId: freshOrder.id }] },
+        });
+        if (existingRefund) {
+          txRefund = { status: existingRefund.status, amount: Number(existingRefund.amount) };
+          if (existingRefund.status === "completed") nextPaymentStatus = "refunded";
+        } else if (Number(freshOrder.total || 0) > 0) {
+          const refundAmount = Number(freshOrder.total);
+          let credited = false;
+          const adminWallet = await tx.wallet.findFirst({ where: { ownerModel: "Admin" }, orderBy: { createdAt: "asc" } });
+          if (adminWallet) {
+            const debited = await tx.wallet.updateMany({
+              where: { id: adminWallet.id, balance: { gte: refundAmount } },
+              data: { balance: { decrement: refundAmount } },
+            });
+            if (debited.count === 1) {
+              const userWallet = await tx.wallet.upsert({
+                where: { ownerId_ownerModel: { ownerId: freshOrder.userId, ownerModel: "User" } },
+                create: { ownerId: freshOrder.userId, ownerModel: "User", balance: refundAmount },
+                update: { balance: { increment: refundAmount } },
+              });
+              await tx.walletTransaction.createMany({
+                data: [
+                  {
+                    walletId: adminWallet.id,
+                    type: "debit",
+                    amount: refundAmount,
+                    transactionType: "refund",
+                    orderId: freshOrder.id,
+                    reference: freshOrder.paymentReference || freshOrder.orderCode,
+                    idempotencyKey: `${refundKey}:admin_debit`,
+                    description: `Vendor cancellation refund for Order ${freshOrder.orderCode}`,
+                    metadata: { source: "postgres_vendor_cancel_refund", vendorId: vendor.id },
+                  },
+                  {
+                    walletId: userWallet.id,
+                    type: "credit",
+                    amount: refundAmount,
+                    transactionType: "refund",
+                    orderId: freshOrder.id,
+                    reference: freshOrder.paymentReference || freshOrder.orderCode,
+                    idempotencyKey: `${refundKey}:user_credit`,
+                    description: `Refund for restaurant-cancelled Order ${freshOrder.orderCode}`,
+                    metadata: { source: "postgres_vendor_cancel_refund", vendorId: vendor.id },
+                  },
+                ],
+              });
+              credited = true;
+              nextPaymentStatus = "refunded";
+            }
+          }
+          const createdRefund = await tx.refund.create({
+            data: {
+              orderId: freshOrder.id,
+              userId: freshOrder.userId,
+              amount: BigInt(refundAmount),
+              reason: "vendor_cancel",
+              status: credited ? "completed" : "pending",
+              idempotencyKey: refundKey,
+              paymentReference: freshOrder.paymentReference || null,
+              refundChannel: "wallet",
+              walletAmountKobo: BigInt(refundAmount),
+              externalAmountKobo: 0n,
+              reconciliationStatus: credited ? "reconciled" : "requires_review",
+              reconciledAt: credited ? new Date() : null,
+              completedAt: credited ? new Date() : null,
+              metadata: { source: "postgres_vendor_cancel_refund", vendorId: vendor.id, walletCreditSucceeded: credited },
+            },
+          });
+          if (credited && freshOrder.paymentReference) {
+            await tx.paymentAttempt.updateMany({
+              where: { reference: freshOrder.paymentReference },
+              data: { status: "refunded", recoveryState: "refunded", refundedAt: new Date() },
+            });
+          }
+          txRefund = { status: createdRefund.status, amount: Number(createdRefund.amount) };
+        }
+      }
+
+      await tx.order.update({
         where: { id: vendorOrder.userOrderId },
         data: {
           orderStatus: parentStatus,
+          ...(nextPaymentStatus ? { paymentStatus: nextPaymentStatus } : {}),
           statusLog: [
             ...statusLog,
             {
@@ -993,17 +1154,22 @@ export const adminOrdersRepository = {
             },
           ],
         },
-      }),
-      ...(ensureSamkaHandoff ? [prisma.logisticsDelivery.upsert({
-        where: { vendorOrderId: vendorOrder.id },
-        create: {
-          vendorOrderId: vendorOrder.id,
-          sourceOrderId: vendorOrder.id,
-          sourceOrderReference: vendorOrder.userOrder.orderCode + ":" + vendorOrder.id.slice(0, 8),
-        },
-        update: {},
-      })] : []),
-    ]);
+      });
+
+      if (ensureSamkaHandoff) {
+        await tx.logisticsDelivery.upsert({
+          where: { vendorOrderId: vendorOrder.id },
+          create: {
+            vendorOrderId: vendorOrder.id,
+            sourceOrderId: vendorOrder.id,
+            sourceOrderReference: vendorOrder.userOrder.orderCode + ":" + vendorOrder.id.slice(0, 8),
+          },
+          update: {},
+        });
+      }
+
+      return { updatedVendorOrder: updatedVO, refundResult: txRefund };
+    }, { isolationLevel: "Serializable" });
 
     return {
       success: true,

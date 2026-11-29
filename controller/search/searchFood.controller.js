@@ -314,7 +314,7 @@ const shapeSearchResult = (item, vendorMap, priceMap, categoryMap) => {
  */
 export const autocompleteFoods = async (req, res) => {
   try {
-    const { q, limit = 8 } = req.query;
+    const { q, limit = 8, city, state, addressId, lat, lng } = req.query;
 
     if (!q || q.trim().length < 2) {
       return res.status(200).json({ success: true, suggestions: [] });
@@ -322,9 +322,10 @@ export const autocompleteFoods = async (req, res) => {
 
     // ── Location resolution ──────────────────────────
     const searchRepository = usePostgresSearchReads() ? await getPostgresSearchRepository() : null;
-    const { vendorIds, userCity, userState } = searchRepository
-      ? await searchRepository.resolveLocationVendors({ req })
-      : await resolveLocationVendors(req, null, null);
+    const locationResolution = searchRepository
+      ? await searchRepository.resolveLocationVendors({ req, city, state, addressId, lat, lng })
+      : await resolveLocationVendors(req, city || null, state || null);
+    const { vendorIds, vendorMetaById, userCity, userState, radiusKm } = locationResolution;
 
     // Location known but zero vendors → empty result
     if (vendorIds !== null && vendorIds.length === 0) {
@@ -332,8 +333,8 @@ export const autocompleteFoods = async (req, res) => {
         success: true,
         count: 0,
         suggestions: [],
-        location: { city: userCity, state: userState },
-        message: `No results found in ${userCity || ""} ${userState || ""}`.trim(),
+        location: { city: userCity, state: userState, radiusKm },
+        message: "No results found within your delivery radius",
       });
     }
 
@@ -343,8 +344,10 @@ export const autocompleteFoods = async (req, res) => {
         q,
         limit,
         vendorIds: vendorIds === null ? null : vendorIds.map(String),
+        vendorMetaById,
         userCity,
         userState,
+        radiusKm,
       });
 
       return res.status(200).json(response);
@@ -467,6 +470,9 @@ export const searchFoods = async (req, res) => {
       limit = 10,
       state, // explicit override
       city, // explicit override
+      addressId,
+      lat,
+      lng,
       // minPrice + maxPrice INTENTIONALLY DROPPED
       // will be re-added post-launch via aggregation
     } = req.query;
@@ -476,24 +482,25 @@ export const searchFoods = async (req, res) => {
     const pageSize = Math.min(30, Math.max(1, Number(limit) || 10));
 
     // ── Location resolution ──────────────────────────
-    // Explicit city/state query params take priority
-    // over the user's saved address
+    // GPS coordinates + admin discoveryDistanceKm take priority
     const searchRepository = usePostgresSearchReads() ? await getPostgresSearchRepository() : null;
-    const { vendorIds, userCity, userState } = searchRepository
-      ? await searchRepository.resolveLocationVendors({ req, city, state })
+    const locationResolution = searchRepository
+      ? await searchRepository.resolveLocationVendors({ req, city, state, addressId, lat, lng })
       : await resolveLocationVendors(req, city, state);
+    const { vendorIds, vendorMetaById, userCity, userState, radiusKm } = locationResolution;
 
     // Location known but zero vendors → short-circuit
     if (vendorIds !== null && vendorIds.length === 0) {
       return res.status(200).json({
         success: true,
-        message: `No vendors found in ${userCity || ""} ${userState || ""}`.trim(),
+        message: "No restaurants found within your delivery radius",
         count: 0,
         total: 0,
         data: [],
         vendors: [],
         city: userCity || "Unknown",
         state: userState || "Unknown",
+        radiusKm,
       });
     }
 
@@ -511,8 +518,10 @@ export const searchFoods = async (req, res) => {
         page: currentPage,
         limit: pageSize,
         vendorIds: vendorIds === null ? null : vendorIds,
+        vendorMetaById,
         userCity,
         userState,
+        radiusKm,
       });
       return res.status(200).json(response);
     }
@@ -741,12 +750,20 @@ export const searchFoods = async (req, res) => {
  */
 export const getTrendingSearches = async (req, res) => {
   try {
-    const { limit = 10, state } = req.query;
+    const { limit = 10, state, city, addressId, lat, lng } = req.query;
 
     if (usePostgresSearchReads()) {
       const searchRepository = await getPostgresSearchRepository();
-      const trending = await searchRepository.trending({ limit, state });
-      return res.status(200).json({ success: true, count: trending.length, trending });
+      const { vendorIds, radiusKm } = await searchRepository.resolveLocationVendors({
+        req,
+        city,
+        state,
+        addressId,
+        lat,
+        lng,
+      });
+      const trending = await searchRepository.trending({ limit, state, vendorIds });
+      return res.status(200).json({ success: true, count: trending.length, radiusKm, trending });
     }
 
     const filter = {

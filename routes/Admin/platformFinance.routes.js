@@ -42,6 +42,18 @@ import {
     getPaystackTransactionTotalsAdmin,
     getPaystackTransactionsAdmin,
 } from "../../controller/Admin/finance/paystackTransactions.controller.js";
+import {
+    getReconciliationOverviewAdmin,
+    listReconciliationRunsAdmin,
+    getReconciliationRunDetailAdmin,
+    listReconciliationTransactionsAdmin,
+    getReconciliationTransactionDetailAdmin,
+    listReconciliationDiscrepanciesAdmin,
+    triggerManualReconciliationAdmin,
+    reconcileSingleTransactionAdmin,
+    resolveDiscrepancyAdmin,
+    runIntegrityChecksAdmin,
+} from "../../controller/Admin/finance/reconciliation.controller.js";
 
 const router = express.Router();
 
@@ -55,6 +67,16 @@ router.get("/payment-recovery", financeAdminOnly, getPaymentRecoveryList);
 router.post("/payment-recovery/:reference/reconcile", financeAdminOnly, reconcilePaymentReference);
 router.get("/daily-snapshot", financeAdminOnly, getDailyFinancialSnapshot);
 router.get("/reconciliation", financeAdminOnly, getReconciliationSnapshot);
+router.get("/reconciliation/overview", financeAdminOnly, getReconciliationOverviewAdmin);
+router.get("/reconciliation/runs", financeAdminOnly, listReconciliationRunsAdmin);
+router.get("/reconciliation/runs/:runId", financeAdminOnly, getReconciliationRunDetailAdmin);
+router.get("/reconciliation/transactions", financeAdminOnly, listReconciliationTransactionsAdmin);
+router.get("/reconciliation/transactions/:idOrRef", financeAdminOnly, getReconciliationTransactionDetailAdmin);
+router.post("/reconciliation/transactions/:reference/reconcile", financeAdminOnly, reconcileSingleTransactionAdmin);
+router.get("/reconciliation/discrepancies", financeAdminOnly, listReconciliationDiscrepanciesAdmin);
+router.post("/reconciliation/discrepancies/:id/resolve", financeAdminOnly, resolveDiscrepancyAdmin);
+router.post("/reconciliation/trigger", financeAdminOnly, triggerManualReconciliationAdmin);
+router.post("/reconciliation/integrity-checks", financeAdminOnly, runIntegrityChecksAdmin);
 router.get("/order-profit-breakdown", financeAdminOnly, getOrderProfitBreakdown);
 router.get("/daily-report", financeAdminOnly, getDailyFinanceReport);
 router.get("/daily-report/export", financeAdminOnly, exportDailyFinanceReport);

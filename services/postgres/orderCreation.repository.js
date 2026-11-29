@@ -402,7 +402,15 @@ export const postgresOrderCreationRepository = {
             vendorDeliveryFees: { include: { restaurant: { select: { legacyMongoId: true } } } },
           },
         });
-        if (existing) return { order: orderShape(existing), idempotent: true };
+        if (existing) {
+          if (existing.userId !== customerId) {
+            const err = new Error("Idempotency key belongs to another user.");
+            err.code = "IDEMPOTENCY_KEY_CONFLICT";
+            err.statusCode = 409;
+            throw err;
+          }
+          return { order: orderShape(existing), idempotent: true };
+        }
       }
 
       const { normalizedItems, vendorItemsMap } = await normalizeOrderItems(tx, items);

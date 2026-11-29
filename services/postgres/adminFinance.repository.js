@@ -651,7 +651,7 @@ const adminFinanceRepositoryKobo = {
       const vendorPayoutsTotal = vendorWithdrawals.reduce((sum, row) => sum + numberValue(row.netAmount), 0);
       const vendorTransferFees = vendorWithdrawals.reduce((sum, row) => sum + numberValue(row.transferFee), 0);
       const riderPayoutsTotal = riderWithdrawals.reduce((sum, row) => sum + numberValue(row.requestedAmount), 0);
-      const riderTransferFeeCost = riderWithdrawals.reduce((sum, row) => sum + calculatePaystackTransferFee(numberValue(row.requestedAmount)), 0);
+      const riderTransferFeeCost = riderWithdrawals.reduce((sum, row) => sum + Math.round(calculatePaystackTransferFee(numberValue(row.requestedAmount) / 100) * 100), 0);
       const invalidReleased = released.filter((row) => row.userOrder.paymentStatus !== "paid");
       return {
         moneyIn: orders.reduce((sum, row) => sum + row.total, 0), moneyInOrderCount: orders.length,
@@ -672,20 +672,52 @@ const adminFinanceRepositoryKobo = {
   },
 
   async getReconciliationSnapshot() {
-    const [admin, escrow, vendor, rider, pendingVendor, pendingRider] = await Promise.all([
+    const [admin, escrow, vendor, rider, customerWallets, pendingVendor, pendingRider, pendingRefunds] = await Promise.all([
       prisma.wallet.aggregate({ where: { ownerModel: "Admin" }, _sum: { balance: true } }),
-      prisma.vendorOrder.aggregate({ where: { escrowReleased: false, userOrder: { paymentStatus: "paid" } }, _sum: { escrowAmount: true } }),
+      prisma.vendorOrder.aggregate({
+        where: {
+          escrowReleased: false,
+          orderStatus: { notIn: ["cancelled", "failed", "refunded"] },
+          userOrder: { paymentStatus: "paid" },
+        },
+        _sum: { escrowAmount: true },
+      }),
       prisma.wallet.aggregate({ where: { ownerModel: "Vendor" }, _sum: { balance: true } }),
       prisma.wallet.aggregate({ where: { ownerModel: "Rider" }, _sum: { balance: true } }),
+      prisma.wallet.aggregate({ where: { ownerModel: "User" }, _sum: { balance: true } }),
       prisma.withdrawal.aggregate({ where: { status: { in: ["pending", "processing"] } }, _sum: { requestedAmount: true } }),
       prisma.riderWithdrawal.aggregate({ where: { status: { in: ["pending", "processing"] } }, _sum: { requestedAmount: true } }),
+      prisma.refund.aggregate({ where: { status: { in: ["pending", "processing"] } }, _sum: { amount: true } }),
     ]);
-    const internalLedgerBalance = admin._sum.balance || 0, escrowHeld = escrow._sum.escrowAmount || 0;
-    const vendorPayables = vendor._sum.balance || 0, riderPayables = rider._sum.balance || 0;
-    const pendingVendorPayouts = pendingVendor._sum.requestedAmount || 0, pendingRiderPayouts = pendingRider._sum.requestedAmount || 0;
-    const totalOwed = vendorPayables + riderPayables;
+    const internalLedgerBalance = admin._sum.balance || 0;
+    const escrowHeld = escrow._sum.escrowAmount || 0;
+    const vendorPayables = vendor._sum.balance || 0;
+    const riderPayables = rider._sum.balance || 0;
+    const customerWalletLiabilities = customerWallets._sum.balance || 0;
+    const pendingRefundLiabilities = Number(pendingRefunds._sum.amount || 0n);
+    const pendingVendorPayouts = pendingVendor._sum.requestedAmount || 0;
+    const pendingRiderPayouts = pendingRider._sum.requestedAmount || 0;
+    const totalOwed = vendorPayables + riderPayables + customerWalletLiabilities + pendingRefundLiabilities;
     const availableAfterObligations = internalLedgerBalance - escrowHeld - totalOwed;
-    return { success: true, data: { moneyUnit: "kobo", internalLedgerBalance, escrowHeld, vendorPayables, riderPayables, totalOwed, pendingVendorPayouts, pendingRiderPayouts, totalPendingPayouts: pendingVendorPayouts + pendingRiderPayouts, availableAfterObligations, flagged: availableAfterObligations < 0, generatedAt: new Date() } };
+    return {
+      success: true,
+      data: {
+        moneyUnit: "kobo",
+        internalLedgerBalance,
+        escrowHeld,
+        vendorPayables,
+        riderPayables,
+        customerWalletLiabilities,
+        pendingRefundLiabilities,
+        totalOwed,
+        pendingVendorPayouts,
+        pendingRiderPayouts,
+        totalPendingPayouts: pendingVendorPayouts + pendingRiderPayouts,
+        availableAfterObligations,
+        flagged: availableAfterObligations < 0,
+        generatedAt: new Date(),
+      },
+    };
   },
 
   async getOrderProfitBreakdown({ startDate, endDate, page = 1, limit = 25 } = {}) {

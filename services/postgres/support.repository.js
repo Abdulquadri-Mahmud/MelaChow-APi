@@ -24,13 +24,59 @@ export const supportRepository = {
       const existing=await tx.supportRefundSettlement.findUnique({where:{ticketId:id}});if(existing)return existing;
       const ticket=await tx.supportTicket.findUnique({where:{id}});if(!ticket?.orderId)throw new Error("This support ticket must be linked to an order before a refund can be approved.");
       const order=await tx.order.findUnique({where:{id:ticket.orderId},include:{vendorOrders:true}});if(!order||order.userId!==ticket.userId)throw new Error("Order ownership could not be verified.");if(order.paymentStatus!=="paid")throw new Error("Only paid orders can receive a wallet refund.");if(amount<=0||amount>order.total)throw new Error("Refund amount must be greater than zero and cannot exceed the order total.");
+      // Enforce cumulative order-level refund cap across BOTH Refund and SupportRefundSettlement tables
+      const [priorRefunds,priorSupportRefunds]=await Promise.all([
+        tx.refund.aggregate({where:{orderId:order.id,status:{in:["pending","processing","completed"]}},_sum:{amount:true}}),
+        tx.supportRefundSettlement.aggregate({where:{orderId:order.id},_sum:{refundAmount:true}}),
+      ]);
+      const alreadyRefundedKobo=Number(priorRefunds._sum.amount||0n)+Number(priorSupportRefunds._sum.refundAmount||0n);
+      const remainingRefundableKobo=Math.max(0,Number(order.total||0)-alreadyRefundedKobo);
+      if(amount>remainingRefundableKobo){throw new Error(`Refund exceeds remaining refundable balance (₦${(remainingRefundableKobo/100).toLocaleString()} remaining of ₦${(order.total/100).toLocaleString()}).`);}
       const liabilityKobo=liabilities.map(x=>({...x,amountKobo:Math.round(Number(x.amount||0)*100)}));if(liabilityKobo.reduce((s,x)=>s+x.amountKobo,0)!==amount)throw new Error("Liability split must equal the customer refund amount.");
-      const adminWallet=await tx.wallet.findFirst({where:{ownerModel:"Admin"}});if(!adminWallet)throw new Error("Platform wallet not found.");
+      const adminWallet=await tx.wallet.findFirst({where:{ownerModel:"Admin"},orderBy:{createdAt:"asc"}});if(!adminWallet)throw new Error("Platform wallet not found.");
       const customerWallet=await tx.wallet.upsert({where:{ownerId_ownerModel:{ownerId:order.userId,ownerModel:"User"}},create:{ownerId:order.userId,ownerModel:"User"},update:{}});
       const settled=[];
-      for(const input of liabilityKobo){if(input.amountKobo<=0)continue;let partyId=null,recoverySource="platform",recovered=0;if(input.party==="vendor"){partyId=await resolve(tx.vendor,input.partyId)||order.vendorOrders[0]?.restaurantId;if(!partyId)throw new Error("Vendor liability requires an order restaurant.");const vo=order.vendorOrders.find(v=>v.restaurantId===partyId)||order.vendorOrders[0];const fromEscrow=vo&&!vo.escrowReleased?Math.min(input.amountKobo,vo.escrowAmount):0;if(fromEscrow){await tx.vendorOrder.update({where:{id:vo.id},data:{escrowAmount:{decrement:fromEscrow}}});recovered+=fromEscrow;recoverySource="escrow";}const remaining=input.amountKobo-recovered;if(remaining){const w=await tx.wallet.upsert({where:{ownerId_ownerModel:{ownerId:partyId,ownerModel:"Vendor"}},create:{ownerId:partyId,ownerModel:"Vendor",balance:-remaining},update:{balance:{decrement:remaining}}});await tx.walletTransaction.create({data:{walletId:w.id,type:"debit",amount:remaining,transactionType:"manual_debit",orderId:order.id,description:`Support refund liability for order ${order.orderCode}`}});recovered+=remaining;recoverySource="wallet";}}else if(input.party==="rider"){partyId=await resolve(tx.rider,input.partyId)||order.riderId;if(!partyId)throw new Error("Rider liability requires an assigned rider.");const w=await tx.wallet.upsert({where:{ownerId_ownerModel:{ownerId:partyId,ownerModel:"Rider"}},create:{ownerId:partyId,ownerModel:"Rider",balance:-input.amountKobo},update:{balance:{decrement:input.amountKobo}}});await tx.walletTransaction.create({data:{walletId:w.id,type:"debit",amount:input.amountKobo,transactionType:"manual_debit",orderId:order.id,description:`Support refund liability for order ${order.orderCode}`}});recovered=input.amountKobo;recoverySource="wallet";}settled.push({party:input.party,partyId,amount:input.amountKobo/100,recoverySource,recoveredAmount:recovered/100,outstandingAmount:0});}
-      await tx.wallet.update({where:{id:adminWallet.id},data:{balance:{decrement:amount}}});await tx.wallet.update({where:{id:customerWallet.id},data:{balance:{increment:amount}}});await tx.walletTransaction.createMany({data:[{walletId:adminWallet.id,type:"debit",amount,transactionType:"refund",orderId:order.id,description:`Customer wallet refund for support ticket ${ticket.ticketNumber}`},{walletId:customerWallet.id,type:"credit",amount,transactionType:"refund",orderId:order.id,description:`Support refund for order ${order.orderCode}`}]});
+      let recoveredFromPartnerWalletsKobo=0;
+      for(const input of liabilityKobo){
+        if(input.amountKobo<=0)continue;
+        let partyId=null,recoverySource="platform",recovered=0;
+        if(input.party==="vendor"){
+          partyId=await resolve(tx.vendor,input.partyId)||order.vendorOrders[0]?.restaurantId;
+          if(!partyId)throw new Error("Vendor liability requires an order restaurant.");
+          const vo=order.vendorOrders.find(v=>v.restaurantId===partyId)||order.vendorOrders[0];
+          const fromEscrow=vo&&!vo.escrowReleased?Math.min(input.amountKobo,vo.escrowAmount):0;
+          if(fromEscrow){await tx.vendorOrder.update({where:{id:vo.id},data:{escrowAmount:{decrement:fromEscrow}}});recovered+=fromEscrow;recoverySource="escrow";}
+          const remaining=input.amountKobo-recovered;
+          if(remaining){
+            const w=await tx.wallet.upsert({where:{ownerId_ownerModel:{ownerId:partyId,ownerModel:"Vendor"}},create:{ownerId:partyId,ownerModel:"Vendor",balance:-remaining},update:{balance:{decrement:remaining}}});
+            await tx.walletTransaction.create({data:{walletId:w.id,type:"debit",amount:remaining,transactionType:"manual_debit",orderId:order.id,reference:ticket.ticketNumber,idempotencyKey:`support_refund_vendor_debit:${id}:${partyId}`,description:`Support refund liability for order ${order.orderCode}`}});
+            recovered+=remaining;recoveredFromPartnerWalletsKobo+=remaining;recoverySource="wallet";
+          }
+        }else if(input.party==="rider"){
+          partyId=await resolve(tx.rider,input.partyId)||order.riderId;
+          if(!partyId)throw new Error("Rider liability requires an assigned rider.");
+          const w=await tx.wallet.upsert({where:{ownerId_ownerModel:{ownerId:partyId,ownerModel:"Rider"}},create:{ownerId:partyId,ownerModel:"Rider",balance:-input.amountKobo},update:{balance:{decrement:input.amountKobo}}});
+          await tx.walletTransaction.create({data:{walletId:w.id,type:"debit",amount:input.amountKobo,transactionType:"manual_debit",orderId:order.id,reference:ticket.ticketNumber,idempotencyKey:`support_refund_rider_debit:${id}:${partyId}`,description:`Support refund liability for order ${order.orderCode}`}});
+          recovered=input.amountKobo;recoveredFromPartnerWalletsKobo+=input.amountKobo;recoverySource="wallet";
+        }
+        settled.push({party:input.party,partyId,amount:input.amountKobo/100,recoverySource,recoveredAmount:recovered/100,outstandingAmount:0});
+      }
+      // Only debit adminWallet for the portion NOT already recovered from vendor/rider wallets (prevents double-debit)
+      const adminNetDebitKobo=Math.max(0,amount-recoveredFromPartnerWalletsKobo);
+      if(adminNetDebitKobo>0){
+        await tx.wallet.update({where:{id:adminWallet.id},data:{balance:{decrement:adminNetDebitKobo}}});
+        await tx.walletTransaction.create({data:{walletId:adminWallet.id,type:"debit",amount:adminNetDebitKobo,transactionType:"refund",orderId:order.id,reference:ticket.ticketNumber,idempotencyKey:`support_refund_admin_debit:${id}`,description:`Customer wallet refund for support ticket ${ticket.ticketNumber}`}});
+      }
+      await tx.wallet.update({where:{id:customerWallet.id},data:{balance:{increment:amount}}});
+      await tx.walletTransaction.create({data:{walletId:customerWallet.id,type:"credit",amount,transactionType:"refund",orderId:order.id,reference:ticket.ticketNumber,idempotencyKey:`support_refund_user_credit:${id}`,description:`Support refund for order ${order.orderCode}`}});
+      if(alreadyRefundedKobo+amount>=Number(order.total||0)){
+        await tx.order.update({where:{id:order.id},data:{paymentStatus:"refunded"}});
+        if(order.paymentReference){await tx.paymentAttempt.updateMany({where:{reference:order.paymentReference},data:{status:"refunded",recoveryState:"refunded",refundedAt:new Date()}});}
+      } else if(order.paymentReference){
+        await tx.paymentAttempt.updateMany({where:{reference:order.paymentReference},data:{status:"partially_refunded",refundedAt:new Date()}});
+      }
       const adminId=await resolve(tx.admin,admin?._id);const timeline=Array.isArray(ticket.timeline)?ticket.timeline:[];timeline.push({action:"wallet_refund_approved",to:"resolved",note:`Wallet refund approved: ₦${amount/100}`,actorRole:"admin",actorId:String(admin?._id||""),createdAt:new Date().toISOString()});await tx.supportTicket.update({where:{id},data:{status:"resolved",resolvedAt:new Date(),timeline}});
+      await tx.activityLog.create({data:{actorId:adminId||null,actorModel:"Admin",action:"SUPPORT_WALLET_REFUND_APPROVED",targetId:order.id,targetModel:"Order",metadata:{ticketId:id,ticketNumber:ticket.ticketNumber,orderCode:order.orderCode,refundAmountKobo:amount,adminNetDebitKobo,recoveredFromPartnerWalletsKobo,liabilities:settled}}});
       return tx.supportRefundSettlement.create({data:{ticketId:id,orderId:order.id,customerId:order.userId,refundAmount:BigInt(amount),decision:settled.length>1?"shared":settled[0]?.party||"platform",liabilities:settled,reason,evidenceSummary,approvedBy:adminId,approvedByName:admin?.name||admin?.email||"Admin"}});
     },{isolationLevel:"Serializable"});
     return {...result,_id:legacy(result),refundAmount:Number(result.refundAmount)/100};

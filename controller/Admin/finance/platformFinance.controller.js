@@ -1099,6 +1099,23 @@ export const reconcilePaymentReference = async (req, res) => {
             return res.status(400).json({ success: false, message: "Payment reference is required" });
         }
 
+        if (usePostgresAdminFinanceReads()) {
+            const { reconcileSingleReference } = await import("../../../services/reconciliation/paymentReconciliation.service.js");
+            const result = await reconcileSingleReference(reference, {
+                allowAutoResolve: true,
+                admin: req.admin,
+            });
+            return res.status(result.outcome === "not_found" ? 404 : 200).json({
+                success: result.outcome !== "not_found",
+                message: result.autoResolved
+                    ? "Payment reconciled against Paystack and fulfilled automatically."
+                    : result.discrepancy?.summary || `Reconciliation status: ${result.outcome}`,
+                paystack: result.paystack || null,
+                recoveryState: result.outcome === "reconciled" ? "recovered" : result.outcome === "not_found" ? "missing_order" : "review",
+                reconciliation: result,
+            });
+        }
+
         const order = await Order.findOne({
             $or: [{ paymentReference: reference }, { orderId: reference }],
         });

@@ -39,6 +39,12 @@ import {
   isVendorVisiblePaymentStatus,
 } from "../../services/postgres/vendorOrders.repository.js";
 import { postgresPaymentRepository } from "../../services/postgres/payment.repository.js";
+import { walletRepository } from "../../services/postgres/wallet.repository.js";
+import {
+  DISCREPANCY_TYPES,
+  upsertDiscrepancy,
+} from "../../services/reconciliation/paymentReconciliation.service.js";
+import prisma from "../../config/prisma.js";
 import { applyTransferOutcome } from "../../services/transferReconciliation.service.js";
 import { cancelQueuedSamkaDeliveryForVendorOrder, dispatchSamkaDelivery, queueSamkaDelivery, usesSamkaLogistics } from "../../services/logistics/samkaLogistics.service.js";
 import {
@@ -64,11 +70,12 @@ function normalizePaystackMetadata(rawMetadata) {
 }
 
 const pendingPaystackStatuses = new Set(["ongoing", "pending", "processing", "queued"]);
-const failedPaystackStatuses = new Set(["failed", "abandoned", "reversed"]);
+const failedPaystackStatuses = new Set(["failed", "abandoned"]);
 
 const getPaystackVerificationState = (payData) => {
-  const status = payData?.status;
+  const status = String(payData?.status || "").toLowerCase();
   if (status === "success") return "success";
+  if (status === "reversed") return "reversed";
   if (pendingPaystackStatuses.has(status)) return "pending";
   if (failedPaystackStatuses.has(status)) return "failed";
   return "unknown";
@@ -101,7 +108,7 @@ const handlePostgresPaymentVerification = async ({ reference, userId = null, pos
   }
 
   const verifyResp = await axios.get(
-    `https://api.paystack.co/transaction/verify/${reference}`,
+    `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
     {
       headers: {
         Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
@@ -113,6 +120,43 @@ const handlePostgresPaymentVerification = async ({ reference, userId = null, pos
   const payData = verifyResp.data?.data;
 
   const providerState = getPaystackVerificationState(payData);
+  if (providerState === "reversed") {
+    await postgresPaymentRepository.recordPaymentAttemptEvent({
+      reference,
+      order,
+      payData,
+      status: "reversed",
+      recoveryState: "review",
+      type: "payment_provider_reversed",
+      message: "Paystack reports this payment was reversed; flagged for financial review",
+    });
+    await upsertDiscrepancy({
+      fingerprint: `external_reversed:${reference}`,
+      entityType: "order",
+      entityId: order.id,
+      reference,
+      orderId: order.id,
+      orderCode: order.orderCode,
+      userId: order.userId,
+      discrepancyType: DISCREPANCY_TYPES.REFUND_INCONSISTENCY,
+      severity: "critical",
+      status: "requires_review",
+      internalAmountKobo: Number(order.total || 0),
+      externalAmountKobo: Number(payData?.amount || 0),
+      internalStatus: order.paymentStatus,
+      externalStatus: "reversed",
+      summary: `Paystack reports payment ${reference} for Order ${order.orderCode} was reversed`,
+    }).catch(() => {});
+    return {
+      statusCode: 409,
+      body: {
+        success: false,
+        message: "Payment was reversed by the payment provider and has been flagged for review.",
+        paystack: { status: payData?.status || "reversed" },
+        order: postgresPaymentRepository.shapeOrder(order),
+      },
+    };
+  }
   if (providerState === "pending" || providerState === "unknown") {
     return {
       statusCode: providerState === "pending" ? 202 : 503,
@@ -994,6 +1038,13 @@ export const verifyPayment = async (req, res) => {
       if (postgresResult) {
         return res.status(postgresResult.statusCode).json(postgresResult.body);
       }
+      if (String(process.env.DB_PRIMARY_PROVIDER || "mongo").trim().toLowerCase() === "postgres") {
+        return res.status(404).json({
+          success: false,
+          message: "Order not found. Please contact support.",
+          debug: "ORDER_NOT_FOUND",
+        });
+      }
     }
 
     /* ========================================
@@ -1066,7 +1117,7 @@ export const verifyPayment = async (req, res) => {
      * 4️⃣ VERIFY WITH PAYSTACK
      * ======================================== */
     const verifyResp = await axios.get(
-      `https://api.paystack.co/transaction/verify/${reference}`,
+      `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
       {
         headers: {
           Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
@@ -1203,6 +1254,13 @@ export const verifyPaymentV2 = async (req, res) => {
       if (postgresResult) {
         return res.status(postgresResult.statusCode).json(postgresResult.body);
       }
+      if (String(process.env.DB_PRIMARY_PROVIDER || "mongo").trim().toLowerCase() === "postgres") {
+        return res.status(404).json({
+          success: false,
+          message: "Order not found. Please contact support.",
+          debug: "ORDER_NOT_FOUND",
+        });
+      }
     }
 
     /* ========================================
@@ -1274,7 +1332,7 @@ export const verifyPaymentV2 = async (req, res) => {
      * 4️⃣ VERIFY WITH PAYSTACK
      * ======================================== */
     const verifyResp = await axios.get(
-      `https://api.paystack.co/transaction/verify/${reference}`,
+      `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
       {
         headers: {
           Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
@@ -2394,64 +2452,279 @@ export const paystackWebhook = async (req, res) => {
   }
   const eventType = event.event;
 
+  const DETERMINISTIC_VALIDATION_CODES = new Set([
+    "PAYMENT_NOT_SUCCESSFUL",
+    "PAYMENT_REFERENCE_MISMATCH",
+    "PAYMENT_CURRENCY_MISMATCH",
+    "PAYMENT_FEES_DATA_MISSING",
+    "PAYMENT_AMOUNT_MISMATCH",
+    "SPLIT_WALLET_INSUFFICIENT_CREDITED",
+    "POSTGRES_ORDER_NOT_FULFILLABLE",
+    "WALLET_REFERENCE_USER_MISMATCH",
+  ]);
+
+  const rawReference = event.data?.reference || event.data?.transaction_reference || null;
+  const providerEventId = event.data?.id || event.id || null;
+  const webhookEventKey = `${eventType}:${providerEventId || rawReference || crypto.createHash("sha256").update(rawBody).digest("hex").slice(0, 16)}`;
+
+  // Durable Postgres webhook event audit + cross-instance idempotency guard
+  if (usePostgresPaymentWrites()) {
+    try {
+      const check = await postgresPaymentRepository.recordOrCheckWebhookEvent({
+        eventKey: webhookEventKey,
+        eventType,
+        providerEventId,
+        reference: rawReference,
+        payload: event,
+        signatureValid: true,
+      });
+      if (check.alreadyProcessed) {
+        return res.status(200).send("Webhook event already processed");
+      }
+    } catch (webhookLogErr) {
+      console.error("Failed to record Paystack webhook event:", webhookLogErr.message);
+      return res.status(500).send("Temporary webhook persistence error");
+    }
+  }
+
   /* -------------------------------
    * 2️⃣ ROUTE TRANSFER EVENTS
    * ------------------------------- */
-  if (eventType === "transfer.success") {
+  if (eventType === "transfer.success" || eventType === "transfer.failed" || eventType === "transfer.reversed") {
+    const transferStatus = eventType.split(".")[1];
     try {
-      await applyTransferOutcome({ reference: event.data?.reference, providerData: { ...event.data, status: "success" }, source: "webhook" });
+      await applyTransferOutcome({ reference: event.data?.reference, providerData: { ...event.data, status: transferStatus }, source: "webhook" });
+      if (usePostgresPaymentWrites()) {
+        await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "processed" });
+      }
+      return res.status(200).send(`Transfer ${transferStatus} processed`);
     } catch (err) {
-      console.error("❌ handleTransferSuccess error:", err.message);
-      return res.status(500).send("Transfer success processing failed");
+      console.error(`❌ ${eventType} error:`, err.message);
+      if (usePostgresPaymentWrites()) {
+        await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "failed", lastError: err.message });
+      }
+      return res.status(500).send(`Transfer ${transferStatus} processing failed`);
     }
-    return res.status(200).send("Transfer success processed");
   }
 
-  if (eventType === "transfer.failed") {
+  /* -------------------------------
+   * 2B️⃣ ROUTE REFUND & DISPUTE EVENTS (AUDIT & RECONCILIATION)
+   * ------------------------------- */
+  if (usePostgresPaymentWrites() && (eventType === "refund.pending" || eventType === "refund.processed" || eventType === "refund.failed")) {
     try {
-      await applyTransferOutcome({ reference: event.data?.reference, providerData: { ...event.data, status: "failed" }, source: "webhook" });
-    } catch (err) {
-      console.error("❌ handleTransferFailed error:", err.message);
-      return res.status(500).send("Transfer failure processing failed");
+      const txRef = event.data?.transaction_reference || event.data?.reference || null;
+      const extRefundId = event.data?.id ? String(event.data.id) : null;
+      const refundAmountKobo = Math.round(Number(event.data?.amount || 0));
+      const matchedRefund = txRef
+        ? await prisma.refund.findFirst({ where: { paymentReference: String(txRef) }, orderBy: { createdAt: "desc" } })
+        : null;
+
+      if (matchedRefund) {
+        const nextStatus = eventType === "refund.processed" ? "completed" : eventType === "refund.failed" ? "failed" : "processing";
+        await prisma.refund.update({
+          where: { id: matchedRefund.id },
+          data: {
+            externalRefundId: extRefundId || matchedRefund.externalRefundId,
+            status: nextStatus,
+            reconciliationStatus: eventType === "refund.processed" ? "reconciled" : eventType === "refund.failed" ? "requires_review" : "pending_reconciliation",
+            ...(eventType === "refund.processed" ? { reconciledAt: new Date(), completedAt: new Date() } : {}),
+          },
+        });
+      } else {
+        await upsertDiscrepancy({
+          fingerprint: `external_refund_unmatched:${extRefundId || txRef || webhookEventKey}`,
+          entityType: "refund",
+          entityId: extRefundId || txRef,
+          reference: txRef,
+          discrepancyType: DISCREPANCY_TYPES.REFUND_INCONSISTENCY,
+          severity: "high",
+          status: "requires_review",
+          internalAmountKobo: 0,
+          externalAmountKobo: refundAmountKobo,
+          internalStatus: "missing",
+          externalStatus: eventType,
+          summary: `Paystack sent '${eventType}' (₦${(refundAmountKobo / 100).toLocaleString()}) for ref '${txRef || "unknown"}' with no matching internal Refund record`,
+          details: { eventType, externalRefundId: extRefundId, txRef },
+        });
+      }
+      await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "processed" });
+      return res.status(200).send(`Webhook ${eventType} processed`);
+    } catch (refundErr) {
+      await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "failed", lastError: refundErr.message });
+      return res.status(500).send("Refund webhook processing failed");
     }
-    return res.status(200).send("Transfer failure processed");
   }
 
-  if (eventType === "transfer.reversed") {
+  if (usePostgresPaymentWrites() && eventType?.startsWith("charge.dispute.")) {
     try {
-      await applyTransferOutcome({ reference: event.data?.reference, providerData: { ...event.data, status: "reversed" }, source: "webhook" });
-    } catch (err) {
-      console.error("❌ handleTransferReversed error:", err.message);
-      return res.status(500).send("Transfer reversal processing failed");
+      const txRef = event.data?.transaction?.reference || event.data?.reference || null;
+      const disputeId = event.data?.id ? String(event.data.id) : webhookEventKey;
+      const disputeAmountKobo = Math.round(Number(event.data?.amount || 0));
+      const matchedOrder = txRef ? await postgresPaymentRepository.findOrderByPaymentReference(txRef) : null;
+      await upsertDiscrepancy({
+        fingerprint: `paystack_dispute:${disputeId}`,
+        entityType: matchedOrder ? "order" : "paystack_orphan",
+        entityId: matchedOrder?.id || disputeId,
+        reference: txRef,
+        orderId: matchedOrder?.id || null,
+        orderCode: matchedOrder?.orderCode || null,
+        userId: matchedOrder?.userId || null,
+        discrepancyType: DISCREPANCY_TYPES.DISPUTE_OPEN,
+        severity: "critical",
+        status: eventType === "charge.dispute.resolve" ? "open" : "requires_review",
+        externalAmountKobo: disputeAmountKobo,
+        internalStatus: matchedOrder?.paymentStatus || "unknown",
+        externalStatus: eventType,
+        summary: `Paystack chargeback event '${eventType}' on ${txRef || disputeId} (₦${(disputeAmountKobo / 100).toLocaleString()})`,
+        details: { disputeId, eventType, reason: event.data?.reason || null, resolution: event.data?.resolution || null },
+      });
+      await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "processed" });
+      return res.status(200).send(`Webhook ${eventType} recorded`);
+    } catch (disputeErr) {
+      await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "failed", lastError: disputeErr.message });
+      return res.status(500).send("Dispute webhook processing failed");
     }
-    return res.status(200).send("Transfer reversal processed");
+  }
+
+  if (usePostgresPaymentWrites() && eventType === "charge.failed") {
+    try {
+      if (rawReference) {
+        const failedOrder = await postgresPaymentRepository.findOrderByPaymentReference(rawReference);
+        if (failedOrder && failedOrder.paymentStatus === "pending") {
+          await postgresPaymentRepository.markOrderPaymentFailed(failedOrder, event.data);
+        }
+      }
+      await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "processed" });
+      return res.status(200).send("charge.failed processed");
+    } catch (failErr) {
+      await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "failed", lastError: failErr.message });
+      return res.status(500).send("charge.failed processing error");
+    }
   }
 
   if (eventType !== "charge.success") {
+    if (usePostgresPaymentWrites()) {
+      await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "ignored" });
+    }
     return res.status(200).send("Event ignored");
   }
 
-  const reference = event.data?.reference;
-  const providerEventId = event.data?.id || event.id || null;
-  const webhookEventKey = `${eventType}:${providerEventId || reference}`;
+  const reference = rawReference;
 
   if (!reference) {
     console.warn("Paystack charge.success webhook missing reference");
+    if (usePostgresPaymentWrites()) {
+      await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "review", lastError: "Missing reference" });
+    }
     return res.status(200).send("Webhook missing reference");
   }
 
   try {
     if (usePostgresPaymentWrites()) {
+      // A. Handle Customer Wallet Funding top-ups (W_FUND_* or metadata.type === 'wallet_funding')
+      const isWalletFunding = String(reference).startsWith("W_FUND_") || event.data?.metadata?.type === "wallet_funding";
+      if (isWalletFunding) {
+        const currency = String(event.data?.currency || "NGN").toUpperCase();
+        const amountKobo = Math.round(Number(event.data?.amount || 0));
+        const attempt = await postgresPaymentRepository.findPaymentAttemptByReference(reference);
+        const targetUserId = attempt?.userId || event.data?.metadata?.postgresUserId || event.data?.metadata?.userId || null;
+
+        if (currency !== "NGN" || amountKobo <= 0 || !targetUserId) {
+          await upsertDiscrepancy({
+            fingerprint: `wallet_webhook_review:${reference}`,
+            entityType: "payment_attempt",
+            entityId: attempt?.id || reference,
+            reference,
+            discrepancyType: currency !== "NGN" ? DISCREPANCY_TYPES.CURRENCY_MISMATCH : DISCREPANCY_TYPES.MISSING_INTERNAL_RECORD,
+            severity: "critical",
+            status: "requires_review",
+            externalAmountKobo: amountKobo,
+            externalStatus: "success",
+            currency,
+            summary: `Wallet funding webhook ${reference} could not be auto-credited (currency=${currency}, hasUser=${Boolean(targetUserId)})`,
+          });
+          await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "review", lastError: "Wallet funding webhook requires review" });
+          return res.status(200).send("Wallet funding webhook recorded for manual review");
+        }
+
+        try {
+          await walletRepository.fundUserWalletFromPaystack({
+            userId: targetUserId,
+            reference,
+            amountKobo,
+            feesKobo: event.data?.fees ?? null,
+            verificationSource: "paystack_webhook",
+            providerPayload: {
+              id: event.data?.id ? String(event.data.id) : null,
+              reference: event.data?.reference,
+              status: event.data?.status,
+              amount: amountKobo,
+              fees: event.data?.fees ?? null,
+              channel: event.data?.channel || null,
+              currency,
+              paid_at: event.data?.paid_at,
+            },
+          });
+          await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "processed" });
+          return res.status(200).send("Postgres wallet funding webhook processed");
+        } catch (walletErr) {
+          if (DETERMINISTIC_VALIDATION_CODES.has(walletErr?.code)) {
+            await upsertDiscrepancy({
+              fingerprint: `wallet_webhook_validation:${reference}`,
+              entityType: "payment_attempt",
+              entityId: attempt?.id || reference,
+              reference,
+              userId: attempt?.userId || null,
+              discrepancyType: DISCREPANCY_TYPES.AMOUNT_MISMATCH,
+              severity: "critical",
+              status: "requires_review",
+              externalAmountKobo: amountKobo,
+              externalStatus: "success",
+              summary: `Wallet funding webhook validation failed for ${reference}: ${walletErr.message}`,
+            });
+            await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "review", lastError: walletErr.message });
+            return res.status(200).send("Wallet funding webhook validation recorded for review");
+          }
+          await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "failed", lastError: walletErr.message });
+          return res.status(500).send("Temporary wallet funding webhook failure");
+        }
+      }
+
+      // B. Handle Order / Split-Order Payments in PostgreSQL
       const postgresOrder = await postgresPaymentRepository.findOrderByPaymentReference(reference);
       if (postgresOrder) {
         if (await postgresPaymentRepository.hasProcessedWebhookEvent(reference, webhookEventKey)) {
           console.log("Paystack Postgres webhook event already processed:", webhookEventKey);
+          await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "processed" });
           return res.status(200).send("Postgres webhook event already processed");
         }
 
         if (postgresOrder.paymentStatus === "paid") {
           console.log("⚡ Postgres order already paid, ignoring webhook:", reference);
+          await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "processed" });
           return res.status(200).send("Postgres order already processed");
+        }
+
+        if (postgresOrder.orderStatus === "cancelled" || postgresOrder.paymentStatus === "failed" || postgresOrder.paymentStatus === "refunded") {
+          await upsertDiscrepancy({
+            fingerprint: `late_payment_cancelled_order:${reference}`,
+            entityType: "order",
+            entityId: postgresOrder.id,
+            reference,
+            orderId: postgresOrder.id,
+            orderCode: postgresOrder.orderCode,
+            userId: postgresOrder.userId,
+            discrepancyType: DISCREPANCY_TYPES.EXTERNAL_SUCCESS_INTERNAL_PENDING,
+            severity: "critical",
+            status: "requires_review",
+            internalAmountKobo: Math.max(0, Number(postgresOrder.total || 0) - Number(postgresOrder.walletAmountKobo || 0)),
+            externalAmountKobo: Math.round(Number(event.data?.amount || 0)),
+            internalStatus: `${postgresOrder.paymentStatus}/${postgresOrder.orderStatus}`,
+            externalStatus: "success",
+            summary: `Late Paystack charge.success webhook arrived for ${postgresOrder.orderCode} which is already '${postgresOrder.orderStatus}/${postgresOrder.paymentStatus}'`,
+          });
+          await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "review", lastError: "Late webhook for cancelled/failed/refunded order" });
+          return res.status(200).send("Late webhook recorded for manual review");
         }
 
         try {
@@ -2466,6 +2739,7 @@ export const paystackWebhook = async (req, res) => {
             providerEventId,
             message: "Paystack charge.success webhook fulfilled Postgres order",
           });
+          await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "processed" });
           if (!fulfillment.idempotent) {
             trackOrderPaymentConfirmed(fulfillment.order, {
               userId: fulfillment.notificationContext?.userId || postgresOrder.user?.legacyMongoId || postgresOrder.userId,
@@ -2480,12 +2754,62 @@ export const paystackWebhook = async (req, res) => {
               console.error("Postgres webhook paid-order notification dispatch error:", err.message);
             });
           }
-        } catch (validationErr) {
-          console.error("Postgres webhook payment validation failed:", validationErr.message);
-          return res.status(200).send("Postgres webhook payment validation recorded for manual review");
+          return res.status(200).send("Postgres webhook payment verified and fulfilled");
+        } catch (err) {
+          if (DETERMINISTIC_VALIDATION_CODES.has(err?.code)) {
+            console.error("Postgres webhook payment validation failed:", err.message);
+            const discType =
+              err.code === "PAYMENT_CURRENCY_MISMATCH"
+                ? DISCREPANCY_TYPES.CURRENCY_MISMATCH
+                : err.code === "PAYMENT_REFERENCE_MISMATCH"
+                  ? DISCREPANCY_TYPES.REFERENCE_MISMATCH
+                  : DISCREPANCY_TYPES.AMOUNT_MISMATCH;
+            await upsertDiscrepancy({
+              fingerprint: `webhook_validation:${reference}:${err.code}`,
+              entityType: "order",
+              entityId: postgresOrder.id,
+              reference,
+              orderId: postgresOrder.id,
+              orderCode: postgresOrder.orderCode,
+              userId: postgresOrder.userId,
+              discrepancyType: discType,
+              severity: "critical",
+              status: "requires_review",
+              internalAmountKobo: Math.max(0, Number(postgresOrder.total || 0) - Number(postgresOrder.walletAmountKobo || 0)),
+              externalAmountKobo: Math.round(Number(event.data?.amount || 0)),
+              internalStatus: postgresOrder.paymentStatus,
+              externalStatus: "success",
+              summary: `Webhook validation blocked fulfillment for ${postgresOrder.orderCode}: ${err.message}`,
+              details: { code: err.code },
+            }).catch(() => {});
+            await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "review", lastError: err.message });
+            return res.status(200).send("Postgres webhook payment validation recorded for manual review");
+          }
+          // Transient DB / Serializable conflict / timeout: return 500 so Paystack safely retries!
+          console.error("❌ Transient Postgres webhook fulfillment failure (returning 500 for Paystack retry):", err.message);
+          await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "failed", lastError: err.message });
+          return res.status(500).send("Transient fulfillment error; please retry");
         }
+      }
 
-        return res.status(200).send("Postgres webhook payment verified and fulfilled");
+      // In Postgres-primary mode, do NOT fall through to disconnected MongoDB; record orphan discrepancy safely.
+      if (String(process.env.DB_PRIMARY_PROVIDER || "mongo").trim().toLowerCase() === "postgres") {
+        await upsertDiscrepancy({
+          fingerprint: `missing_internal_record:${reference}`,
+          entityType: "paystack_orphan",
+          entityId: providerEventId ? String(providerEventId) : reference,
+          reference,
+          discrepancyType: DISCREPANCY_TYPES.MISSING_INTERNAL_RECORD,
+          severity: "critical",
+          status: "requires_review",
+          internalAmountKobo: 0,
+          externalAmountKobo: Math.round(Number(event.data?.amount || 0)),
+          internalStatus: "missing",
+          externalStatus: "success",
+          summary: `Paystack charge.success webhook arrived for '${reference}' with no matching local Order or Wallet top-up`,
+        }).catch(() => {});
+        await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "review", lastError: "No matching Postgres order found" });
+        return res.status(200).send("Order not found; recorded for financial review");
       }
     }
 

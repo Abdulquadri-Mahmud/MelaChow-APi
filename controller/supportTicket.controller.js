@@ -406,8 +406,12 @@ export const approveSupportWalletRefund = async (req, res) => {
     const { amount, liabilities, reason, evidenceSummary = "" } = req.body || {};
     if (!Array.isArray(liabilities) || !liabilities.length) return res.status(400).json({ success: false, message: "Select at least one liable party and amount." });
     const settlement = await settleSupportRefund({ ticketId: req.params.ticketId, refundAmount: amount, liabilities, reason: cleanText(reason, 1000), evidenceSummary: cleanText(evidenceSummary, 2000), admin: req.admin });
-    const ticket = await SupportTicket.findById(req.params.ticketId);
-    await notifyCustomerSupport(ticket, "Your MelaChow wallet refund is complete", "₦" + settlement.refundAmount + " has been credited to your MelaChow wallet for ticket " + ticket.ticketNumber + ".");
+    const ticket = usePostgresSupportWrites()
+      ? await supportRepository.get(req.params.ticketId)
+      : await SupportTicket.findById(req.params.ticketId);
+    if (ticket) {
+      await notifyCustomerSupport(ticket, "Your MelaChow wallet refund is complete", "₦" + settlement.refundAmount + " has been credited to your MelaChow wallet for ticket " + ticket.ticketNumber + ".").catch(() => {});
+    }
     return res.status(201).json({ success: true, data: { settlement } });
   } catch (error) { return res.status(400).json({ success: false, message: error.message || "Unable to approve wallet refund." }); }
 };

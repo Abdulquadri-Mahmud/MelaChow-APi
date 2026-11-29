@@ -124,8 +124,13 @@ enum PaymentStatus {
 enum PaymentAttemptStatus {
   initialized
   pending
+  processing
   success
   failed
+  cancelled
+  reversed
+  refunded
+  partially_refunded
   amount_mismatch
   currency_mismatch
   provider_mismatch
@@ -138,6 +143,7 @@ enum PaymentRecoveryState {
   awaiting_verification
   recovered
   failed
+  refunded
   review
 }
 
@@ -1181,6 +1187,8 @@ model WalletTransaction {
   description     String?
   reportingAmount Int?                       @map("reporting_amount_kobo")
   orderId         String?                    @map("order_id") @db.Uuid
+  reference       String?
+  idempotencyKey  String?                    @unique @map("idempotency_key")
   date            DateTime                   @default(now())
   metadata        Json                       @default("{}")
   createdAt       DateTime                   @default(now()) @map("created_at")
@@ -1192,6 +1200,7 @@ model WalletTransaction {
   @@index([walletId, date])
   @@index([transactionType, date])
   @@index([orderId])
+  @@index([reference])
   @@map("wallet_transactions")
 }
 
@@ -1282,31 +1291,46 @@ model RiderWithdrawal {
 }
 
 model PaymentAttempt {
-  id                 String               @id @default(uuid()) @db.Uuid
-  legacyMongoId      String?              @unique @map("legacy_mongo_id")
-  reference          String               @unique
-  provider           String               @default("paystack")
-  orderId            String?              @map("order_id") @db.Uuid
-  orderCode          String               @default("") @map("order_code")
-  userId             String?              @map("user_id") @db.Uuid
-  status             PaymentAttemptStatus @default(initialized)
-  expectedAmount     BigInt               @default(0) @map("expected_amount_kobo")
-  expectedAmountKobo BigInt               @default(0) @map("legacy_expected_amount_kobo")
-  paidAmount         BigInt               @default(0) @map("paid_amount_kobo")
-  paidAmountKobo     BigInt               @default(0) @map("legacy_paid_amount_kobo")
-  currency           String               @default("NGN")
-  providerStatus     String               @default("") @map("provider_status")
-  gatewayResponse    String               @default("") @map("gateway_response")
-  authorizationUrl   String               @default("") @map("authorization_url")
-  accessCode         String               @default("") @map("access_code")
-  failureReason      String               @default("") @map("failure_reason")
-  recoveryState      PaymentRecoveryState @default(awaiting_verification) @map("recovery_state")
-  orderSnapshot      Json                 @default("{}") @map("order_snapshot")
-  cartSnapshot       Json                 @default("{}") @map("cart_snapshot")
-  providerPayload    Json                 @default("{}") @map("provider_payload")
-  events             Json                 @default("[]")
-  createdAt          DateTime             @default(now()) @map("created_at")
-  updatedAt          DateTime             @updatedAt @map("updated_at")
+  id                      String               @id @default(uuid()) @db.Uuid
+  legacyMongoId           String?              @unique @map("legacy_mongo_id")
+  reference               String               @unique
+  provider                String               @default("paystack")
+  providerReference       String?              @map("provider_reference")
+  transactionType         String               @default("order_payment") @map("transaction_type")
+  paymentMethod           String               @default("paystack") @map("payment_method")
+  orderId                 String?              @map("order_id") @db.Uuid
+  orderCode               String               @default("") @map("order_code")
+  userId                  String?              @map("user_id") @db.Uuid
+  status                  PaymentAttemptStatus @default(initialized)
+  expectedAmount          BigInt               @default(0) @map("expected_amount_kobo")
+  expectedAmountKobo      BigInt               @default(0) @map("legacy_expected_amount_kobo")
+  paidAmount              BigInt               @default(0) @map("paid_amount_kobo")
+  paidAmountKobo          BigInt               @default(0) @map("legacy_paid_amount_kobo")
+  currency                String               @default("NGN")
+  providerStatus          String               @default("") @map("provider_status")
+  gatewayResponse         String               @default("") @map("gateway_response")
+  authorizationUrl        String               @default("") @map("authorization_url")
+  accessCode              String               @default("") @map("access_code")
+  failureReason           String               @default("") @map("failure_reason")
+  recoveryState           PaymentRecoveryState @default(awaiting_verification) @map("recovery_state")
+  verifiedAt              DateTime?            @map("verified_at")
+  completedAt             DateTime?            @map("completed_at")
+  refundedAt              DateTime?            @map("refunded_at")
+  reconciliationStatus    String               @default("unreconciled") @map("reconciliation_status")
+  reconciledAt            DateTime?            @map("reconciled_at")
+  lastReconciliationRunId String?              @map("last_reconciliation_run_id") @db.Uuid
+  discrepancyType         String?              @map("discrepancy_type")
+  discrepancyNotes        String?              @map("discrepancy_notes")
+  resolvedAt              DateTime?            @map("resolved_at")
+  resolvedByAdminId       String?              @map("resolved_by_admin_id") @db.Uuid
+  resolutionMethod        String?              @map("resolution_method")
+  resolutionReason        String?              @map("resolution_reason")
+  orderSnapshot           Json                 @default("{}") @map("order_snapshot")
+  cartSnapshot            Json                 @default("{}") @map("cart_snapshot")
+  providerPayload         Json                 @default("{}") @map("provider_payload")
+  events                  Json                 @default("[]")
+  createdAt               DateTime             @default(now()) @map("created_at")
+  updatedAt               DateTime             @updatedAt @map("updated_at")
 
   order Order? @relation(fields: [orderId], references: [id], onDelete: SetNull)
   user  User?  @relation(fields: [userId], references: [id], onDelete: SetNull)
@@ -1317,6 +1341,9 @@ model PaymentAttempt {
   @@index([userId, createdAt])
   @@index([status])
   @@index([recoveryState])
+  @@index([reconciliationStatus, updatedAt])
+  @@index([discrepancyType])
+  @@index([transactionType, createdAt])
   @@map("payment_attempts")
 }
 
@@ -1335,16 +1362,25 @@ model PaymentLock {
 }
 
 model Refund {
-  id            String       @id @default(uuid()) @db.Uuid
-  legacyMongoId String?      @unique @map("legacy_mongo_id")
-  orderId       String?      @map("order_id") @db.Uuid
-  userId        String?      @map("user_id") @db.Uuid
-  amount        BigInt       @map("amount_kobo")
-  reason        String?
-  status        RefundStatus @default(pending)
-  metadata      Json         @default("{}")
-  createdAt     DateTime     @default(now()) @map("created_at")
-  updatedAt     DateTime     @updatedAt @map("updated_at")
+  id                   String       @id @default(uuid()) @db.Uuid
+  legacyMongoId        String?      @unique @map("legacy_mongo_id")
+  orderId              String?      @map("order_id") @db.Uuid
+  userId               String?      @map("user_id") @db.Uuid
+  amount               BigInt       @map("amount_kobo")
+  reason               String?
+  status               RefundStatus @default(pending)
+  idempotencyKey       String?      @unique @map("idempotency_key")
+  paymentReference     String?      @map("payment_reference")
+  externalRefundId     String?      @map("external_refund_id")
+  refundChannel        String       @default("wallet") @map("refund_channel")
+  walletAmountKobo     BigInt       @default(0) @map("wallet_amount_kobo")
+  externalAmountKobo   BigInt       @default(0) @map("external_amount_kobo")
+  reconciliationStatus String       @default("unreconciled") @map("reconciliation_status")
+  reconciledAt         DateTime?    @map("reconciled_at")
+  completedAt          DateTime?    @map("completed_at")
+  metadata             Json         @default("{}")
+  createdAt            DateTime     @default(now()) @map("created_at")
+  updatedAt            DateTime     @updatedAt @map("updated_at")
 
   order Order? @relation(fields: [orderId], references: [id], onDelete: SetNull)
   user  User?  @relation(fields: [userId], references: [id], onDelete: SetNull)
@@ -1352,7 +1388,102 @@ model Refund {
   @@index([createdAt])
   @@index([userId, createdAt])
   @@index([orderId])
+  @@index([paymentReference])
+  @@index([reconciliationStatus])
   @@map("refunds")
+}
+
+model PaymentWebhookEvent {
+  id               String    @id @default(uuid()) @db.Uuid
+  eventKey         String    @unique @map("event_key")
+  provider         String    @default("paystack")
+  eventType        String    @map("event_type")
+  providerEventId  String?   @map("provider_event_id")
+  reference        String?
+  signatureValid   Boolean   @default(true) @map("signature_valid")
+  processingStatus String    @default("received") @map("processing_status")
+  attemptCount     Int       @default(1) @map("attempt_count")
+  lastError        String?   @map("last_error")
+  payloadSanitized Json      @default("{}") @map("payload_sanitized")
+  processedAt      DateTime? @map("processed_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  @@index([reference, createdAt])
+  @@index([eventType, processingStatus])
+  @@index([processingStatus, createdAt])
+  @@map("payment_webhook_events")
+}
+
+model ReconciliationRun {
+  id                         String    @id @default(uuid()) @db.Uuid
+  runCode                    String    @unique @map("run_code")
+  runType                    String    @default("scheduled") @map("run_type")
+  status                     String    @default("running")
+  triggerSource              String    @default("cron") @map("trigger_source")
+  initiatedByAdminId         String?   @map("initiated_by_admin_id") @db.Uuid
+  initiatedByAdminName       String    @default("System") @map("initiated_by_admin_name")
+  scopeParams                Json      @default("{}") @map("scope_params")
+  startedAt                  DateTime  @default(now()) @map("started_at")
+  completedAt                DateTime? @map("completed_at")
+  durationMs                 Int?      @map("duration_ms")
+  examinedCount              Int       @default(0) @map("examined_count")
+  reconciledCount            Int       @default(0) @map("reconciled_count")
+  unresolvedCount            Int       @default(0) @map("unresolved_count")
+  discrepanciesDetectedCount Int       @default(0) @map("discrepancies_detected_count")
+  autoResolvedCount          Int       @default(0) @map("auto_resolved_count")
+  manualReviewCount          Int       @default(0) @map("manual_review_count")
+  errorMessage               String?   @map("error_message")
+  summary                    Json      @default("{}")
+  createdAt                  DateTime  @default(now()) @map("created_at")
+  updatedAt                  DateTime  @updatedAt @map("updated_at")
+
+  discrepancies ReconciliationDiscrepancy[]
+
+  @@index([status, startedAt])
+  @@index([runType, startedAt])
+  @@map("reconciliation_runs")
+}
+
+model ReconciliationDiscrepancy {
+  id                  String    @id @default(uuid()) @db.Uuid
+  runId               String?   @map("run_id") @db.Uuid
+  fingerprint         String    @unique
+  entityType          String    @map("entity_type")
+  entityId            String?   @map("entity_id")
+  reference           String?
+  orderId             String?   @map("order_id") @db.Uuid
+  orderCode           String?   @map("order_code")
+  userId              String?   @map("user_id") @db.Uuid
+  discrepancyType     String    @map("discrepancy_type")
+  severity            String    @default("medium")
+  status              String    @default("open")
+  internalAmountKobo  BigInt?   @map("internal_amount_kobo")
+  externalAmountKobo  BigInt?   @map("external_amount_kobo")
+  internalStatus      String?   @map("internal_status")
+  externalStatus      String?   @map("external_status")
+  currency            String    @default("NGN")
+  summary             String
+  details             Json      @default("{}")
+  resolutionMethod    String?   @map("resolution_method")
+  resolutionReason    String?   @map("resolution_reason")
+  resolvedByAdminId   String?   @map("resolved_by_admin_id") @db.Uuid
+  resolvedByAdminName String?   @map("resolved_by_admin_name")
+  resolvedAt          DateTime? @map("resolved_at")
+  auditTrail          Json      @default("[]") @map("audit_trail")
+  detectedAt          DateTime  @default(now()) @map("detected_at")
+  lastSeenAt          DateTime  @default(now()) @map("last_seen_at")
+  createdAt           DateTime  @default(now()) @map("created_at")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
+
+  run ReconciliationRun? @relation(fields: [runId], references: [id], onDelete: SetNull)
+
+  @@index([status, severity, detectedAt])
+  @@index([discrepancyType, status])
+  @@index([reference])
+  @@index([orderId])
+  @@index([runId])
+  @@map("reconciliation_discrepancies")
 }
 
 model Transaction {

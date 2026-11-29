@@ -48,24 +48,34 @@ export const initiateWalletFunding = async (req, res) => {
     try {
         const userId = req.userId;
         const { amount, email } = req.body;
+        const numericAmount = Number(amount);
 
-        if (!amount || amount < 100) { // Minimum 100 naira
-            return res.status(400).json({ message: "Amount must be at least 100" });
+        if (!Number.isFinite(numericAmount) || numericAmount < 100 || numericAmount > 10000000) { // ₦100 – ₦10,000,000
+            return res.status(400).json({ success: false, message: "Amount must be between ₦100 and ₦10,000,000" });
         }
 
-        const reference = `W_FUND_${userId}_${Date.now()}`;
+        const amountKobo = Math.round(numericAmount * 100);
+        const randomSuffix = crypto.randomBytes(3).toString("hex");
+        const reference = `W_FUND_${userId}_${Date.now()}_${randomSuffix}`;
+        const customerEmail = req.user?.email || email;
+        if (!customerEmail) {
+            return res.status(400).json({ success: false, message: "Authenticated customer email is required" });
+        }
 
         // Initialize Paystack
         const response = await axios.post(
             "https://api.paystack.co/transaction/initialize",
             {
-                email: email || req.user?.email, // Fallback to authenticated user email
-                amount: Math.round(amount * 100), // Kobo
+                email: customerEmail,
+                amount: amountKobo, // Kobo
                 reference,
                 callback_url: process.env.FUND_WALLET_CALL_BACK_URL,
                 metadata: {
-                    userId,
-                    type: "wallet_funding"
+                    userId: String(userId),
+                    postgresUserId: req.postgresUserId ? String(req.postgresUserId) : undefined,
+                    type: "wallet_funding",
+                    expectedAmountKobo: amountKobo,
+                    platform: "melachow",
                 }
             },
             {
@@ -77,9 +87,20 @@ export const initiateWalletFunding = async (req, res) => {
             }
         );
 
+        const initData = response.data?.data || {};
+        if (usePostgresWalletReads()) {
+            await walletRepository.initializeWalletFundingAttempt({
+                userId,
+                reference,
+                amountKobo,
+                authorizationUrl: initData.authorization_url || "",
+                accessCode: initData.access_code || "",
+            });
+        }
+
         return res.status(200).json({
             success: true,
-            authorization_url: response.data.data.authorization_url,
+            authorization_url: initData.authorization_url,
             reference,
             message: "Payment initialized"
         });
@@ -112,9 +133,23 @@ export const verifyWalletFunding = async (req, res) => {
         );
 
         const data = verifyResp.data?.data;
+        const pendingStatuses = new Set(["ongoing", "pending", "processing", "queued"]);
 
-        if (!data || data.status !== "success") {
-            return res.status(400).json({ success: false, message: "Payment failed or invalid" });
+        if (!data) {
+            return res.status(503).json({ success: false, message: "Paystack could not confirm the payment status. Please retry." });
+        }
+
+        if (pendingStatuses.has(String(data.status || "").toLowerCase())) {
+            return res.status(202).json({
+                success: false,
+                paymentPending: true,
+                message: "Paystack is still processing this wallet funding transaction.",
+                paystack: { status: data.status },
+            });
+        }
+
+        if (data.status !== "success") {
+            return res.status(400).json({ success: false, message: "Payment failed or invalid", paystack: { status: data.status } });
         }
 
         // 2. Enforce wallet-funding purpose, owner, currency, and reference match
@@ -139,15 +174,27 @@ export const verifyWalletFunding = async (req, res) => {
         }
         const amountPaid = Number((amountKobo / 100).toFixed(2));
 
-        // 3. PostgreSQL path (atomic + globally unique PaymentAttempt.reference)
+        // 3. PostgreSQL path (atomic + globally unique PaymentAttempt.reference + WalletTransaction.idempotencyKey)
         if (usePostgresWalletReads()) {
             const pgResult = await walletRepository.fundUserWalletFromPaystack({
                 userId,
                 reference,
                 amountKobo,
-                providerPayload: { reference: data.reference, status: data.status, amount: amountKobo, currency: data.currency, paid_at: data.paid_at },
+                feesKobo: data.fees ?? null,
+                verificationSource: "wallet_verify_endpoint",
+                providerPayload: {
+                    id: data.id ? String(data.id) : null,
+                    reference: data.reference,
+                    status: data.status,
+                    amount: amountKobo,
+                    fees: data.fees ?? null,
+                    channel: data.channel || null,
+                    currency: data.currency,
+                    paid_at: data.paid_at,
+                },
             });
-            const invoice = await generateWalletFundingInvoice({ userId, amount: amountPaid, reference }).catch(() => null);
+            const creditedNaira = pgResult.creditedKobo ? Number((pgResult.creditedKobo / 100).toFixed(2)) : amountPaid;
+            const invoice = await generateWalletFundingInvoice({ userId, amount: creditedNaira, reference }).catch(() => null);
             return res.status(200).json({
                 success: true,
                 message: pgResult.alreadyCredited ? "Wallet already credited" : "Wallet funded successfully",
@@ -235,18 +282,28 @@ export const verifyWalletFunding = async (req, res) => {
 // =======================
 export const creditUserWallet = async (req, res) => {
     try {
-        const { userId, amount, reason } = req.body;
+        const { userId, amount, reason, idempotencyKey } = req.body;
         const creditAmount = Number(amount);
 
-        if (!userId || !reason || !Number.isFinite(creditAmount) || creditAmount <= 0) {
-            return res.status(400).json({ message: "userId, reason, and a positive numeric amount are required" });
+        if (!userId || !reason || !Number.isFinite(creditAmount) || creditAmount <= 0 || creditAmount > 10000000) {
+            return res.status(400).json({ success: false, message: "userId, reason, and a valid positive amount (up to ₦10,000,000) are required" });
         }
 
+        const effectiveIdempotencyKey = idempotencyKey || req.headers["idempotency-key"] || null;
+        const adminId = req.admin?._id || req.admin?.id || req.adminId || null;
+
         if (usePostgresWalletReads()) {
-            const wallet = await walletRepository.creditUserWalletAdmin({ userId, amountNaira: creditAmount, reason });
+            const { wallet, idempotent } = await walletRepository.creditUserWalletAdmin({
+                userId,
+                amountNaira: creditAmount,
+                reason: String(reason).trim(),
+                adminId,
+                idempotencyKey: effectiveIdempotencyKey,
+            });
             return res.status(200).json({
                 success: true,
-                message: "User wallet credited successfully",
+                idempotent,
+                message: idempotent ? "User wallet credit already applied" : "User wallet credited successfully",
                 wallet,
             });
         }

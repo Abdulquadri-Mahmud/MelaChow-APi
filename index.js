@@ -292,6 +292,8 @@ const globalLimiter = rateLimit({
   legacyHeaders: false,
   message: { success: false, message: 'Too many requests, please try again later.' },
   skip: (req) => {
+    // Paystack webhooks arrive from static IPs and are authenticated via HMAC-SHA512 signature
+    if (req.path === '/api/orders/webhook') return true;
     // Rider assignment checks are critical and run on intervals, bypass global rate limit
     if (req.path.includes('/riders/') && (req.path.includes('/active-order') || req.path.includes('/status'))) {
         return true;
@@ -341,6 +343,7 @@ const orderLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: 'Too many order requests, please slow down.' },
+  skip: (req) => req.path === '/webhook' || req.originalUrl?.startsWith('/api/orders/webhook'),
 });
 
 const supportLimiter = rateLimit({
@@ -415,6 +418,8 @@ app.use('/api/vendors/notifications', notificationLimiter);
 app.use('/api/admin/notifications', notificationLimiter);
 app.use('/api/riders/notifications', notificationLimiter);
 app.use('/api/admin/finance/payment-recovery', adminRecoveryLimiter);
+app.use('/api/admin/finance/reconciliation/trigger', adminRecoveryLimiter);
+app.use('/api/admin/finance/reconciliation/integrity-checks', adminRecoveryLimiter);
 
 
 // console.log(cors(corsOptions))
@@ -696,6 +701,54 @@ const startServer = async () => {
     console.log("PostgreSQL order timeout sweep registered (every minute)");
 
     if (dbProvider === "postgres") {
+      const reconciliationCron = process.env.PAYMENT_RECONCILIATION_CRON || "*/15 * * * *";
+      cron.schedule(
+        reconciliationCron,
+        async () => {
+          const lockKey = "melachow:cron:payment_reconciliation_lock";
+          let lockAcquired = true;
+          try {
+            if (redisClient?.status === "ready") {
+              const ok = await redisClient.set(lockKey, String(process.pid), "EX", 600, "NX");
+              lockAcquired = ok === "OK";
+            }
+          } catch {
+            lockAcquired = true;
+          }
+          if (!lockAcquired) return;
+
+          try {
+            const { runReconciliationBatch } = await import("./services/reconciliation/paymentReconciliation.service.js");
+            const run = await runReconciliationBatch({
+              runType: "scheduled",
+              triggerSource: "cron",
+              includeIntegrityChecks: true,
+              includeExternalScan: Boolean(process.env.PAYSTACK_SECRET_KEY),
+              allowAutoResolve: true,
+              limit: 50,
+            });
+            logger.info(
+              {
+                runCode: run.runCode,
+                examined: run.examinedCount,
+                reconciled: run.reconciledCount,
+                discrepancies: run.discrepanciesDetectedCount,
+                autoResolved: run.autoResolvedCount,
+              },
+              "Scheduled payment reconciliation sweep completed"
+            );
+          } catch (err) {
+            logger.error({ err: err.message }, "Scheduled payment reconciliation sweep failed");
+          } finally {
+            try {
+              if (redisClient?.status === "ready") await redisClient.del(lockKey);
+            } catch {}
+          }
+        },
+        { timezone: "Africa/Lagos" }
+      );
+      console.log(`Scheduled payment reconciliation registered (${reconciliationCron})`);
+
       cron.schedule(
         "*/30 * * * *",
         async () => {

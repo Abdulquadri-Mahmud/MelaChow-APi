@@ -2310,6 +2310,23 @@ export const createOrderController = async (req, res) => {
                 });
             }
 
+            if (result.idempotent && result.order?.paymentStatus === "paid") {
+                return res.status(200).json({
+                    success: true,
+                    idempotent: true,
+                    paymentStatus: "paid",
+                    message: "Order already created and paid.",
+                    reference: result.order.paymentReference || null,
+                    order: result.order,
+                    payment: {
+                        provider: isSplitWalletPaystack ? "wallet_paystack_split" : (useWallet && paystackAmountKobo === 0) ? "wallet" : "paystack",
+                        status: "paid",
+                        walletAmount: walletAmountKobo / 100,
+                        paystackAmount: paystackAmountKobo / 100,
+                    },
+                });
+            }
+
             if ((useWallet && paystackAmountKobo === 0) || totalKobo === 0) {
                 reference = `WALLET_${result.order.orderId}`;
                 await postgresPaymentRepository.initializeOrderPaymentReference({
@@ -2380,6 +2397,34 @@ export const createOrderController = async (req, res) => {
                         reason: "payment_writes_not_enabled",
                     },
                 });
+            }
+
+            // On idempotent retry of a pending Paystack order, reuse the existing active
+            // payment reference and authorization URL instead of minting a second Paystack
+            // session and orphaning an in-flight payment.
+            if (result.idempotent && result.order?.paymentReference) {
+                const existingAttempt = await postgresPaymentRepository.findPaymentAttemptByReference(result.order.paymentReference);
+                if (
+                    existingAttempt &&
+                    existingAttempt.authorizationUrl &&
+                    !["failed", "abandoned", "cancelled", "reversed"].includes(existingAttempt.status)
+                ) {
+                    return res.status(200).json({
+                        success: true,
+                        idempotent: true,
+                        message: isSplitWalletPaystack
+                            ? `Applying ₦${(walletAmountKobo / 100).toLocaleString()} from wallet. Proceed to pay remaining ₦${(paystackAmountKobo / 100).toLocaleString()} via Paystack.`
+                            : "Order already initialized. Proceed to payment.",
+                        authorization_url: existingAttempt.authorizationUrl,
+                        reference: existingAttempt.reference,
+                        payment: {
+                            provider: isSplitWalletPaystack ? "wallet_paystack_split" : "paystack",
+                            walletAmount: walletAmountKobo / 100,
+                            paystackAmount: paystackAmountKobo / 100,
+                        },
+                        order: result.order,
+                    });
+                }
             }
 
             reference = `PSK_${result.order.orderId}_${Date.now()}`;

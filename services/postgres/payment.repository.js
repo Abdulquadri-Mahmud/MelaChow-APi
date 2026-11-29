@@ -1,5 +1,6 @@
 import prisma from "../../config/prisma.js";
 import { koboToNaira } from "../../utils/moneyContract.js";
+import { getPlatformConfig } from "../platformConfig.service.js";
 import { trackOrderRefunded, trackPaymentFailed } from "../analytics/posthog.service.js";
 
 const toBigIntKobo = (amount) => BigInt(Math.round(Number(amount || 0)));
@@ -27,13 +28,35 @@ const orderSnapshot = (order) => {
 };
 
 const providerSnapshot = (payData) => ({
+  id: payData?.id ? String(payData.id) : null,
   reference: payData?.reference || "",
   status: payData?.status || "",
   amount: payData?.amount || 0,
+  fees: payData?.fees ?? null,
   currency: payData?.currency || "",
+  channel: payData?.channel || null,
   gateway_response: payData?.gateway_response || "",
   paid_at: payData?.paid_at || null,
 });
+
+const sanitizeWebhookPayload = (event = {}) => {
+  const data = event?.data && typeof event.data === "object" ? event.data : {};
+  return {
+    event: event?.event || "",
+    providerEventId: data?.id ? String(data.id) : event?.id ? String(event.id) : null,
+    reference: data?.reference || data?.transaction_reference || null,
+    status: data?.status || null,
+    amount: data?.amount ?? null,
+    fees: data?.fees ?? null,
+    currency: data?.currency || null,
+    channel: data?.channel || null,
+    gateway_response: data?.gateway_response || null,
+    paid_at: data?.paid_at || null,
+    metadataType: data?.metadata?.type || null,
+    orderId: data?.metadata?.orderId || null,
+    paymentMode: data?.metadata?.paymentMode || null,
+  };
+};
 
 const appendEvent = (events, { type, message, metadata }) => [
   ...(Array.isArray(events) ? events : []),
@@ -275,6 +298,74 @@ export const postgresPaymentRepository = {
     return order;
   },
 
+  async findPaymentAttemptByReference(reference) {
+    if (!reference) return null;
+    return prisma.paymentAttempt.findUnique({
+      where: { reference: String(reference) },
+      include: paymentAttemptInclude,
+    });
+  },
+
+  async recordOrCheckWebhookEvent({
+    eventKey,
+    eventType,
+    providerEventId = null,
+    reference = null,
+    payload = {},
+    signatureValid = true,
+  }) {
+    if (!eventKey) return { alreadyProcessed: false, record: null };
+    const sanitized = sanitizeWebhookPayload(payload);
+
+    try {
+      const created = await prisma.paymentWebhookEvent.create({
+        data: {
+          eventKey: String(eventKey),
+          provider: "paystack",
+          eventType: String(eventType || "unknown"),
+          providerEventId: providerEventId ? String(providerEventId) : null,
+          reference: reference ? String(reference) : null,
+          signatureValid: Boolean(signatureValid),
+          processingStatus: signatureValid ? "received" : "failed",
+          lastError: signatureValid ? null : "Invalid Paystack HMAC signature",
+          attemptCount: 1,
+          payloadSanitized: sanitized,
+        },
+      });
+      return { alreadyProcessed: false, record: created };
+    } catch (error) {
+      if (error?.code !== "P2002") throw error;
+      const existing = await prisma.paymentWebhookEvent.findUnique({
+        where: { eventKey: String(eventKey) },
+      });
+      if (!existing) return { alreadyProcessed: false, record: null };
+      const updated = await prisma.paymentWebhookEvent.update({
+        where: { id: existing.id },
+        data: { attemptCount: { increment: 1 } },
+      });
+      return {
+        alreadyProcessed: existing.processingStatus === "processed",
+        record: updated,
+      };
+    }
+  },
+
+  async completeWebhookEvent({ eventKey, processingStatus, lastError = null }) {
+    if (!eventKey) return null;
+    try {
+      return await prisma.paymentWebhookEvent.update({
+        where: { eventKey: String(eventKey) },
+        data: {
+          processingStatus: String(processingStatus || "processed"),
+          lastError: lastError ? String(lastError).slice(0, 1000) : null,
+          ...(processingStatus === "processed" ? { processedAt: new Date() } : {}),
+        },
+      });
+    } catch {
+      return null;
+    }
+  },
+
   shapeOrder(order) {
     return postgresOrderShape(order);
   },
@@ -321,6 +412,8 @@ export const postgresPaymentRepository = {
         create: {
           reference,
           provider: isWalletOnly ? "wallet" : "paystack",
+          transactionType: walletAmountKobo > 0 && expectedPaystackKobo > 0 ? "split_order_payment" : "order_payment",
+          paymentMethod: isWalletOnly ? "wallet" : (walletAmountKobo > 0 ? "wallet_paystack_split" : "paystack"),
           orderId: order.id,
           orderCode: order.orderCode,
           userId: order.userId,
@@ -343,6 +436,8 @@ export const postgresPaymentRepository = {
           orderCode: order.orderCode,
           userId: order.userId,
           provider: isWalletOnly ? "wallet" : "paystack",
+          transactionType: walletAmountKobo > 0 && expectedPaystackKobo > 0 ? "split_order_payment" : "order_payment",
+          paymentMethod: isWalletOnly ? "wallet" : (walletAmountKobo > 0 ? "wallet_paystack_split" : "paystack"),
           status: "initialized",
           recoveryState: "awaiting_verification",
           expectedAmount: toBigIntKobo(attemptExpectedKobo),
@@ -448,22 +543,41 @@ export const postgresPaymentRepository = {
 
     const existingAttempt = await prisma.paymentAttempt.findUnique({
       where: { reference },
-      select: { events: true },
+      select: { events: true, verifiedAt: true },
     });
 
-    const expectedKobo = toBigIntKobo(order?.total || 0);
+    const totalKobo = Number(order?.total || 0);
+    const walletAmountKobo = Math.max(0, Math.min(totalKobo, Number(order?.walletAmountKobo || 0)));
+    const isWalletOnly = String(reference).startsWith("WALLET_");
+    const isWalletFunding = String(reference).startsWith("W_FUND_") || payData?.metadata?.type === "wallet_funding";
+    const expectedNumKobo = order
+      ? (isWalletOnly ? totalKobo : Math.max(0, totalKobo - walletAmountKobo))
+      : 0;
+    const expectedKobo = toBigIntKobo(expectedNumKobo);
     const paidKobo = toBigIntKobo(payData?.amount || 0);
+    const transactionType = isWalletFunding
+      ? "wallet_funding"
+      : (walletAmountKobo > 0 && !isWalletOnly ? "split_order_payment" : "order_payment");
+    const paymentMethod = isWalletOnly
+      ? "wallet"
+      : (walletAmountKobo > 0 && !isWalletFunding ? "wallet_paystack_split" : "paystack");
+    const providerRef = payData?.id ? String(payData.id) : undefined;
+    const verifiedAt = type === "payment_verified" && !existingAttempt?.verifiedAt ? new Date() : undefined;
 
     const attempt = await prisma.paymentAttempt.upsert({
       where: { reference },
       create: {
         reference,
-        provider: "paystack",
+        provider: isWalletOnly ? "wallet" : "paystack",
+        providerReference: providerRef || null,
+        transactionType,
+        paymentMethod,
         orderId: order?.id || null,
         orderCode: order?.orderCode || order?.orderId || "",
         userId: order?.userId || null,
         status: status || "initialized",
         recoveryState: recoveryState || "awaiting_verification",
+        verifiedAt: verifiedAt || null,
         expectedAmount: expectedKobo,
         expectedAmountKobo: expectedKobo,
         paidAmount: paidKobo,
@@ -484,11 +598,15 @@ export const postgresPaymentRepository = {
               orderId: order.id,
               orderCode: order.orderCode || order.orderId || "",
               userId: order.userId || null,
+              transactionType,
+              paymentMethod,
               expectedAmount: expectedKobo,
               expectedAmountKobo: expectedKobo,
               orderSnapshot: orderSnapshot(order),
             }
           : {}),
+        ...(providerRef ? { providerReference: providerRef } : {}),
+        ...(verifiedAt ? { verifiedAt } : {}),
         ...(status ? { status } : {}),
         ...(recoveryState ? { recoveryState } : {}),
         ...(payData
@@ -614,7 +732,8 @@ export const postgresPaymentRepository = {
 
     const rawFees = payData.fees !== undefined && payData.fees !== null ? payData.fees : payData.fees_split?.paystack;
     const feesKobo = rawFees !== undefined && rawFees !== null ? Number(rawFees) : null;
-    const feeBearer = payData.metadata?.feeBearer || "customer";
+    const platformConfig = payData.metadata?.feeBearer ? null : await getPlatformConfig().catch(() => null);
+    const feeBearer = payData.metadata?.feeBearer || platformConfig?.paystackFeeBearer || "customer";
 
     if (feesKobo === null) {
       await this.recordPaymentAttemptEvent({
@@ -691,23 +810,38 @@ export const postgresPaymentRepository = {
   },
 
   async markOrderPaymentFailed(order, payData = null) {
-    const updated = await prisma.order.update({
-      where: { id: order.id },
+    // Guard: NEVER downgrade an already paid or refunded order on a stale/delayed failure response
+    const updateRes = await prisma.order.updateMany({
+      where: {
+        id: order.id,
+        paymentStatus: { notIn: ["paid", "refunded"] },
+      },
       data: {
         paymentStatus: "failed",
         orderStatus: "failed",
       },
+    });
+
+    const updated = await prisma.order.findUnique({
+      where: { id: order.id },
       include: {
         user: { select: { legacyMongoId: true } },
       },
     });
 
+    if (updateRes.count > 0) {
+      await prisma.vendorOrder.updateMany({
+        where: { userOrderId: order.id, orderStatus: "pending" },
+        data: { orderStatus: "failed", escrowAmount: 0 },
+      });
+    }
+
     await this.recordPaymentAttemptEvent({
       reference: order.paymentReference,
       order: updated,
       payData,
-      status: "failed",
-      recoveryState: "failed",
+      status: updateRes.count > 0 ? "failed" : undefined,
+      recoveryState: updateRes.count > 0 ? "failed" : undefined,
       type: "customer_payment_verify_failed",
       message: payData?.gateway_response || "Payment was not successful on provider",
     });
@@ -849,6 +983,8 @@ export const postgresPaymentRepository = {
             amount: walletDebitKobo,
             transactionType: "order_payment",
             orderId: order.id,
+            reference,
+            idempotencyKey: `order_wallet_debit:${order.id}`,
             description: isSplitPayment
               ? `Wallet portion (₦${(walletDebitKobo / 100).toLocaleString()}) for split-paid order ${order.orderCode}`
               : `Payment for order ${order.orderCode}`,
@@ -874,23 +1010,48 @@ export const postgresPaymentRepository = {
 
       for (const vendorOrder of order.vendorOrders || []) {
         const escrowAmount = Number(vendorOrder.escrowAmount || 0);
-        if (escrowAmount <= 0) continue;
-        transactionData.push({
-          walletId: adminWallet.id,
-          type: "credit",
-          amount: escrowAmount,
-          description: `Escrow: vendor food revenue held for Order ${order.orderCode}`,
-          transactionType: "escrow_hold",
-          orderId: order.id,
-          metadata: {
-            ...metadataBase,
-            vendorOrderId: vendorOrder.id,
-            legacyVendorOrderId: vendorOrder.legacyMongoId,
-            vendorId: vendorOrder.restaurantId,
-            legacyVendorId: vendorOrder.restaurant?.legacyMongoId,
-            vendorName: vendorOrder.restaurant?.storeName || "",
-          },
-        });
+        if (escrowAmount > 0) {
+          transactionData.push({
+            walletId: adminWallet.id,
+            type: "credit",
+            amount: escrowAmount,
+            description: `Escrow: vendor food revenue held for Order ${order.orderCode}`,
+            transactionType: "escrow_hold",
+            orderId: order.id,
+            reference,
+            idempotencyKey: `order_escrow_hold:${vendorOrder.id}`,
+            metadata: {
+              ...metadataBase,
+              vendorOrderId: vendorOrder.id,
+              legacyVendorOrderId: vendorOrder.legacyMongoId,
+              vendorId: vendorOrder.restaurantId,
+              legacyVendorId: vendorOrder.restaurant?.legacyMongoId,
+              vendorName: vendorOrder.restaurant?.storeName || "",
+            },
+          });
+        }
+
+        const commissionAmount = Number(vendorOrder.commission || 0);
+        if (commissionAmount > 0) {
+          transactionData.push({
+            walletId: adminWallet.id,
+            type: "credit",
+            amount: commissionAmount,
+            description: `Platform commission for Order ${order.orderCode}`,
+            transactionType: "commission",
+            orderId: order.id,
+            reference,
+            idempotencyKey: `order_commission:${vendorOrder.id}`,
+            metadata: {
+              ...metadataBase,
+              vendorOrderId: vendorOrder.id,
+              legacyVendorOrderId: vendorOrder.legacyMongoId,
+              vendorId: vendorOrder.restaurantId,
+              legacyVendorId: vendorOrder.restaurant?.legacyMongoId,
+              vendorName: vendorOrder.restaurant?.storeName || "",
+            },
+          });
+        }
       }
 
       for (const fee of order.vendorDeliveryFees || []) {
@@ -903,6 +1064,8 @@ export const postgresPaymentRepository = {
           description: `Delivery fee received - Order ${order.orderCode}`,
           transactionType: "delivery_fee",
           orderId: order.id,
+          reference,
+          idempotencyKey: `order_delivery_fee:${order.id}:${fee.restaurantId}`,
           metadata: {
             ...metadataBase,
             vendorId: fee.restaurantId,
@@ -921,16 +1084,44 @@ export const postgresPaymentRepository = {
           description: `Service fee collected for Order ${order.orderCode}`,
           transactionType: "service_fee",
           orderId: order.id,
+          reference,
+          idempotencyKey: `order_service_fee:${order.id}`,
           metadata: metadataBase,
         });
       }
 
-      const creditedKobo = transactionData.reduce((sum, txRow) => sum + Number(txRow.amount || 0), 0);
-      if (creditedKobo > 0) {
-        await tx.wallet.update({
-          where: { id: adminWallet.id },
-          data: { balance: { increment: creditedKobo } },
+      const grossCreditsKobo = transactionData.reduce((sum, txRow) => sum + Number(txRow.amount || 0), 0);
+      // If platform discounts or referral reward credits reduced the customer's total below
+      // the gross escrow+commission+fees credited above, record a balancing platform subsidy
+      // debit so adminWallet.balance and the ledger stay conserved against collected cash.
+      const subsidyOffsetKobo = Math.max(0, grossCreditsKobo - totalKobo);
+      if (subsidyOffsetKobo > 0) {
+        transactionData.push({
+          walletId: adminWallet.id,
+          type: "debit",
+          amount: subsidyOffsetKobo,
+          description: `Platform discount/reward subsidy for Order ${order.orderCode}`,
+          transactionType: "manual_debit",
+          orderId: order.id,
+          reference,
+          idempotencyKey: `order_subsidy:${order.id}`,
+          metadata: {
+            ...metadataBase,
+            rewardCreditKobo: Number(order.rewardCreditKobo || 0),
+            grossCreditsKobo,
+            orderTotalKobo: totalKobo,
+          },
         });
+      }
+
+      const creditedKobo = grossCreditsKobo - subsidyOffsetKobo;
+      if (transactionData.length > 0) {
+        if (creditedKobo !== 0) {
+          await tx.wallet.update({
+            where: { id: adminWallet.id },
+            data: { balance: { increment: creditedKobo } },
+          });
+        }
 
         for (const txRow of transactionData) {
           const created = await tx.walletTransaction.create({ data: txRow });
@@ -980,13 +1171,16 @@ export const postgresPaymentRepository = {
 
       const existingAttempt = await tx.paymentAttempt.findUnique({
         where: { reference },
-        select: { events: true },
+        select: { events: true, verifiedAt: true },
       });
+      const now = new Date();
       await tx.paymentAttempt.update({
         where: { reference },
         data: {
           status: "recovered",
           recoveryState: "recovered",
+          verifiedAt: existingAttempt?.verifiedAt || now,
+          completedAt: now,
           events: appendEvent(existingAttempt?.events, {
             type: "order_fulfillment_created",
             message: "Postgres paid-order fulfillment created admin wallet credits and order invoice",
@@ -1018,49 +1212,86 @@ export const postgresPaymentRepository = {
       // Paystack amount into the customer's MelaChow Wallet so zero funds are stranded.
       if (error?.code === "SPLIT_WALLET_INSUFFICIENT" && error.splitFallback?.paystackPaidKobo > 0) {
         const { orderId, userId, orderCode, paystackPaidKobo, reference: ref } = error.splitFallback;
-        await prisma.$transaction(async (tx) => {
-          const existingRefund = await tx.walletTransaction.findFirst({
-            where: { orderId, transactionType: "refund", type: "credit" },
-            select: { id: true },
-          });
-          await tx.order.updateMany({
-            where: { id: orderId, paymentStatus: { notIn: ["paid", "refunded"] } },
-            data: { paymentStatus: "failed", orderStatus: "failed" },
-          });
-          if (!existingRefund) {
-            const wallet = await tx.wallet.upsert({
-              where: { ownerId_ownerModel: { ownerId: userId, ownerModel: "User" } },
-              create: { ownerId: userId, ownerModel: "User", balance: paystackPaidKobo, totalEarned: 0 },
-              update: { balance: { increment: paystackPaidKobo } },
+        const fallbackKey = `split_fallback_refund:${orderId}`;
+        try {
+          await prisma.$transaction(async (tx) => {
+            const existingRefund = await tx.refund.findUnique({
+              where: { idempotencyKey: fallbackKey },
+              select: { id: true },
             });
-            await tx.walletTransaction.create({
-              data: {
-                walletId: wallet.id,
-                type: "credit",
-                amount: paystackPaidKobo,
-                transactionType: "refund",
-                orderId,
-                description: `Paystack payment (₦${(paystackPaidKobo / 100).toLocaleString()}) credited to wallet after wallet balance changed during split checkout for ${orderCode}`,
-                metadata: { source: "split_payment_wallet_insufficient_credit", reference: ref, paystackPaidKobo },
-              },
+            const existingWalletCredit = await tx.walletTransaction.findUnique({
+              where: { idempotencyKey: fallbackKey },
+              select: { id: true },
             });
+            await tx.order.updateMany({
+              where: { id: orderId, paymentStatus: { notIn: ["paid", "refunded"] } },
+              data: { paymentStatus: "failed", orderStatus: "failed" },
+            });
+            await tx.vendorOrder.updateMany({
+              where: { userOrderId: orderId, orderStatus: { notIn: ["delivered", "completed"] } },
+              data: { orderStatus: "failed", escrowAmount: 0 },
+            });
+            if (!existingRefund && !existingWalletCredit) {
+              const wallet = await tx.wallet.upsert({
+                where: { ownerId_ownerModel: { ownerId: userId, ownerModel: "User" } },
+                create: { ownerId: userId, ownerModel: "User", balance: paystackPaidKobo, totalEarned: 0 },
+                update: { balance: { increment: paystackPaidKobo } },
+              });
+              await tx.walletTransaction.create({
+                data: {
+                  walletId: wallet.id,
+                  type: "credit",
+                  amount: paystackPaidKobo,
+                  transactionType: "refund",
+                  orderId,
+                  reference: ref,
+                  idempotencyKey: fallbackKey,
+                  description: `Paystack payment (₦${(paystackPaidKobo / 100).toLocaleString()}) credited to wallet after wallet balance changed during split checkout for ${orderCode}`,
+                  metadata: { source: "split_payment_wallet_insufficient_credit", reference: ref, paystackPaidKobo },
+                },
+              });
+              await tx.refund.create({
+                data: {
+                  orderId,
+                  userId,
+                  amount: BigInt(paystackPaidKobo),
+                  reason: "split_wallet_insufficient_credit",
+                  status: "completed",
+                  idempotencyKey: fallbackKey,
+                  paymentReference: ref,
+                  refundChannel: "wallet",
+                  walletAmountKobo: BigInt(paystackPaidKobo),
+                  externalAmountKobo: 0n,
+                  reconciliationStatus: "reconciled",
+                  reconciledAt: new Date(),
+                  completedAt: new Date(),
+                  metadata: { source: "split_payment_wallet_insufficient_credit", reference: ref, paystackPaidKobo },
+                },
+              });
+            }
+            const existingAttempt = await tx.paymentAttempt.findUnique({ where: { reference: ref }, select: { events: true } });
+            if (existingAttempt) {
+              await tx.paymentAttempt.update({
+                where: { reference: ref },
+                data: {
+                  status: "refunded",
+                  recoveryState: "refunded",
+                  refundedAt: new Date(),
+                  events: appendEvent(existingAttempt.events, {
+                    type: "split_payment_paystack_credited_to_wallet",
+                    message: `Wallet balance dropped before verification; credited ₦${paystackPaidKobo / 100} Paystack payment to customer wallet`,
+                    metadata: { orderId, orderCode, paystackPaidKobo },
+                  }),
+                },
+              });
+            }
+          }, { isolationLevel: "Serializable" });
+        } catch (fallbackErr) {
+          // Concurrent verify + webhook hitting unique idempotencyKey: first already credited safely
+          if (fallbackErr?.code !== "P2002" && fallbackErr?.code !== "P2034") {
+            throw fallbackErr;
           }
-          const existingAttempt = await tx.paymentAttempt.findUnique({ where: { reference: ref }, select: { events: true } });
-          if (existingAttempt) {
-            await tx.paymentAttempt.update({
-              where: { reference: ref },
-              data: {
-                status: "failed",
-                recoveryState: "refunded",
-                events: appendEvent(existingAttempt.events, {
-                  type: "split_payment_paystack_credited_to_wallet",
-                  message: `Wallet balance dropped before verification; credited ₦${paystackPaidKobo / 100} Paystack payment to customer wallet`,
-                  metadata: { orderId, orderCode, paystackPaidKobo },
-                }),
-              },
-            });
-          }
-        });
+        }
         const safeError = new Error(
           `Your wallet balance changed before payment completed, so your ₦${(paystackPaidKobo / 100).toLocaleString()} Paystack payment has been credited to your MelaChow Wallet. Please place your order again.`
         );
