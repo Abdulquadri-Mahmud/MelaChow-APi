@@ -7,7 +7,6 @@ const allowed = ["title", "subtitle", "description", "bannerType", "contentStyle
 const clean = (body) => Object.fromEntries(Object.entries(body).filter(([key, value]) => allowed.includes(key) && value !== undefined));
 const isUrlOrPath = (value) => /^https?:\/\//i.test(value) || /^\//.test(value);
 function validate(data) {
-  if (!data.title?.trim()) return "Title is required.";
   if (!data.bannerType || !data.contentStyle) return "Banner type and content style are required.";
   if (["image", "image-gradient"].includes(data.contentStyle) && !data.imageUrl) return "An image is required for this content style.";
   if (["gradient", "image-gradient"].includes(data.contentStyle) && (!data.backgroundGradient?.from || !data.backgroundGradient?.to)) return "Both gradient colours are required.";

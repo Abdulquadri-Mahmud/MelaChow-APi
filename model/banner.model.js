@@ -1,7 +1,7 @@
 import mongoose from "mongoose";
 
 const bannerSchema = new mongoose.Schema({
-  title: { type: String, required: true, trim: true, maxlength: 120 },
+  title: { type: String, required: false, trim: true, maxlength: 120, default: "" },
   subtitle: { type: String, trim: true, maxlength: 180, default: "" },
   description: { type: String, trim: true, maxlength: 500, default: "" },
   bannerType: { type: String, required: true, enum: ["brand", "restaurant", "food", "announcement", "installation", "promotion"] },
