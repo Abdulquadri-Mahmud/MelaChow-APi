@@ -124,11 +124,15 @@ const allowedOrigins = [
   'https://melachow-admin.vercel.app',
   'https://admin.melachow.com',
   'https://vendor.melachow.com',
+  'https://vendors.melachow.com',
   'https://rider.melachow.com',
   'http://localhost:8081',
   'http://localhost',
   'https://localhost',
   'capacitor://localhost',
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+  'tauri://localhost',
   process.env.CLIENT_URL, // Dynamic from env
 ].filter(Boolean);
 
@@ -154,13 +158,17 @@ const corsOptions = {
 
 app.use(cors(corsOptions));
 
-// Reject browser cross-site writes while allowing packaged Capacitor WebViews.
-// Android uses http(s)://localhost and iOS uses capacitor://localhost. These
+// Reject browser cross-site writes while allowing packaged Capacitor & Tauri WebViews.
+// Android uses http(s)://localhost, iOS uses capacitor://localhost, Windows Tauri uses
+// http(s)://tauri.localhost, and macOS/Linux Tauri uses tauri://localhost. These
 // origins are local to the installed application and still pass the CORS allowlist.
 const nativeAppOrigins = new Set([
   'http://localhost',
   'https://localhost',
   'capacitor://localhost',
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+  'tauri://localhost',
 ]);
 app.use((req, res, next) => {
   const unsafe = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
