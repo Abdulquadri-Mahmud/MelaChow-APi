@@ -587,6 +587,12 @@ const startServer = async () => {
       } catch (refSchemaErr) {
         logger.warn({ err: refSchemaErr.message }, "Referral schema startup ensure failed (will retry lazily)");
       }
+      try {
+        const { ensurePaymentIntegritySchemaReady } = await import("./services/postgres/paymentIntegritySchema.js");
+        await ensurePaymentIntegritySchemaReady();
+      } catch (paySchemaErr) {
+        logger.warn({ err: paySchemaErr.message }, "Payment integrity schema startup ensure failed (will retry lazily)");
+      }
       logger.info("PostgreSQL connected as primary database; logistics schema verified");
     } else {
       await connectDB();

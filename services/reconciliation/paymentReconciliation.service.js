@@ -6,6 +6,7 @@ import { postgresPaymentRepository, dispatchFulfilledOrderNotifications } from "
 import { walletRepository } from "../postgres/wallet.repository.js";
 import { listPaystackTransactions } from "../paystackTransactions.service.js";
 import { getPlatformConfig } from "../platformConfig.service.js";
+import { ensurePaymentIntegritySchemaReady } from "../postgres/paymentIntegritySchema.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -1429,6 +1430,7 @@ export const runReconciliationBatch = async ({
   paystackVerifyFn = verifyWithPaystack,
   listPaystackFn = listPaystackTransactions,
 } = {}) => {
+  await ensurePaymentIntegritySchemaReady();
   const startedAt = new Date();
   const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 200);
   const adminId = admin?._id && UUID_RE.test(String(admin._id))
@@ -1809,6 +1811,7 @@ const shapeTransactionRow = (attempt) => ({
 });
 
 export const getReconciliationOverview = async () => {
+  await ensurePaymentIntegritySchemaReady();
   const [
     attemptCounts,
     openDiscrepancyByType,

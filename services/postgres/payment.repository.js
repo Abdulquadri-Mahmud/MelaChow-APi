@@ -2,6 +2,7 @@ import prisma from "../../config/prisma.js";
 import { koboToNaira } from "../../utils/moneyContract.js";
 import { getPlatformConfig } from "../platformConfig.service.js";
 import { trackOrderRefunded, trackPaymentFailed } from "../analytics/posthog.service.js";
+import { ensurePaymentIntegritySchemaReady } from "./paymentIntegritySchema.js";
 
 const toBigIntKobo = (amount) => BigInt(Math.round(Number(amount || 0)));
 
@@ -300,6 +301,7 @@ export const postgresPaymentRepository = {
 
   async findPaymentAttemptByReference(reference) {
     if (!reference) return null;
+    await ensurePaymentIntegritySchemaReady();
     return prisma.paymentAttempt.findUnique({
       where: { reference: String(reference) },
       include: paymentAttemptInclude,
@@ -315,6 +317,7 @@ export const postgresPaymentRepository = {
     signatureValid = true,
   }) {
     if (!eventKey) return { alreadyProcessed: false, record: null };
+    await ensurePaymentIntegritySchemaReady();
     const sanitized = sanitizeWebhookPayload(payload);
 
     try {
@@ -377,6 +380,7 @@ export const postgresPaymentRepository = {
   }) {
     if (!orderId) throw new Error("Order ID is required");
     if (!reference) throw new Error("Payment reference is required");
+    await ensurePaymentIntegritySchemaReady();
 
     return prisma.$transaction(async (tx) => {
       const order = await tx.order.update({
@@ -502,6 +506,7 @@ export const postgresPaymentRepository = {
     metadata = {},
   }) {
     if (!reference) return null;
+    await ensurePaymentIntegritySchemaReady();
 
     const existingAttempt = await prisma.paymentAttempt.findUnique({
       where: { reference },
@@ -540,6 +545,7 @@ export const postgresPaymentRepository = {
     accessCode = "",
   }) {
     if (!reference) return null;
+    await ensurePaymentIntegritySchemaReady();
 
     const existingAttempt = await prisma.paymentAttempt.findUnique({
       where: { reference },

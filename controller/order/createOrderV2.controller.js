@@ -2713,11 +2713,15 @@ export const createOrderController = async (req, res) => {
         }
         const transactionTimedOut = error?.code === "P2028"
             || /transaction already closed|expired transaction|interactive transaction timeout/i.test(String(error?.message || ""));
-        return res.status(transactionTimedOut ? 503 : 400).json({
+        const isInternalPrismaError = /invalid `prisma\.|prisma\.[\w.]+\(\)\s+invocation/i.test(String(error?.message || ""))
+            || /^P20\d{2}$/.test(String(error?.code || ""));
+        return res.status(transactionTimedOut ? 503 : isInternalPrismaError ? 500 : 400).json({
             success: false,
             message: transactionTimedOut
                 ? "Checkout took too long while confirming your order. Please retry; no payment was taken."
-                : error.response?.data?.message || error.message || "Failed to create order"
+                : isInternalPrismaError
+                    ? "We ran into a temporary server issue while creating your order. Please try again shortly."
+                    : error.response?.data?.message || error.message || "Failed to create order"
         });
     }
 };
