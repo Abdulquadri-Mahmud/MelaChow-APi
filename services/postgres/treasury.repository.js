@@ -1,6 +1,7 @@
 import prisma from "../../config/prisma.js";
 import { adminFinanceRepository } from "./adminFinance.repository.js";
 import { platformConfigRepository } from "./platformConfig.repository.js";
+import { ensureTreasuryAndPromoSchemaReady } from "./treasuryAndPromoSchema.js";
 import {
   PROPOSAL_DEFAULT_BUCKETS,
   calculateBucketRollup,
@@ -12,6 +13,13 @@ import {
   koboToNaira,
   nairaToKobo,
 } from "./treasuryMath.js";
+
+const extractNetRevenueKobo = (financeResponse) => {
+  const payload = financeResponse?.data || financeResponse || {};
+  const raw = Number(payload.netPlatformOrderRevenue ?? payload.combinedPlatformRevenue ?? payload.platformRevenue ?? 0);
+  if (!Number.isFinite(raw)) return 0;
+  return payload.moneyUnit === "kobo" ? Math.round(raw) : nairaToKobo(raw);
+};
 
 const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const safeUuid = (v) => (v && uuidRe.test(String(v)) ? String(v) : null);
@@ -143,6 +151,7 @@ const monthKeyRange = (monthKey) => {
 export const treasuryRepository = {
   // ── 1. OVERVIEW DASHBOARD ────────────────────────────────────────────────
   async getTreasuryOverview({ poolId = null, monthKey = null } = {}) {
+    await ensureTreasuryAndPromoSchemaReady();
     const activeMonthKey = monthKey || new Date().toISOString().slice(0, 7);
     const [pools, allExpenses, allBills, config, walletAggs, unreleasedEscrowAgg, cumulativeFinance] =
       await Promise.all([
@@ -166,7 +175,7 @@ export const treasuryRepository = {
           orderBy: { spentAt: "desc" },
         }),
         prisma.monthlyOperatingBill.findMany({ orderBy: [{ monthKey: "desc" }, { createdAt: "desc" }] }),
-        platformConfigRepository.get(),
+        platformConfigRepository.getRuntimeConfig(),
         prisma.wallet.groupBy({
           by: ["ownerModel"],
           _sum: { balance: true },
@@ -261,9 +270,7 @@ export const treasuryRepository = {
     );
     const investorPoolCashRemainingKobo =
       totalCollectedAllKobo - investorExpensesAllKobo - investorBillsAllKobo;
-    const cumulativeNetOrderRevenueKobo = nairaToKobo(
-      cumulativeFinance?.netPlatformOrderRevenue ?? cumulativeFinance?.platformRevenue ?? 0
-    );
+    const cumulativeNetOrderRevenueKobo = extractNetRevenueKobo(cumulativeFinance);
 
     const reconciliation = calculateCashVsLiabilityReconciliation({
       investorPoolCashRemainingKobo,
@@ -699,6 +706,7 @@ export const treasuryRepository = {
 
   // ── 5. PHYSICAL ASSET & SPEND INVENTORY (CREATE & UPDATE ONLY) ───────────
   async listExpenses({ fundingSource = "ALL", category = "ALL", poolId = "", bucketId = "", search = "" } = {}) {
+    await ensureTreasuryAndPromoSchemaReady();
     const where = {};
     if (fundingSource && fundingSource !== "ALL") where.fundingSource = fundingSource;
     if (category && category !== "ALL") where.category = category;
@@ -879,13 +887,14 @@ export const treasuryRepository = {
 
   // ── 6. MONTHLY OPERATING BILLS LEDGER (CREATE & UPDATE ONLY) ─────────────
   async listMonthlyBills(monthKey) {
+    await ensureTreasuryAndPromoSchemaReady();
     const targetMonth = monthKey || new Date().toISOString().slice(0, 7);
     const [bills, config] = await Promise.all([
       prisma.monthlyOperatingBill.findMany({
         where: { monthKey: targetMonth },
         orderBy: { createdAt: "asc" },
       }),
-      platformConfigRepository.get(),
+      platformConfigRepository.getRuntimeConfig(),
     ]);
     return {
       monthKey: targetMonth,
@@ -962,6 +971,7 @@ export const treasuryRepository = {
 
   // ── 7. MONTHLY NET PROFIT & 25% INVESTOR PAYOUT TRACKER ──────────────────
   async calculateAndUpsertMonthlyPayout({ poolId, monthKey, notes = "" }, actor) {
+    await ensureTreasuryAndPromoSchemaReady();
     const pool = await prisma.investorFundingPool.findUnique({
       where: { id: poolId },
       include: { payouts: true },
@@ -977,9 +987,7 @@ export const treasuryRepository = {
       prisma.monthlyOperatingBill.findMany({ where: { monthKey } }),
     ]);
 
-    const netOrderRevenueKobo = nairaToKobo(
-      financeSummary?.netPlatformOrderRevenue ?? financeSummary?.platformRevenue ?? 0
-    );
+    const netOrderRevenueKobo = extractNetRevenueKobo(financeSummary);
     const operatingBillsKobo = monthBills.reduce((s, b) => s + Number(b.actualAmount || 0), 0);
     const operatingMonthNumber = computeOperatingMonthNumber(pool.startDate, monthKey);
     const returnCapTotalKobo = Math.round(Number(pool.collectedAmount) * Number(pool.returnCapMultiplier || 1.5));
@@ -1113,6 +1121,7 @@ export const treasuryRepository = {
 
   // ── 8. IMMUTABLE AUDIT LOG ───────────────────────────────────────────────
   async listAuditLogs({ entityType = "ALL", limit = 100 } = {}) {
+    await ensureTreasuryAndPromoSchemaReady();
     const where = entityType && entityType !== "ALL" ? { entityType } : {};
     return prisma.financeAuditLog.findMany({
       where,
