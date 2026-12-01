@@ -601,6 +601,12 @@ const startServer = async () => {
       } catch (paySchemaErr) {
         logger.warn({ err: paySchemaErr.message }, "Payment integrity schema startup ensure failed (will retry lazily)");
       }
+      try {
+        const { ensureTreasuryAndPromoSchemaReady } = await import("./services/postgres/treasuryAndPromoSchema.js");
+        await ensureTreasuryAndPromoSchemaReady();
+      } catch (treasurySchemaErr) {
+        logger.warn({ err: treasurySchemaErr.message }, "Treasury & promo budget schema startup ensure failed (will retry lazily)");
+      }
       logger.info("PostgreSQL connected as primary database; logistics schema verified");
     } else {
       await connectDB();

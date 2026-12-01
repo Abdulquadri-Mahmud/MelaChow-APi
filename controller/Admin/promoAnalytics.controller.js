@@ -1,7 +1,7 @@
 import { promoAnalyticsRepository } from "../../services/postgres/promoAnalytics.repository.js";
 import { discountRepository } from "../../services/postgres/discount.repository.js";
 import { calculatePromoBudgetPlan } from "../../services/postgres/promoBudget.js";
-import logger from "../../utils/logger.js";
+import logger from "../../config/logger.js";
 
 /**
  * GET /api/admin/promos/analytics
