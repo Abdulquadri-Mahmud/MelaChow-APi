@@ -28,7 +28,7 @@ export const orderItemToNaira = (item = {}) => {
     metadata,
   };
 };
-const moneyFieldPattern = /(amount|balance|subtotal|price|revenue|commission|fee|earning|payout|escrow|credit|debit|gmv|margin|spread|payment|payable|owed|obligation|sales|refund|gain)/i;
+const moneyFieldPattern = /(amount|balance|subtotal|price|revenue|commission|fee|earning|payout|escrow|credit|debit|gmv|margin|spread|payment|payable|owed|obligation|sales|refund|gain|kept)/i;
 const nonMoneyFieldPattern = /(count|page|limit|rate|percent|percentage|distance|duration|hour|status|code|id)$/i;
 
 const isNairaMoneyField = (key, parentKey) => {

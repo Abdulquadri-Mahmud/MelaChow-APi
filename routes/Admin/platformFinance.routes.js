@@ -54,8 +54,11 @@ import {
     resolveDiscrepancyAdmin,
     runIntegrityChecksAdmin,
 } from "../../controller/Admin/finance/reconciliation.controller.js";
+import treasuryRoutes from "./treasury.routes.js";
 
 const router = express.Router();
+
+router.use("/treasury", treasuryRoutes);
 
 router.get("/summary", financeAdminOnly, getRevenueSummary);
 router.get("/chart", financeAdminOnly, getRevenueChart);

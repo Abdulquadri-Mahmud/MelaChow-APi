@@ -1675,6 +1675,7 @@ model Discount {
   legacyMongoId     String?       @unique @map("legacy_mongo_id")
   code              String        @unique
   description       String
+  campaignType      String        @default("COUPON") @map("campaign_type")
   type              DiscountType
   value             Int           @map("value_kobo")
   scope             DiscountScope
@@ -1682,6 +1683,11 @@ model Discount {
   targetFoodIds     String[]      @default([]) @map("target_food_ids")
   minOrderAmount    Int           @default(0) @map("min_order_amount_kobo")
   maxDiscountAmount Int?          @map("max_discount_amount_kobo")
+  totalBudget       BigInt?       @map("total_budget_kobo")
+  spentAmount       BigInt        @default(0) @map("spent_amount_kobo")
+  perUseAmount      Int?          @map("per_use_amount_kobo")
+  exhaustedAt       DateTime?     @map("exhausted_at")
+  createdByAdminId  String?       @map("created_by_admin_id") @db.Uuid
   isActive          Boolean       @default(true) @map("is_active")
   startDate         DateTime      @default(now()) @map("start_date")
   endDate           DateTime?     @map("end_date")
@@ -1696,6 +1702,7 @@ model Discount {
   vendor Vendor?         @relation(fields: [vendorId], references: [id], onDelete: SetNull)
 
   @@index([vendorId])
+  @@index([campaignType])
   @@index([isActive, startDate, endDate])
   @@map("discounts")
 }
@@ -1707,6 +1714,9 @@ model DiscountUsage {
   orderId        String?  @map("order_id") @db.Uuid
   hashedDeviceId String?  @map("hashed_device_id")
   phoneHash      String?  @map("phone_hash")
+  discountAmount Int      @default(0) @map("discount_amount_kobo")
+  orderTotal     Int      @default(0) @map("order_total_kobo")
+  isNewCustomer  Boolean  @default(false) @map("is_new_customer")
   usedAt         DateTime @default(now()) @map("used_at")
 
   discount Discount @relation(fields: [discountId], references: [id], onDelete: Cascade)
@@ -1720,16 +1730,21 @@ model DiscountUsage {
 }
 
 model FreeDeliveryPromo {
-  id            String    @id @default(uuid()) @db.Uuid
-  legacyMongoId String?   @unique @map("legacy_mongo_id")
-  maxOrders     Int?      @map("max_orders")
-  usedOrders    Int       @default(0) @map("used_orders")
-  startsAt      DateTime? @map("starts_at")
-  endsAt        DateTime? @map("ends_at")
-  isActive      Boolean   @default(true) @map("is_active")
-  metadata      Json      @default("{}")
-  createdAt     DateTime  @default(now()) @map("created_at")
-  updatedAt     DateTime  @updatedAt @map("updated_at")
+  id                   String    @id @default(uuid()) @db.Uuid
+  legacyMongoId        String?   @unique @map("legacy_mongo_id")
+  maxOrders            Int?      @map("max_orders")
+  usedOrders           Int       @default(0) @map("used_orders")
+  totalBudget          BigInt?   @map("total_budget_kobo")
+  spentAmount          BigInt    @default(0) @map("spent_amount_kobo")
+  estimatedFeePerOrder Int?      @map("estimated_fee_per_order_kobo")
+  exhaustedAt          DateTime? @map("exhausted_at")
+  createdByAdminId     String?   @map("created_by_admin_id") @db.Uuid
+  startsAt             DateTime? @map("starts_at")
+  endsAt               DateTime? @map("ends_at")
+  isActive             Boolean   @default(true) @map("is_active")
+  metadata             Json      @default("{}")
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
 
   claims FreeDeliveryClaim[]
 
@@ -1746,6 +1761,9 @@ model FreeDeliveryClaim {
   hashedIp       String?  @map("hashed_ip")
   hashedDeviceId String?  @map("hashed_device_id")
   phoneHash      String?  @map("phone_hash")
+  waivedAmount   Int      @default(0) @map("waived_amount_kobo")
+  orderTotal     Int      @default(0) @map("order_total_kobo")
+  isNewCustomer  Boolean  @default(false) @map("is_new_customer")
   metadata       Json     @default("{}")
   createdAt      DateTime @default(now()) @map("created_at")
   updatedAt      DateTime @updatedAt @map("updated_at")
@@ -1761,17 +1779,22 @@ model FreeDeliveryClaim {
 }
 
 model VendorDeliveryPromo {
-  id            String    @id @default(uuid()) @db.Uuid
-  legacyMongoId String?   @unique @map("legacy_mongo_id")
-  vendorId      String    @map("vendor_id") @db.Uuid
-  maxOrders     Int?      @map("max_orders")
-  usedOrders    Int       @default(0) @map("used_orders")
-  startsAt      DateTime? @map("starts_at")
-  endsAt        DateTime? @map("ends_at")
-  isActive      Boolean   @default(true) @map("is_active")
-  metadata      Json      @default("{}")
-  createdAt     DateTime  @default(now()) @map("created_at")
-  updatedAt     DateTime  @updatedAt @map("updated_at")
+  id                   String    @id @default(uuid()) @db.Uuid
+  legacyMongoId        String?   @unique @map("legacy_mongo_id")
+  vendorId             String    @map("vendor_id") @db.Uuid
+  maxOrders            Int?      @map("max_orders")
+  usedOrders           Int       @default(0) @map("used_orders")
+  totalBudget          BigInt?   @map("total_budget_kobo")
+  spentAmount          BigInt    @default(0) @map("spent_amount_kobo")
+  estimatedFeePerOrder Int?      @map("estimated_fee_per_order_kobo")
+  exhaustedAt          DateTime? @map("exhausted_at")
+  createdByAdminId     String?   @map("created_by_admin_id") @db.Uuid
+  startsAt             DateTime? @map("starts_at")
+  endsAt               DateTime? @map("ends_at")
+  isActive             Boolean   @default(true) @map("is_active")
+  metadata             Json      @default("{}")
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
 
   vendor Vendor                @relation(fields: [vendorId], references: [id], onDelete: Cascade)
   claims VendorDeliveryClaim[]
@@ -1790,6 +1813,9 @@ model VendorDeliveryClaim {
   orderId        String?  @map("order_id") @db.Uuid
   hashedDeviceId String?  @map("hashed_device_id")
   phoneHash      String?  @map("phone_hash")
+  waivedAmount   Int      @default(0) @map("waived_amount_kobo")
+  orderTotal     Int      @default(0) @map("order_total_kobo")
+  isNewCustomer  Boolean  @default(false) @map("is_new_customer")
   metadata       Json     @default("{}")
   createdAt      DateTime @default(now()) @map("created_at")
   updatedAt      DateTime @updatedAt @map("updated_at")
@@ -2179,4 +2205,192 @@ model RewardCreditLedger {
   @@index([userId, status, expiresAt])
   @@index([status, expiresAt])
   @@map("reward_credit_ledgers")
+}
+
+model InvestorFundingPool {
+  id                  String   @id @default(uuid()) @db.Uuid
+  name                String
+  investorName        String   @default("") @map("investor_name")
+  targetAmount        BigInt   @default(0) @map("target_amount_kobo")
+  collectedAmount     BigInt   @default(0) @map("collected_amount_kobo")
+  returnCapMultiplier Float    @default(1.5) @map("return_cap_multiplier")
+  profitSharePct      Float    @default(25) @map("profit_share_pct")
+  gracePeriodMonths   Int      @default(3) @map("grace_period_months")
+  startDate           DateTime @default(now()) @map("start_date")
+  status              String   @default("ACTIVE")
+  notes               String   @default("")
+  createdByAdminId    String?  @map("created_by_admin_id") @db.Uuid
+  createdAt           DateTime @default(now()) @map("created_at")
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  tranches InvestorTranche[]
+  buckets  BudgetBucket[]
+  expenses CapitalExpense[]
+  payouts  InvestorPayout[]
+
+  @@index([status, createdAt])
+  @@map("investor_funding_pools")
+}
+
+model InvestorTranche {
+  id                String   @id @default(uuid()) @db.Uuid
+  poolId            String   @map("pool_id") @db.Uuid
+  investorName      String   @map("investor_name")
+  amount            BigInt   @map("amount_kobo")
+  receivedAt        DateTime @default(now()) @map("received_at")
+  paymentMethod     String   @default("BANK_TRANSFER") @map("payment_method")
+  reference         String   @default("")
+  receiptUrl        String?  @map("receipt_url")
+  notes             String   @default("")
+  recordedByAdminId String?  @map("recorded_by_admin_id") @db.Uuid
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  pool InvestorFundingPool @relation(fields: [poolId], references: [id], onDelete: Restrict)
+
+  @@index([poolId, receivedAt])
+  @@map("investor_tranches")
+}
+
+model BudgetBucket {
+  id               String   @id @default(uuid()) @db.Uuid
+  poolId           String   @map("pool_id") @db.Uuid
+  code             String   @default("")
+  name             String
+  description      String   @default("")
+  allocatedAmount  BigInt   @default(0) @map("allocated_amount_kobo")
+  sortOrder        Int      @default(0) @map("sort_order")
+  status           String   @default("ACTIVE")
+  createdByAdminId String?  @map("created_by_admin_id") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  pool      InvestorFundingPool @relation(fields: [poolId], references: [id], onDelete: Restrict)
+  lineItems BudgetLineItem[]
+  expenses  CapitalExpense[]
+
+  @@index([poolId, sortOrder])
+  @@map("budget_buckets")
+}
+
+model BudgetLineItem {
+  id               String   @id @default(uuid()) @db.Uuid
+  bucketId         String   @map("bucket_id") @db.Uuid
+  name             String
+  description      String   @default("")
+  quantity         Int      @default(1)
+  unitCost         BigInt   @default(0) @map("unit_cost_kobo")
+  allocatedAmount  BigInt   @default(0) @map("allocated_amount_kobo")
+  status           String   @default("PLANNED")
+  notes            String   @default("")
+  createdByAdminId String?  @map("created_by_admin_id") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  bucket   BudgetBucket     @relation(fields: [bucketId], references: [id], onDelete: Restrict)
+  expenses CapitalExpense[]
+
+  @@index([bucketId, createdAt])
+  @@map("budget_line_items")
+}
+
+model CapitalExpense {
+  id                String   @id @default(uuid()) @db.Uuid
+  poolId            String?  @map("pool_id") @db.Uuid
+  bucketId          String?  @map("bucket_id") @db.Uuid
+  lineItemId        String?  @map("line_item_id") @db.Uuid
+  fundingSource     String   @default("INVESTOR_POOL") @map("funding_source")
+  category          String   @default("OPERATIONS")
+  title             String
+  description       String   @default("")
+  vendorPayee       String   @default("") @map("vendor_payee")
+  quantity          Int      @default(1)
+  unitCost          BigInt   @default(0) @map("unit_cost_kobo")
+  totalAmount       BigInt   @map("total_amount_kobo")
+  spentAt           DateTime @default(now()) @map("spent_at")
+  receiptUrl        String?  @map("receipt_url")
+  receiptPublicId   String?  @map("receipt_public_id")
+  assetTag          String   @default("") @map("asset_tag")
+  assetStatus       String   @default("N_A") @map("asset_status")
+  assignedTo        String   @default("") @map("assigned_to")
+  notes             String   @default("")
+  recordedByAdminId String?  @map("recorded_by_admin_id") @db.Uuid
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  pool     InvestorFundingPool? @relation(fields: [poolId], references: [id], onDelete: Restrict)
+  bucket   BudgetBucket?        @relation(fields: [bucketId], references: [id], onDelete: Restrict)
+  lineItem BudgetLineItem?      @relation(fields: [lineItemId], references: [id], onDelete: Restrict)
+
+  @@index([fundingSource, spentAt])
+  @@index([poolId, bucketId])
+  @@index([lineItemId])
+  @@index([category, spentAt])
+  @@map("capital_expenses")
+}
+
+model MonthlyOperatingBill {
+  id                String    @id @default(uuid()) @db.Uuid
+  monthKey          String    @map("month_key")
+  category          String
+  label             String
+  budgetedCap       BigInt    @default(0) @map("budgeted_cap_kobo")
+  actualAmount      BigInt    @default(0) @map("actual_amount_kobo")
+  fundingSource     String    @default("OPERATING_REVENUE") @map("funding_source")
+  paymentStatus     String    @default("PAID") @map("payment_status")
+  paidAt            DateTime? @map("paid_at")
+  receiptUrl        String?   @map("receipt_url")
+  notes             String    @default("")
+  recordedByAdminId String?   @map("recorded_by_admin_id") @db.Uuid
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  @@index([monthKey, category])
+  @@index([fundingSource, monthKey])
+  @@map("monthly_operating_bills")
+}
+
+model InvestorPayout {
+  id                   String    @id @default(uuid()) @db.Uuid
+  poolId               String    @map("pool_id") @db.Uuid
+  monthKey             String    @map("month_key")
+  operatingMonthNumber Int       @default(1) @map("operating_month_number")
+  netOrderRevenue      BigInt    @default(0) @map("net_order_revenue_kobo")
+  operatingBillsTotal  BigInt    @default(0) @map("operating_bills_total_kobo")
+  monthlyNetProfit     BigInt    @default(0) @map("monthly_net_profit_kobo")
+  profitSharePct       Float     @default(25) @map("profit_share_pct")
+  calculatedPayout     BigInt    @default(0) @map("calculated_payout_kobo")
+  actualPaidAmount     BigInt    @default(0) @map("actual_paid_amount_kobo")
+  status               String    @default("PENDING_PAYOUT")
+  paidAt               DateTime? @map("paid_at")
+  paymentReference     String    @default("") @map("payment_reference")
+  receiptUrl           String?   @map("receipt_url")
+  notes                String    @default("")
+  recordedByAdminId    String?   @map("recorded_by_admin_id") @db.Uuid
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
+
+  pool InvestorFundingPool @relation(fields: [poolId], references: [id], onDelete: Restrict)
+
+  @@unique([poolId, monthKey])
+  @@index([poolId, operatingMonthNumber])
+  @@map("investor_payouts")
+}
+
+model FinanceAuditLog {
+  id             String   @id @default(uuid()) @db.Uuid
+  entityType     String   @map("entity_type")
+  entityId       String   @map("entity_id")
+  action         String
+  actorAdminId   String?  @map("actor_admin_id") @db.Uuid
+  actorName      String   @default("") @map("actor_name")
+  actorRole      String   @default("") @map("actor_role")
+  reason         String   @default("")
+  beforeSnapshot Json?    @map("before_snapshot")
+  afterSnapshot  Json     @map("after_snapshot")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@index([entityType, entityId, createdAt])
+  @@index([createdAt])
+  @@map("finance_audit_logs")
 }

@@ -24,6 +24,29 @@ const platformConfigSchema = new mongoose.Schema(
     // If deliveryFee < riderFixedPayout, rider receives deliveryFee
     // and spread is ₦0. This is a business risk admin should avoid
     // by keeping riderFixedPayout ≤ the lowest city delivery fee.
+    riderSplitMode: {
+      type: String,
+      enum: ["ownership_tiers", "legacy"],
+      default: "ownership_tiers",
+    },
+    companyFleetUsageSharePct: {
+      type: Number,
+      default: 20,
+      min: [0, "Fleet usage share cannot be negative"],
+      max: [100, "Fleet usage share cannot exceed 100%"],
+    },
+    companyFleetRiderCommissionPct: {
+      type: Number,
+      default: 10,
+      min: [0, "Company fleet rider commission cannot be negative"],
+      max: [100, "Company fleet rider commission cannot exceed 100%"],
+    },
+    independentRiderCommissionPct: {
+      type: Number,
+      default: 10,
+      min: [0, "Independent rider commission cannot be negative"],
+      max: [100, "Independent rider commission cannot exceed 100%"],
+    },
     riderFixedPayout: {
       type: Number,
       default: 600,
@@ -117,6 +140,26 @@ const platformConfigSchema = new mongoose.Schema(
       type: String,
       enum: ["customer", "platform"],
       default: "customer",
+    },
+    vendorTransferFeeBearer: {
+      type: String,
+      enum: ["vendor", "platform"],
+      default: "vendor",
+    },
+    riderTransferFeeBearer: {
+      type: String,
+      enum: ["rider", "platform"],
+      default: "rider",
+    },
+    monthlyFixedOpExBudget: {
+      type: Number,
+      default: 265000,
+      min: [0, "Monthly fixed OpEx budget cannot be negative"],
+    },
+    targetContributionPerOrder: {
+      type: Number,
+      default: 530,
+      min: [1, "Target contribution per order must be positive"],
     },
 
     // ── Rider payout schedule ─────────────────────────────────────────────

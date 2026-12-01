@@ -47,6 +47,7 @@ import {
 } from "../../controller/Admin/vendors_management/vendor.controller.js";
 import vendorPromoRoutes from "./vendorPromo.routes.js";
 import platformPromoRoutes from "./platformPromo.routes.js";
+import promoAnalyticsRoutes from "./promoAnalytics.routes.js";
 import { getDeliveryPricingConfig, updateGlobalDeliveryPricing, updateVendorDeliveryLocation } from "../../controller/Admin/platform/deliveryPricing.controller.js";
 import { autocompleteDeliveryAddress, getDeliveryPlaceDetails } from "../../controller/location/googleLocation.controller.js";
 
@@ -54,6 +55,7 @@ const router = express.Router();
 
 router.use("/promos", vendorPromoRoutes);
 router.use("/promos", platformPromoRoutes);
+router.use("/promos", promoAnalyticsRoutes);
 
 // Category Management Routes
 router.get("/categories/metrics", adminAuth, getCategoryMetrics);

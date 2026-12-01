@@ -20,11 +20,17 @@ const normalizeDiscountPayload = (body = {}, existing = {}) => {
     const maxDiscountAmount = body.maxDiscountAmount ?? existing.maxDiscountAmount ?? null;
     const usageLimit = body.usageLimit ?? existing.usageLimit ?? null;
     const userUsageLimit = body.userUsageLimit ?? existing.userUsageLimit ?? 1;
-    const fundedBy = body.fundedBy || existing.fundedBy || (scope === "GLOBAL_ORDER" || scope === "DELIVERY_FEE" ? "PLATFORM" : "VENDOR");
+    const campaignType = String(body.campaignType || existing.campaignType || "COUPON").toUpperCase() === "REFERRAL" ? "REFERRAL" : "COUPON";
+    const totalBudget = body.totalBudget ?? existing.totalBudget ?? null;
+    const perUseAmount = body.perUseAmount ?? existing.perUseAmount ?? null;
+    const fundedBy = campaignType === "REFERRAL"
+        ? "PLATFORM"
+        : (body.fundedBy || existing.fundedBy || (scope === "GLOBAL_ORDER" || scope === "DELIVERY_FEE" ? "PLATFORM" : "VENDOR"));
 
     return {
         code: body.code ?? existing.code,
         description: body.description ?? existing.description,
+        campaignType,
         type,
         value: body.value !== undefined ? Number(body.value) : existing.value,
         scope,
@@ -34,6 +40,8 @@ const normalizeDiscountPayload = (body = {}, existing = {}) => {
         targetFoodIds,
         minOrderAmount: Number(minOrderAmount || 0),
         maxDiscountAmount: maxDiscountAmount === "" || maxDiscountAmount === null ? null : Number(maxDiscountAmount),
+        totalBudget: totalBudget === "" || totalBudget === null ? null : Number(totalBudget),
+        perUseAmount: perUseAmount === "" || perUseAmount === null ? null : Number(perUseAmount),
         startDate: body.startDate ?? existing.startDate ?? new Date(),
         endDate: endDate || null,
         usageLimit: usageLimit === "" || usageLimit === null ? null : Number(usageLimit),
@@ -62,6 +70,9 @@ const validateDiscountPayload = (payload, { partial = false } = {}) => {
     }
     if (payload.minOrderAmount < 0) return "Minimum order amount cannot be negative";
     if (payload.maxDiscountAmount !== null && payload.maxDiscountAmount < 0) return "Maximum discount cannot be negative";
+    if (payload.totalBudget !== null && (Number.isNaN(payload.totalBudget) || payload.totalBudget <= 0)) return "Total budget must be greater than zero";
+    if (payload.perUseAmount !== null && (Number.isNaN(payload.perUseAmount) || payload.perUseAmount <= 0)) return "Per-use reward/discount must be greater than zero";
+    if (payload.campaignType === "REFERRAL" && payload.totalBudget === null) return "Total budget is required for referral campaigns";
     if (payload.usageLimit !== null && payload.usageLimit < 1) return "Usage limit must be at least 1";
     if (payload.userUsageLimit !== null && payload.userUsageLimit < 1) return "Per-user limit must be at least 1";
     return null;
@@ -158,7 +169,10 @@ export const createDiscount = async (req, res) => {
         }
 
         if (usePostgresDiscountWrites()) {
-            const discount = await discountRepository.create(payload);
+            const discount = await discountRepository.create({
+                ...payload,
+                createdByAdminId: req.postgresAdminId || null,
+            });
             return res.status(201).json({ success: true, message: "Discount created successfully", data: discount, discount });
         }
         const discount = new Discount(payload);

@@ -4,8 +4,9 @@
 
 /**
  * Calculate the Paystack transfer fee for a given NGN amount.
- * Riders receive their full amount; the platform absorbs rider transfer fees.
- * Vendors absorb their own transfer fee (per agreement).
+ * By default (per MelaChow revenue policy), both vendors and riders absorb
+ * their own payout transfer fees unless explicitly overridden in PlatformConfig
+ * or an active per-actor payoutFeeOverride.
  *
  * @param {number} amount - Gross transfer amount in NGN
  * @returns {number} Fee in NGN
@@ -36,7 +37,7 @@ export function calcVendorNetPayout(grossAmount) {
 
 /**
  * Resolves the effective fee configuration for a vendor or rider.
- * Default for rider: feeBearer = "platform", markupAmount = 0.
+ * Default for rider: feeBearer = "rider", markupAmount = 0.
  * Default for vendor: feeBearer = "vendor", markupAmount = 0.
  *
  * Gating rule: Overrides ONLY take effect if override.status === "active".
@@ -48,11 +49,10 @@ export function calcVendorNetPayout(grossAmount) {
  * @returns {{ feeBearer: "platform" | "vendor" | "rider", markupAmount: number }}
  */
 export function getEffectiveFeeConfig(actorType, actor, platformConfig = {}) {
-    // Platform-wide defaults come from PlatformConfig — falls back to the
-    // hardcoded literal only if platformConfig wasn't passed or the field
-    // is genuinely absent (e.g. a very old config doc pre-dating these fields).
+    // Platform-wide defaults come from PlatformConfig — falls back to
+    // actor-borne transfer fees (both vendors & riders absorb their own transfer fee).
     const platformDefaultBearer = actorType === "rider"
-        ? (platformConfig.riderTransferFeeBearer || "platform")
+        ? (platformConfig.riderTransferFeeBearer || "rider")
         : (platformConfig.vendorTransferFeeBearer || "vendor");
     const platformDefaultMarkup = actorType === "rider"
         ? (platformConfig.riderTransferMarkup ?? 0)

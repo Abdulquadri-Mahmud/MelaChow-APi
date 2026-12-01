@@ -36,9 +36,20 @@ class DiscountService {
                 return { valid: false, error: "Discount has expired" };
             }
 
-            // 2. 🔢 Global Usage Limits
+            // 2. 🔢 Global Usage Limits & Budget Cap
             if (discount.usageLimit !== null && discount.usageCount >= discount.usageLimit) {
                 return { valid: false, error: "Discount usage limit reached" };
+            }
+            if (discount.totalBudget != null) {
+                const remaining = discount.remainingBudget != null
+                    ? Number(discount.remainingBudget)
+                    : Math.max(0, Number(discount.totalBudget) - Number(discount.spentAmount || 0));
+                const minNeeded = discount.perUseAmount != null && Number(discount.perUseAmount) > 0
+                    ? Number(discount.perUseAmount)
+                    : 0;
+                if (discount.isExhausted || remaining <= 0 || (minNeeded > 0 && remaining < minNeeded)) {
+                    return { valid: false, error: "Promo budget has been exhausted" };
+                }
             }
 
             // 3. 👤 User Usage Limits

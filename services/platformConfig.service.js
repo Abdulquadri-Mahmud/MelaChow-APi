@@ -21,25 +21,41 @@ export const getPlatformConfig = async () => {
 
   if (!config) {
     return {
+      riderSplitMode: "ownership_tiers",
+      companyFleetUsageSharePct: 20,
+      companyFleetRiderCommissionPct: 10,
+      independentRiderCommissionPct: 10,
       riderFixedPayout: 600,
       riderAssignmentMode: "manual",
       riderTerminationPenaltyHours: 24,
       riderPayoutHour: 10,
       commissionEnabled: false,
-      commissionRate: 0,
-      serviceFeeEnabled: false,
+      commissionRate: 5,
+      serviceFeeEnabled: true,
       serviceFeeType: "fixed",
-      serviceFeeValue: 0,
+      serviceFeeValue: 150,
       serviceFeeCap: 500,
       paystackFeeBearer: "customer",
       referralConfig: { ...DEFAULT_REFERRAL_CONFIG },
+      vendorTransferFeeBearer: "vendor",
+      riderTransferFeeBearer: "rider",
+      monthlyFixedOpExBudget: 265000,
+      targetContributionPerOrder: 530,
     };
   }
 
   return {
     ...config,
+    riderSplitMode: config.riderSplitMode || "ownership_tiers",
+    companyFleetUsageSharePct: config.companyFleetUsageSharePct ?? 20,
+    companyFleetRiderCommissionPct: config.companyFleetRiderCommissionPct ?? 10,
+    independentRiderCommissionPct: config.independentRiderCommissionPct ?? 10,
     paystackFeeBearer: config.paystackFeeBearer || "customer",
     referralConfig: normalizeReferralConfig(config.referralConfig),
+    vendorTransferFeeBearer: config.vendorTransferFeeBearer || "vendor",
+    riderTransferFeeBearer: config.riderTransferFeeBearer || "rider",
+    monthlyFixedOpExBudget: config.monthlyFixedOpExBudget ?? 265000,
+    targetContributionPerOrder: config.targetContributionPerOrder ?? 530,
   };
 };
 

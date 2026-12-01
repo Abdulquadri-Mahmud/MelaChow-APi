@@ -2,6 +2,10 @@ import prisma from "../../config/prisma.js";
 import { DEFAULT_REFERRAL_CONFIG, normalizeReferralConfig } from "../../utils/referralConfig.js";
 
 const defaultPlatformConfig = {
+  riderSplitMode: "ownership_tiers",
+  companyFleetUsageSharePct: 20,
+  companyFleetRiderCommissionPct: 10,
+  independentRiderCommissionPct: 10,
   riderPayoutType: "flat",
   riderPayoutValue: 600,
   riderFixedPayout: 600,
@@ -10,13 +14,17 @@ const defaultPlatformConfig = {
   riderTerminationPenaltyHours: 24,
   riderPayoutHour: 10,
   commissionEnabled: false,
-  commissionRate: 0,
-  serviceFeeEnabled: false,
+  commissionRate: 5,
+  serviceFeeEnabled: true,
   serviceFeeType: "fixed",
-  serviceFeeValue: 0,
+  serviceFeeValue: 150,
   serviceFeeCap: 500,
   paystackFeeBearer: "customer",
   referralConfig: { ...DEFAULT_REFERRAL_CONFIG },
+  vendorTransferFeeBearer: "vendor",
+  riderTransferFeeBearer: "rider",
+  monthlyFixedOpExBudget: 265000,
+  targetContributionPerOrder: 530,
 };
 
 const legacyId = (record) => record?.legacyMongoId || record?.id || null;

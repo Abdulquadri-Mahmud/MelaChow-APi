@@ -117,10 +117,12 @@ const buildPayload = (delivery) => {
       ? Math.round(promoOriginalFeeNaira * 100)
       : snapshotBaseFeeKobo;
   const estimatedFee = Number(Math.max(0, feeKobo / 100).toFixed(2));
-  const configuredCommission = Math.max(0, Number(process.env.SAMKA_RIDER_COMMISSION_NAIRA || 0));
-  const riderCommission = Number(Math.min(configuredCommission, estimatedFee).toFixed(2));
+  // Retired SAMKA_RIDER_COMMISSION_NAIRA: SamkaTech.Logistics handles delivery
+  // dispatch only; MelaChow owns and calculates all fleet/rider revenue splits
+  // dynamically from PlatformConfig and rider vehicle ownership.
+  const riderCommission = 0;
   const distanceEntry = order.vendorDeliveryFees?.find((entry) => entry.restaurantId === vendorOrder.restaurantId);
-  if (!Number.isFinite(estimatedFee) || !Number.isFinite(riderCommission) || estimatedFee < 0 || riderCommission < 0) {
+  if (!Number.isFinite(estimatedFee) || estimatedFee < 0) {
     throw new Error("Samka delivery fee configuration is invalid");
   }
 
