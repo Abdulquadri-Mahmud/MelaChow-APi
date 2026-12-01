@@ -1,12 +1,20 @@
 import prisma from "../../config/prisma.js";
 import { usesSamkaLogistics } from "../logistics/samkaLogistics.service.js";
 import { koboToNaira, orderItemToNaira } from "../../utils/moneyContract.js";
-import { calculateRiderPayoutKobo } from "./riderPayout.js";
+import {
+  calculateDeliveryRevenueSplitKobo,
+  calculateRiderPayoutKobo,
+  normalizeVehicleOwnership,
+} from "./riderPayout.js";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const mongoIdPattern = /^[0-9a-fA-F]{24}$/;
 
 const defaultPlatformConfig = {
+  riderSplitMode: "ownership_tiers",
+  companyFleetUsageSharePct: 20,
+  companyFleetRiderCommissionPct: 10,
+  independentRiderCommissionPct: 10,
   riderFixedPayout: 600,
   riderAssignmentMode: "manual",
   riderPayoutHour: 10,
@@ -16,6 +24,8 @@ const defaultPlatformConfig = {
   serviceFeeType: "fixed",
   serviceFeeValue: 0,
   serviceFeeCap: 500,
+  paystackFeeBearer: "customer",
+  targetContributionPerOrder: 530,
 };
 
 const legacyId = (record) => record?.legacyMongoId || record?.id || null;
@@ -405,6 +415,19 @@ const buildPlatformOrderWhere = ({ status, statusGroup } = {}) => {
   return where;
 };
 
+const dateOnlyPattern = /^\d{4}-\d{2}-\d{2}$/;
+
+const parseLedgerBoundaryDate = (value, isEnd = false) => {
+  if (!value) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  if (dateOnlyPattern.test(raw)) {
+    return new Date(`${raw}T${isEnd ? "23:59:59.999" : "00:00:00.000"}+01:00`);
+  }
+  const parsed = new Date(raw);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+};
+
 const buildCommissionLedgerWhere = ({ startDate, endDate } = {}) => {
   // Keep parity with the Mongo ledger: revenue from delivery can only be
   // recognised once the delivery itself is complete. This also keeps paid but
@@ -414,10 +437,12 @@ const buildCommissionLedgerWhere = ({ startDate, endDate } = {}) => {
     orderStatus: { in: ["delivered", "completed"] },
   };
 
-  if (startDate || endDate) {
+  const gte = parseLedgerBoundaryDate(startDate, false);
+  const lte = parseLedgerBoundaryDate(endDate, true);
+  if (gte || lte) {
     where.createdAt = {};
-    if (startDate) where.createdAt.gte = new Date(startDate);
-    if (endDate) where.createdAt.lte = new Date(endDate);
+    if (gte) where.createdAt.gte = gte;
+    if (lte) where.createdAt.lte = lte;
   }
 
   return where;
@@ -488,27 +513,185 @@ const getPostgresPlatformConfig = async () => {
   };
 };
 
-const commissionLedgerOrderShape = (order, platformConfig) => {
-  const riderEarnings = order.riderEarnings ?? calculateRiderPayoutKobo(order.deliveryFee, platformConfig);
-  const totalCommission = (order.vendorOrders || []).reduce((sum, vendorOrder) => sum + (vendorOrder.commission || 0), 0);
-  const deliveryFeeHeld = 0;
-  const deliverySpread = Math.max(0, order.deliveryFee - riderEarnings);
+export const commissionLedgerOrderShape = (order, platformConfig) => {
+  const subtotalKobo = Math.max(0, Number(order.subtotal || 0));
+  const customerDeliveryFeeKobo = Math.max(0, Number(order.deliveryFee || 0));
+  const serviceFeeKobo = Math.max(0, Number(order.serviceFee || 0));
+  const totalPaidKobo = Math.max(0, Number(order.total || 0));
+  const referralCreditKobo = Math.max(0, Number(order.rewardCreditKobo || 0));
+  const walletAmountKobo = Math.max(0, Number(order.walletAmountKobo || 0));
+
+  // Extract promo breakdowns (discount & free delivery JSON fields store Naira amounts)
+  const discount =
+    order.appliedDiscount && typeof order.appliedDiscount === "object" ? order.appliedDiscount : null;
+  const discountAmountKobo =
+    discount && Number(discount.amount) > 0 ? Math.round(Number(discount.amount) * 100) : 0;
+  const isVendorFundedCoupon = String(discount?.fundedBy || "PLATFORM").toUpperCase() === "VENDOR";
+  const platformCouponKobo = isVendorFundedCoupon ? 0 : discountAmountKobo;
+  const vendorCouponKobo = isVendorFundedCoupon ? discountAmountKobo : 0;
+
+  const freeDelivery =
+    order.freeDeliveryPromo && typeof order.freeDeliveryPromo === "object" ? order.freeDeliveryPromo : null;
+  const platformFreeDeliveryKobo =
+    freeDelivery && (freeDelivery.claimed || freeDelivery.eligible) && Number(freeDelivery.originalDeliveryFee) > 0
+      ? Math.round(Number(freeDelivery.originalDeliveryFee) * 100)
+      : 0;
+
+  const vendorDelivery =
+    order.vendorDeliveryPromo && typeof order.vendorDeliveryPromo === "object" ? order.vendorDeliveryPromo : null;
+  const vendorFreeDeliveryKobo =
+    vendorDelivery && (vendorDelivery.applied || vendorDelivery.claimed) && Number(vendorDelivery.originalDeliveryFee) > 0
+      ? Math.round(Number(vendorDelivery.originalDeliveryFee) * 100)
+      : 0;
+
+  const grossDeliveryFeeKobo =
+    customerDeliveryFeeKobo > 0
+      ? customerDeliveryFeeKobo
+      : platformFreeDeliveryKobo || vendorFreeDeliveryKobo;
+
+  // Rider ownership & exact delivery split (prefer actual Admin wallet ledger metadata if recorded)
+  const ownership = normalizeVehicleOwnership(order.rider?.vehicleOwnership);
+  const split = calculateDeliveryRevenueSplitKobo(grossDeliveryFeeKobo, platformConfig, ownership);
+  const adminDeliveryTx = (order.walletTransactions || []).find(
+    (tx) => tx.transactionType === "delivery_spread"
+  );
+  const txMeta =
+    adminDeliveryTx?.metadata && typeof adminDeliveryTx.metadata === "object"
+      ? adminDeliveryTx.metadata
+      : null;
+
+  let riderPayoutKobo;
+  let fleetUsageShareKobo;
+  let riderCommissionKobo;
+  let deliveryMarginKobo;
+
+  if (txMeta && (txMeta.fleetUsageShareKobo != null || txMeta.riderCommissionKobo != null)) {
+    fleetUsageShareKobo = Number(txMeta.fleetUsageShareKobo || 0);
+    riderCommissionKobo = Number(txMeta.riderCommissionKobo || 0);
+    deliveryMarginKobo = fleetUsageShareKobo + riderCommissionKobo;
+    riderPayoutKobo =
+      order.riderEarnings != null
+        ? Number(order.riderEarnings)
+        : Math.max(0, grossDeliveryFeeKobo - deliveryMarginKobo);
+  } else if (order.riderEarnings != null && Number(order.riderEarnings) !== split.riderPayoutKobo) {
+    riderPayoutKobo = Math.max(0, Number(order.riderEarnings));
+    deliveryMarginKobo = grossDeliveryFeeKobo - riderPayoutKobo;
+    if (deliveryMarginKobo > 0 && ownership === "platform" && split.platformDeliveryTotalKobo > 0) {
+      const fleetRatio = split.fleetUsageShareKobo / split.platformDeliveryTotalKobo;
+      fleetUsageShareKobo = Math.round(deliveryMarginKobo * fleetRatio);
+      riderCommissionKobo = deliveryMarginKobo - fleetUsageShareKobo;
+    } else {
+      fleetUsageShareKobo = 0;
+      riderCommissionKobo = Math.max(0, deliveryMarginKobo);
+    }
+  } else {
+    riderPayoutKobo = split.riderPayoutKobo;
+    fleetUsageShareKobo = split.fleetUsageShareKobo;
+    riderCommissionKobo = split.riderCommissionKobo;
+    deliveryMarginKobo = split.platformDeliveryTotalKobo;
+  }
+
+  const totalCommissionKobo = (order.vendorOrders || []).reduce(
+    (sum, vendorOrder) => sum + Number(vendorOrder.commission || 0),
+    0
+  );
+
+  const platformPromoTotalKobo = platformCouponKobo + platformFreeDeliveryKobo + referralCreditKobo;
+  const vendorPromoTotalKobo = vendorCouponKobo + vendorFreeDeliveryKobo;
+  const vendorPayoutKobo = Math.max(0, subtotalKobo - totalCommissionKobo - vendorPromoTotalKobo);
+
+  const corePlatformRevenueKobo = totalCommissionKobo + serviceFeeKobo + deliveryMarginKobo;
+  const netPlatformRevenueKobo = corePlatformRevenueKobo - platformPromoTotalKobo;
+  const grossOrderValueKobo = subtotalKobo + grossDeliveryFeeKobo + serviceFeeKobo;
+
+  const coreTakeRatePct =
+    grossOrderValueKobo > 0 ? Number(((corePlatformRevenueKobo / grossOrderValueKobo) * 100).toFixed(1)) : 0;
+  const netMarginPct =
+    grossOrderValueKobo > 0 ? Number(((netPlatformRevenueKobo / grossOrderValueKobo) * 100).toFixed(1)) : 0;
+
+  const vendorNames = [
+    ...new Set(
+      [
+        ...(order.vendorOrders || []).map((vo) => vo.restaurant?.storeName),
+        ...(order.items || []).map((item) => item.restaurant?.storeName),
+      ].filter(Boolean)
+    ),
+  ];
+
+  const vendorBreakdown = (order.vendorOrders || []).map((vo) => ({
+    vendorOrderId: legacyId(vo),
+    restaurantName: vo.restaurant?.storeName || "Unknown Restaurant",
+    vendorTotal: koboToNaira(vo.vendorTotal || 0),
+    commission: koboToNaira(vo.commission || 0),
+    escrowAmount: koboToNaira(vo.escrowAmount || 0),
+    escrowReleased: Boolean(vo.escrowReleased),
+    orderStatus: vo.orderStatus,
+  }));
+
+  const customerName =
+    [order.user?.firstname, order.user?.lastname].filter(Boolean).join(" ").trim() ||
+    order.user?.email ||
+    "Customer";
 
   return {
     _id: legacyId(order),
     orderId: order.orderCode,
     createdAt: order.createdAt,
-    subtotal: koboToNaira(order.subtotal),
-    deliveryFee: koboToNaira(order.deliveryFee),
-    serviceFee: koboToNaira(order.serviceFee),
-    riderEarnings: koboToNaira(riderEarnings),
-    total: koboToNaira(order.total),
-    numberOfVendors: (order.vendorOrders || []).length,
-    vendorNames: [...new Set((order.items || []).map((item) => item.restaurant?.storeName).filter(Boolean))],
-    totalCommission: koboToNaira(totalCommission),
-    deliveryFeeHeld: koboToNaira(deliveryFeeHeld),
-    deliverySpread: koboToNaira(deliverySpread),
-    platformRevenue: koboToNaira(totalCommission + (order.serviceFee || 0) + deliverySpread),
+    orderStatus: order.orderStatus,
+    paymentStatus: order.paymentStatus,
+    paymentReference: order.paymentReference || null,
+    customer: {
+      name: customerName,
+      email: order.user?.email || "",
+      phone: order.user?.phone || order.phone || "",
+    },
+    rider: order.rider
+      ? {
+          name: order.rider.name || "Rider",
+          phone: order.rider.phone || "",
+          vehicleOwnership: ownership,
+          ownershipLabel: ownership === "platform" ? "Company Fleet" : "Independent",
+          vehicleType: order.rider.vehicleType || "bicycle",
+          payoutPct: split.riderPayoutPct,
+        }
+      : null,
+    subtotal: koboToNaira(subtotalKobo),
+    deliveryFee: koboToNaira(customerDeliveryFeeKobo),
+    grossDeliveryFee: koboToNaira(grossDeliveryFeeKobo),
+    serviceFee: koboToNaira(serviceFeeKobo),
+    riderEarnings: koboToNaira(riderPayoutKobo),
+    vendorPayout: koboToNaira(vendorPayoutKobo),
+    walletAmountUsed: koboToNaira(walletAmountKobo),
+    total: koboToNaira(totalPaidKobo),
+    grossOrderValue: koboToNaira(grossOrderValueKobo),
+    numberOfVendors: (order.vendorOrders || []).length || vendorNames.length,
+    vendorNames,
+    vendorBreakdown,
+    totalCommission: koboToNaira(totalCommissionKobo),
+    deliveryFeeHeld: 0,
+    deliverySpread: koboToNaira(deliveryMarginKobo),
+    fleetUsageShare: koboToNaira(fleetUsageShareKobo),
+    riderCommission: koboToNaira(riderCommissionKobo),
+    promos: {
+      platformCoupon: koboToNaira(platformCouponKobo),
+      platformCouponCode: !isVendorFundedCoupon && discount?.code ? discount.code : null,
+      platformCouponType: !isVendorFundedCoupon && discount?.campaignType ? discount.campaignType : null,
+      vendorCoupon: koboToNaira(vendorCouponKobo),
+      vendorCouponCode: isVendorFundedCoupon && discount?.code ? discount.code : null,
+      platformFreeDelivery: koboToNaira(platformFreeDeliveryKobo),
+      vendorFreeDelivery: koboToNaira(vendorFreeDeliveryKobo),
+      referralCredit: koboToNaira(referralCreditKobo),
+      platformPromoTotal: koboToNaira(platformPromoTotalKobo),
+      vendorPromoTotal: koboToNaira(vendorPromoTotalKobo),
+    },
+    platformRevenue: koboToNaira(corePlatformRevenueKobo),
+    corePlatformRevenue: koboToNaira(corePlatformRevenueKobo),
+    platformPromoCost: koboToNaira(platformPromoTotalKobo),
+    vendorPromoCost: koboToNaira(vendorPromoTotalKobo),
+    netPlatformRevenue: koboToNaira(netPlatformRevenueKobo),
+    coreTakeRatePct,
+    netMarginPct,
+    paystackFeeBearer: platformConfig.paystackFeeBearer || "customer",
     moneyUnit: "naira",
   };
 };
@@ -649,74 +832,257 @@ export const adminOrdersRepository = {
   },
 
   async getCommissionLedger(query = {}) {
-    const page = parseInt(query.page || 1, 10);
-    const limit = parseInt(query.limit || 20, 10);
+    const page = Math.max(1, parseInt(query.page || 1, 10) || 1);
+    const limit = Math.min(10000, Math.max(1, parseInt(query.limit || 25, 10) || 25));
     const skip = (page - 1) * limit;
+    const searchTerm = String(query.search || "").trim().toLowerCase();
+    const profitability = String(query.profitability || "all").trim().toLowerCase();
     const where = buildCommissionLedgerWhere(query);
     const platformConfig = await getPostgresPlatformConfig();
 
-    const [orders, total] = await Promise.all([
-      prisma.order.findMany({
-        where,
-        select: {
-          id: true,
-          legacyMongoId: true,
-          orderCode: true,
-          createdAt: true,
-          subtotal: true,
-          deliveryFee: true,
-          serviceFee: true,
-          riderEarnings: true,
-          total: true,
-          items: {
-            select: {
-              restaurant: {
-                select: {
-                  storeName: true,
-                },
+    const orders = await prisma.order.findMany({
+      where,
+      select: {
+        id: true,
+        legacyMongoId: true,
+        orderCode: true,
+        orderStatus: true,
+        paymentStatus: true,
+        paymentReference: true,
+        phone: true,
+        createdAt: true,
+        subtotal: true,
+        deliveryFee: true,
+        serviceFee: true,
+        rewardCreditKobo: true,
+        walletAmountKobo: true,
+        appliedDiscount: true,
+        freeDeliveryPromo: true,
+        vendorDeliveryPromo: true,
+        riderEarnings: true,
+        total: true,
+        user: {
+          select: {
+            firstname: true,
+            lastname: true,
+            email: true,
+            phone: true,
+          },
+        },
+        rider: {
+          select: {
+            name: true,
+            phone: true,
+            vehicleOwnership: true,
+            vehicleType: true,
+          },
+        },
+        items: {
+          select: {
+            restaurant: {
+              select: {
+                storeName: true,
               },
             },
           },
-          vendorOrders: {
-            select: {
-              commission: true,
+        },
+        vendorOrders: {
+          select: {
+            id: true,
+            legacyMongoId: true,
+            vendorTotal: true,
+            commission: true,
+            escrowAmount: true,
+            escrowReleased: true,
+            orderStatus: true,
+            restaurant: {
+              select: {
+                storeName: true,
+              },
             },
           },
         },
-        orderBy: { createdAt: "desc" },
-      }),
-      prisma.order.count({ where }),
-    ]);
+        walletTransactions: {
+          where: { wallet: { ownerModel: "Admin" } },
+          select: {
+            transactionType: true,
+            amount: true,
+            reportingAmount: true,
+            metadata: true,
+          },
+        },
+      },
+      orderBy: { createdAt: "desc" },
+    });
 
-    const ledgerOrders = orders.map((order) => commissionLedgerOrderShape(order, platformConfig));
+    let ledgerOrders = orders.map((order) => commissionLedgerOrderShape(order, platformConfig));
+
+    if (searchTerm) {
+      ledgerOrders = ledgerOrders.filter((row) => {
+        const haystack = [
+          row.orderId,
+          row.customer?.name,
+          row.customer?.email,
+          row.customer?.phone,
+          row.rider?.name,
+          row.promos?.platformCouponCode,
+          row.promos?.vendorCouponCode,
+          ...(row.vendorNames || []),
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        return haystack.includes(searchTerm);
+      });
+    }
+
+    if (profitability === "profitable") {
+      ledgerOrders = ledgerOrders.filter((row) => row.netPlatformRevenue > 0);
+    } else if (profitability === "subsidized") {
+      ledgerOrders = ledgerOrders.filter((row) => row.platformPromoCost > 0);
+    } else if (profitability === "negative") {
+      ledgerOrders = ledgerOrders.filter((row) => row.netPlatformRevenue < 0);
+    }
+
+    const total = ledgerOrders.length;
     const pagedOrders = ledgerOrders.slice(skip, skip + limit);
-    const summary = ledgerOrders.reduce(
+
+    const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+    const rawSummary = ledgerOrders.reduce(
       (totals, order) => ({
+        orderCount: totals.orderCount + 1,
+        totalGmv: totals.totalGmv + order.grossOrderValue,
+        totalFoodSales: totals.totalFoodSales + order.subtotal,
+        totalCustomerPaid: totals.totalCustomerPaid + order.total,
+        totalVendorPayout: totals.totalVendorPayout + order.vendorPayout,
+        totalRiderPayout: totals.totalRiderPayout + order.riderEarnings,
         totalCommissionEarned: totals.totalCommissionEarned + order.totalCommission,
         totalDeliveryFeesHeld: totals.totalDeliveryFeesHeld + order.deliveryFeeHeld,
         totalDeliverySpread: totals.totalDeliverySpread + order.deliverySpread,
+        totalFleetUsageShare: totals.totalFleetUsageShare + order.fleetUsageShare,
+        totalRiderCommission: totals.totalRiderCommission + order.riderCommission,
         totalServiceFees: totals.totalServiceFees + order.serviceFee,
-        combinedPlatformRevenue: totals.combinedPlatformRevenue + order.platformRevenue,
+        combinedPlatformRevenue: totals.combinedPlatformRevenue + order.corePlatformRevenue,
+        totalPlatformPromoCost: totals.totalPlatformPromoCost + order.platformPromoCost,
+        totalPlatformCoupons: totals.totalPlatformCoupons + order.promos.platformCoupon,
+        totalPlatformFreeDelivery: totals.totalPlatformFreeDelivery + order.promos.platformFreeDelivery,
+        totalReferralCredits: totals.totalReferralCredits + order.promos.referralCredit,
+        totalVendorPromoCost: totals.totalVendorPromoCost + order.vendorPromoCost,
+        netPlatformRevenue: totals.netPlatformRevenue + order.netPlatformRevenue,
+        profitableOrderCount: totals.profitableOrderCount + (order.netPlatformRevenue > 0 ? 1 : 0),
+        subsidizedOrderCount: totals.subsidizedOrderCount + (order.platformPromoCost > 0 ? 1 : 0),
+        negativeNetOrderCount: totals.negativeNetOrderCount + (order.netPlatformRevenue < 0 ? 1 : 0),
       }),
       {
+        orderCount: 0,
+        totalGmv: 0,
+        totalFoodSales: 0,
+        totalCustomerPaid: 0,
+        totalVendorPayout: 0,
+        totalRiderPayout: 0,
         totalCommissionEarned: 0,
         totalDeliveryFeesHeld: 0,
         totalDeliverySpread: 0,
+        totalFleetUsageShare: 0,
+        totalRiderCommission: 0,
         totalServiceFees: 0,
         combinedPlatformRevenue: 0,
+        totalPlatformPromoCost: 0,
+        totalPlatformCoupons: 0,
+        totalPlatformFreeDelivery: 0,
+        totalReferralCredits: 0,
+        totalVendorPromoCost: 0,
+        netPlatformRevenue: 0,
+        profitableOrderCount: 0,
+        subsidizedOrderCount: 0,
+        negativeNetOrderCount: 0,
       }
     );
+
+    const count = rawSummary.orderCount || 0;
+    const summary = {
+      orderCount: count,
+      totalGmv: round2(rawSummary.totalGmv),
+      totalFoodSales: round2(rawSummary.totalFoodSales),
+      totalCustomerPaid: round2(rawSummary.totalCustomerPaid),
+      totalVendorPayout: round2(rawSummary.totalVendorPayout),
+      totalRiderPayout: round2(rawSummary.totalRiderPayout),
+      totalCommissionEarned: round2(rawSummary.totalCommissionEarned),
+      totalDeliveryFeesHeld: round2(rawSummary.totalDeliveryFeesHeld),
+      totalDeliverySpread: round2(rawSummary.totalDeliverySpread),
+      totalFleetUsageShare: round2(rawSummary.totalFleetUsageShare),
+      totalRiderCommission: round2(rawSummary.totalRiderCommission),
+      totalServiceFees: round2(rawSummary.totalServiceFees),
+      combinedPlatformRevenue: round2(rawSummary.combinedPlatformRevenue),
+      totalPlatformPromoCost: round2(rawSummary.totalPlatformPromoCost),
+      totalPlatformCoupons: round2(rawSummary.totalPlatformCoupons),
+      totalPlatformFreeDelivery: round2(rawSummary.totalPlatformFreeDelivery),
+      totalReferralCredits: round2(rawSummary.totalReferralCredits),
+      totalVendorPromoCost: round2(rawSummary.totalVendorPromoCost),
+      netPlatformRevenue: round2(rawSummary.netPlatformRevenue),
+      avgOrderValue: count > 0 ? round2(rawSummary.totalGmv / count) : 0,
+      avgCoreRevenuePerOrder: count > 0 ? round2(rawSummary.combinedPlatformRevenue / count) : 0,
+      avgNetRevenuePerOrder: count > 0 ? round2(rawSummary.netPlatformRevenue / count) : 0,
+      coreTakeRatePct:
+        rawSummary.totalGmv > 0
+          ? Number(((rawSummary.combinedPlatformRevenue / rawSummary.totalGmv) * 100).toFixed(1))
+          : 0,
+      netMarginPct:
+        rawSummary.totalGmv > 0
+          ? Number(((rawSummary.netPlatformRevenue / rawSummary.totalGmv) * 100).toFixed(1))
+          : 0,
+      profitableOrderCount: rawSummary.profitableOrderCount,
+      subsidizedOrderCount: rawSummary.subsidizedOrderCount,
+      negativeNetOrderCount: rawSummary.negativeNetOrderCount,
+      targetContributionPerOrder: Number(platformConfig.targetContributionPerOrder ?? 530),
+      moneyUnit: "naira",
+    };
+
+    // Aggregate top vendors across the entire filtered set
+    const vendorMap = new Map();
+    for (const order of ledgerOrders) {
+      if (order.vendorBreakdown?.length) {
+        for (const vo of order.vendorBreakdown) {
+          const key = vo.restaurantName || "Unknown Restaurant";
+          const cur = vendorMap.get(key) || { name: key, foodSales: 0, commission: 0, orders: 0 };
+          cur.foodSales += Number(vo.vendorTotal || 0);
+          cur.commission += Number(vo.commission || 0);
+          cur.orders += 1;
+          vendorMap.set(key, cur);
+        }
+      } else {
+        const names = order.vendorNames?.length ? order.vendorNames : ["MelaChow"];
+        const share = order.subtotal / names.length;
+        for (const name of names) {
+          const cur = vendorMap.get(name) || { name, foodSales: 0, commission: 0, orders: 0 };
+          cur.foodSales += share;
+          cur.commission += order.totalCommission / names.length;
+          cur.orders += 1;
+          vendorMap.set(name, cur);
+        }
+      }
+    }
+    const vendorBreakdown = [...vendorMap.values()]
+      .map((v) => ({
+        name: v.name,
+        foodSales: round2(v.foodSales),
+        commission: round2(v.commission),
+        orders: v.orders,
+      }))
+      .sort((a, b) => b.foodSales - a.foodSales)
+      .slice(0, 10);
 
     return {
       success: true,
       data: {
-        summary: { ...summary, moneyUnit: "kobo" },
+        summary,
+        vendorBreakdown,
         orders: pagedOrders,
         pagination: {
           total,
           page,
           limit,
-          totalPages: Math.ceil(total / limit),
+          totalPages: Math.max(1, Math.ceil(total / limit)),
         },
       },
     };
