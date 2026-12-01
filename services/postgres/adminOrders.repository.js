@@ -64,8 +64,50 @@ const riderShape = (rider) =>
         phone: rider.phone,
         avatar: rider.avatar,
         status: rider.status,
+        vehicleType: rider.vehicleType,
+        vehicleOwnership: rider.vehicleOwnership,
+        provider: "melachow",
       })
     : null;
+
+const externalRiderShape = (raw, provider = "samka") => {
+  if (!raw || typeof raw !== "object") return null;
+  const name =
+    raw.name ||
+    raw.fullName ||
+    [raw.firstName, raw.lastName].filter(Boolean).join(" ").trim() ||
+    null;
+  const phone = raw.phone || raw.phoneNumber || raw.mobile || null;
+  const id = raw.id || raw.riderId || raw._id || null;
+  if (!name && !phone && !id) return null;
+  return compactObject({
+    _id: id ? String(id) : null,
+    name: name || "Samka Rider",
+    phone,
+    avatar: raw.avatar || raw.avatarUrl || raw.photoUrl || null,
+    status: raw.status || "assigned",
+    vehicleType: raw.vehicleType || raw.vehicle || null,
+    plateNumber: raw.plateNumber || raw.vehiclePlate || null,
+    provider,
+  });
+};
+
+const resolveEffectiveRider = (order, vendorOrders = []) => {
+  if (order?.rider) return riderShape(order.rider);
+  const rows = Array.isArray(vendorOrders) && vendorOrders.length ? vendorOrders : order?.vendorOrders || [];
+  for (const vo of rows) {
+    if (vo?.rider) return riderShape(vo.rider);
+  }
+  for (const vo of rows) {
+    const ext = externalRiderShape(vo?.logisticsDelivery?.assignedRider, vo?.logisticsDelivery?.provider || "samka");
+    if (ext) return ext;
+  }
+  if (order?.riderAssignment && typeof order.riderAssignment === "object") {
+    const ext = externalRiderShape(order.riderAssignment.rider, order.riderAssignment.provider || "samka");
+    if (ext) return ext;
+  }
+  return null;
+};
 
 const restaurantShape = (vendor) =>
   vendor
@@ -138,36 +180,42 @@ const vendorDeliveryFeeShape = (fee) => ({
   deliveryFee: koboToNaira(fee.deliveryFee),
 });
 
-const orderShape = (order, { deliveryType = false, activeAssignments = false } = {}) => ({
-  _id: legacyId(order),
-  userId: userShape(order.user),
-  items: (order.items || []).map(orderItemShape),
-  vendorDeliveryFees: (order.vendorDeliveryFees || []).map(vendorDeliveryFeeShape),
-  deliveryAddress: order.deliveryAddress,
-  phone: order.phone,
-  subtotal: koboToNaira(order.subtotal),
-  deliveryFee: koboToNaira(order.deliveryFee),
-  serviceFee: koboToNaira(order.serviceFee),
-  appliedDiscount: order.appliedDiscount,
-  freeDeliveryPromo: order.freeDeliveryPromo,
-  vendorDeliveryPromo: order.vendorDeliveryPromo,
-  total: koboToNaira(order.total),
-  orderId: order.orderCode,
-  paymentStatus: order.paymentStatus,
-  paymentReference: order.paymentReference,
-  idempotencyKey: order.idempotencyKey,
-  orderStatus: order.orderStatus,
-  riderId: riderShape(order.rider),
-  riderAssignment: order.riderAssignment,
-  riderEarnings: koboToNaira(order.riderEarnings),
-  statusLog: order.statusLog,
-  createdAt: order.createdAt,
-  updatedAt: order.updatedAt,
-  moneyUnit: "naira",
-  __v: 0,
-  ...(deliveryType ? { deliveryType: "platform_managed" } : {}),
-  ...(activeAssignments ? { activeAssignments: [] } : {}),
-});
+const orderShape = (order, { deliveryType = false, activeAssignments = false, vendorOrders = null, financialSummary = null } = {}) => {
+  const effectiveVendorOrders = Array.isArray(vendorOrders) ? vendorOrders : order.vendorOrders || [];
+  const resolvedRider = resolveEffectiveRider(order, effectiveVendorOrders);
+  return {
+    _id: legacyId(order),
+    userId: userShape(order.user),
+    items: (order.items || []).map(orderItemShape),
+    vendorDeliveryFees: (order.vendorDeliveryFees || []).map(vendorDeliveryFeeShape),
+    deliveryAddress: order.deliveryAddress,
+    phone: order.phone,
+    subtotal: koboToNaira(order.subtotal),
+    deliveryFee: koboToNaira(order.deliveryFee),
+    serviceFee: koboToNaira(order.serviceFee),
+    appliedDiscount: order.appliedDiscount,
+    freeDeliveryPromo: order.freeDeliveryPromo,
+    vendorDeliveryPromo: order.vendorDeliveryPromo,
+    total: koboToNaira(order.total),
+    orderId: order.orderCode,
+    paymentStatus: order.paymentStatus,
+    paymentReference: order.paymentReference,
+    idempotencyKey: order.idempotencyKey,
+    orderStatus: order.orderStatus,
+    riderId: resolvedRider,
+    riderAssignment: order.riderAssignment,
+    riderEarnings: koboToNaira(order.riderEarnings),
+    statusLog: order.statusLog,
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt,
+    moneyUnit: "naira",
+    __v: 0,
+    ...(effectiveVendorOrders.length ? { vendorOrders: effectiveVendorOrders.map(vendorOrderShape) } : {}),
+    ...(financialSummary ? { financialSummary } : {}),
+    ...(deliveryType ? { deliveryType: "platform_managed" } : {}),
+    ...(activeAssignments ? { activeAssignments: [] } : {}),
+  };
+};
 
 const vendorSummaryShape = (vendor) =>
   vendor
@@ -189,23 +237,44 @@ const platformVendorSummaryShape = (vendor) =>
       })
     : null;
 
-const vendorOrderShape = (vendorOrder) => ({
-  _id: legacyId(vendorOrder),
-  restaurantId: vendorSummaryShape(vendorOrder.restaurant),
-  userOrderId: vendorOrder.userOrder?.legacyMongoId || vendorOrder.userOrderId,
-  items: (vendorOrder.items || []).map(orderItemToNaira),
-  commission: koboToNaira(vendorOrder.commission),
-  vendorTotal: koboToNaira(vendorOrder.vendorTotal),
-  deliveryShare: koboToNaira(vendorOrder.deliveryShare),
-  escrowAmount: koboToNaira(vendorOrder.escrowAmount),
-  escrowReleased: vendorOrder.escrowReleased,
-  orderStatus: vendorOrder.orderStatus,
-  riderId: vendorOrder.riderId,
-  createdAt: vendorOrder.createdAt,
-  updatedAt: vendorOrder.updatedAt,
-  moneyUnit: "naira",
-  __v: 0,
-});
+const vendorOrderShape = (vendorOrder) => {
+  const assignedRider =
+    riderShape(vendorOrder.rider) ||
+    externalRiderShape(
+      vendorOrder.logisticsDelivery?.assignedRider,
+      vendorOrder.logisticsDelivery?.provider || "samka"
+    );
+  return {
+    _id: legacyId(vendorOrder),
+    restaurantId: vendorSummaryShape(vendorOrder.restaurant),
+    userOrderId: vendorOrder.userOrder?.legacyMongoId || vendorOrder.userOrderId,
+    items: (vendorOrder.items || []).map(orderItemToNaira),
+    commission: koboToNaira(vendorOrder.commission),
+    vendorTotal: koboToNaira(vendorOrder.vendorTotal),
+    deliveryShare: koboToNaira(vendorOrder.deliveryShare),
+    escrowAmount: koboToNaira(vendorOrder.escrowAmount),
+    escrowReleased: vendorOrder.escrowReleased,
+    orderStatus: vendorOrder.orderStatus,
+    riderId: assignedRider || vendorOrder.riderId || null,
+    rider: assignedRider,
+    logisticsDelivery: vendorOrder.logisticsDelivery
+      ? compactObject({
+          provider: vendorOrder.logisticsDelivery.provider,
+          dispatchStatus: vendorOrder.logisticsDelivery.dispatchStatus,
+          externalDeliveryId: vendorOrder.logisticsDelivery.externalDeliveryId,
+          externalStatus: vendorOrder.logisticsDelivery.externalStatus,
+          assignedRider: externalRiderShape(
+            vendorOrder.logisticsDelivery.assignedRider,
+            vendorOrder.logisticsDelivery.provider || "samka"
+          ),
+        })
+      : null,
+    createdAt: vendorOrder.createdAt,
+    updatedAt: vendorOrder.updatedAt,
+    moneyUnit: "naira",
+    __v: 0,
+  };
+};
 
 const platformVendorOrderShape = (vendorOrder) => ({
   _id: legacyId(vendorOrder),
@@ -255,6 +324,25 @@ const platformOrderShape = (order) => ({
   vendorOrders: (order.vendorOrders || []).map(platformVendorOrderShape),
 });
 
+const riderSelect = {
+  id: true,
+  legacyMongoId: true,
+  name: true,
+  phone: true,
+  avatar: true,
+  status: true,
+  vehicleType: true,
+  vehicleOwnership: true,
+};
+
+const logisticsDeliverySelect = {
+  provider: true,
+  dispatchStatus: true,
+  externalDeliveryId: true,
+  externalStatus: true,
+  assignedRider: true,
+};
+
 const orderInclude = {
   user: {
     select: {
@@ -267,14 +355,7 @@ const orderInclude = {
     },
   },
   rider: {
-    select: {
-      id: true,
-      legacyMongoId: true,
-      name: true,
-      phone: true,
-      avatar: true,
-      status: true,
-    },
+    select: riderSelect,
   },
   items: {
     include: {
@@ -317,6 +398,24 @@ const orderInclude = {
           id: true,
           legacyMongoId: true,
         },
+      },
+    },
+  },
+  vendorOrders: {
+    include: {
+      restaurant: {
+        select: {
+          id: true,
+          legacyMongoId: true,
+          storeName: true,
+          logo: true,
+        },
+      },
+      rider: {
+        select: riderSelect,
+      },
+      logisticsDelivery: {
+        select: logisticsDeliverySelect,
       },
     },
   },
@@ -400,6 +499,12 @@ const vendorOrderInclude = {
       id: true,
       legacyMongoId: true,
     },
+  },
+  rider: {
+    select: riderSelect,
+  },
+  logisticsDelivery: {
+    select: logisticsDeliverySelect,
   },
 };
 
@@ -823,7 +928,7 @@ export const adminOrdersRepository = {
     return {
       success: true,
       data: {
-        order: orderShape(order, { deliveryType: true }),
+        order: orderShape(order, { deliveryType: true, vendorOrders, financialSummary }),
         vendorOrders: vendorOrders.map(vendorOrderShape),
         financialSummary,
         vendorWallets,
@@ -1304,20 +1409,131 @@ export const adminOrdersRepository = {
 
   async acceptOrderOnBehalf({ orderToken, vendorOrderToken = null, adminId = null }) {
     const order = await prisma.order.findFirst({
-      where: { OR: [{ orderCode: String(orderToken) }, { legacyMongoId: String(orderToken) }, ...(uuidPattern.test(String(orderToken)) ? [{ id: String(orderToken) }] : [])] },
-      include: { user: { select: { legacyMongoId: true } }, vendorOrders: { include: { restaurant: { select: { legacyMongoId: true, storeName: true } } } } },
+      where: {
+        OR: [
+          { orderCode: String(orderToken) },
+          { legacyMongoId: String(orderToken) },
+          ...(uuidPattern.test(String(orderToken)) ? [{ id: String(orderToken) }] : []),
+        ],
+      },
+      include: {
+        user: { select: { legacyMongoId: true } },
+        vendorOrders: {
+          include: {
+            restaurant: {
+              select: {
+                id: true,
+                legacyMongoId: true,
+                storeName: true,
+                suspended: true,
+                deletedAt: true,
+              },
+            },
+          },
+        },
+      },
     });
     if (!order) return { success: false, status: 404, message: "Order not found" };
-    let targets = order.vendorOrders;
-    if (vendorOrderToken) targets = targets.filter((row) => [row.id, row.legacyMongoId].includes(String(vendorOrderToken)));
+
+    // Hard payment gate: never accept an unpaid, failed, or refunded order on behalf of a vendor
+    if (order.paymentStatus !== "paid") {
+      return {
+        success: false,
+        status: 400,
+        message: `Cannot accept an unpaid order. Current payment status is "${order.paymentStatus || "unpaid"}". Verify payment first.`,
+      };
+    }
+
+    // Hard lifecycle gate: cannot accept terminal orders
+    if (["cancelled", "delivered", "completed", "rejected"].includes(order.orderStatus)) {
+      return {
+        success: false,
+        status: 409,
+        message: `Cannot accept order #${order.orderCode} because its status is already "${order.orderStatus}".`,
+      };
+    }
+
+    let targets = order.vendorOrders || [];
+    if (vendorOrderToken) {
+      targets = targets.filter((row) => [row.id, row.legacyMongoId].includes(String(vendorOrderToken)));
+    }
     if (!targets.length) return { success: false, status: 404, message: "Vendor order not found" };
+
+    // Vendor eligibility gate: prevent accepting on behalf of suspended/deleted stores
+    const blockedVendor = targets.find((row) => row.restaurant?.suspended || row.restaurant?.deletedAt);
+    if (blockedVendor) {
+      return {
+        success: false,
+        status: 409,
+        message: `Cannot accept order on behalf of ${blockedVendor.restaurant?.storeName || "this restaurant"} because the store is suspended.`,
+      };
+    }
+
+    // Only transition vendor orders that are still pending
+    const pendingTargets = targets.filter((row) => row.orderStatus === "pending");
+    if (!pendingTargets.length) {
+      return {
+        success: false,
+        status: 409,
+        message: `Order #${order.orderCode} has already been accepted or moved past pending.`,
+      };
+    }
+
     const now = new Date();
     const statusLog = Array.isArray(order.statusLog) ? order.statusLog : [];
+    const adminLegacyId = adminId ? String(adminId) : "";
     await prisma.$transaction(async (tx) => {
-      if (["pending", "accepted"].includes(order.orderStatus)) await tx.order.update({ where: { id: order.id }, data: { orderStatus: "accepted", statusLog: [...statusLog, { status: "accepted", changedBy: `admin:${adminId || "unknown"}:on_behalf_of_restaurant`, timestamp: now.toISOString() }] } });
-      await tx.vendorOrder.updateMany({ where: { id: { in: targets.map((row) => row.id) } }, data: { orderStatus: "accepted" } });
+      if (["pending", "accepted"].includes(order.orderStatus)) {
+        await tx.order.update({
+          where: { id: order.id },
+          data: {
+            orderStatus: "accepted",
+            statusLog: [
+              ...statusLog,
+              {
+                status: "accepted",
+                changedBy: `admin:${adminLegacyId || "unknown"}:on_behalf_of_restaurant`,
+                timestamp: now.toISOString(),
+              },
+            ],
+          },
+        });
+      }
+      await tx.vendorOrder.updateMany({
+        where: { id: { in: pendingTargets.map((row) => row.id) } },
+        data: { orderStatus: "accepted" },
+      });
+      await tx.activityLog.create({
+        data: {
+          actorId: uuidPattern.test(adminLegacyId) ? adminLegacyId : null,
+          actorModel: "Admin",
+          action: "ADMIN_ACCEPT_ORDER_ON_BEHALF",
+          targetId: order.id,
+          targetModel: "Order",
+          metadata: {
+            orderCode: order.orderCode,
+            paymentStatus: order.paymentStatus,
+            paymentReference: order.paymentReference || null,
+            vendorOrderIds: pendingTargets.map((row) => row.id),
+            restaurants: pendingTargets.map((row) => row.restaurant?.storeName || ""),
+          },
+        },
+      });
     });
-    return { success: true, message: "Order accepted on behalf of restaurant", orderId: order.orderCode, notificationContext: { userId: order.user?.legacyMongoId || order.userId, orderLegacyId: legacyId(order), vendors: targets.map((row) => ({ vendorOrderId: row.legacyMongoId || row.id, restaurantId: row.restaurant?.legacyMongoId || row.restaurantId, storeName: row.restaurant?.storeName || "" })) } };
+    return {
+      success: true,
+      message: "Order accepted on behalf of restaurant",
+      orderId: order.orderCode,
+      notificationContext: {
+        userId: order.user?.legacyMongoId || order.userId,
+        orderLegacyId: legacyId(order),
+        vendors: pendingTargets.map((row) => ({
+          vendorOrderId: row.legacyMongoId || row.id,
+          restaurantId: row.restaurant?.legacyMongoId || row.restaurantId,
+          storeName: row.restaurant?.storeName || "",
+        })),
+      },
+    };
   },
 
   async assignRiders({ vendorOrderToken, riderTokens, adminId = null }) {

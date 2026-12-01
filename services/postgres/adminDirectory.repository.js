@@ -2,9 +2,18 @@ import prisma from "../../config/prisma.js";
 import { koboToNaira } from "../../utils/moneyContract.js";
 
 const legacyId = (row) => row?.legacyMongoId || row?.id || null;
+const sanitizePayoutDetails = (payoutDetails) => {
+  if (!payoutDetails || typeof payoutDetails !== "object") return null;
+  const { recipientCode, bankCode, ...safe } = payoutDetails;
+  return safe;
+};
+
 const publicRow = (row) => {
   if (!row) return null;
   const { password, resetPasswordToken, resetPasswordExpires, passwordSetupToken, passwordSetupExpires, otp, otpExpires, loginOtpHash, loginOtpExpires, ...safe } = row;
+  if (safe.payoutDetails && typeof safe.payoutDetails === "object") {
+    safe.payoutDetails = sanitizePayoutDetails(safe.payoutDetails);
+  }
   return { ...safe, _id: legacyId(row), id: legacyId(row), __v: 0 };
 };
 const walletShape = (wallet) => wallet ? {
@@ -167,7 +176,7 @@ export const adminDirectoryRepository = {
     return {
       ...shaped,
       hasPassword: Boolean(vendor.password),
-      payoutDetails: vendor.payoutDetails || null,
+      payoutDetails: sanitizePayoutDetails(vendor.payoutDetails),
       payoutFeeOverride: vendor.payoutFeeOverride || null,
       wallet: walletShape(wallet),
       totalSales: koboToNaira(vendor.totalSales),
@@ -288,6 +297,8 @@ export const adminDirectoryRepository = {
         escrowReleased: koboToNaira(sum(vendorOrders.filter((row) => row.escrowReleased), "escrowAmount")),
         walletBalance: koboToNaira(wallet?.balance),
         paidOut: koboToNaira(sum(paidWithdrawals, "netAmount")),
+        grossWithdrawn: koboToNaira(sum(paidWithdrawals, "requestedAmount")),
+        totalTransferFees: koboToNaira(sum(paidWithdrawals, "transferFee")),
         pendingPayout: koboToNaira(Number(wallet?.balance || 0) + sum(pendingWithdrawals, "requestedAmount")),
         inFlightPayout: koboToNaira(sum(pendingWithdrawals, "requestedAmount")),
         payoutCount: paidWithdrawals.length,
