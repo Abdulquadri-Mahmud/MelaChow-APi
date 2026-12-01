@@ -6,6 +6,7 @@ import {
   computeBudgetStatus,
   aggregateCampaignMetrics,
 } from "../../services/postgres/promoBudget.js";
+import { computeReferralBudgetStatus } from "../../utils/referralConfig.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const apiRoot = path.resolve(__dirname, "../..");
@@ -90,12 +91,37 @@ describe("Promo, Coupon, Delivery Promo & Referral Budget Math", () => {
   });
 });
 
+describe("Refer & Earn Global Budget Cap & Auto-Pause Math", () => {
+  test("calculates one-sided & two-sided referral capacity and detects budget exhaustion", () => {
+    const oneSided = computeReferralBudgetStatus(
+      { rewardMode: "one_sided", referrerRewardNaira: 100, totalBudgetNaira: 150000 },
+      5000000 // ₦50,000 spent
+    );
+    expect(oneSided.hasBudget).toBe(true);
+    expect(oneSided.perReferralRewardNaira).toBe(100);
+    expect(oneSided.targetAcquisitions).toBe(1500);
+    expect(oneSided.spentNaira).toBe(50000);
+    expect(oneSided.remainingBudgetNaira).toBe(100000);
+    expect(oneSided.isBudgetExhausted).toBe(false);
+
+    const exhausted = computeReferralBudgetStatus(
+      { rewardMode: "two_sided", referrerRewardNaira: 150, refereeRewardNaira: 100, totalBudgetNaira: 50000 },
+      4990000 // ₦49,900 spent -> only ₦100 left, less than ₦250 needed
+    );
+    expect(exhausted.perReferralRewardNaira).toBe(250);
+    expect(exhausted.targetAcquisitions).toBe(200);
+    expect(exhausted.remainingBudgetNaira).toBe(100);
+    expect(exhausted.isBudgetExhausted).toBe(true);
+  });
+});
+
 describe("Strict Role Lock: Only super-admin & finance-admin can manage promos & referrals", () => {
   const routeFiles = [
     "routes/Admin/discount.routes.js",
     "routes/Admin/platformPromo.routes.js",
     "routes/Admin/vendorPromo.routes.js",
     "routes/Admin/promoAnalytics.routes.js",
+    "routes/Admin/referral.routes.js",
   ];
 
   test.each(routeFiles)("%s locks all write routes with financeAdminOnly", (relPath) => {

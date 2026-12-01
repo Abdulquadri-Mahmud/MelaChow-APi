@@ -1,5 +1,7 @@
 import prisma from "../../config/prisma.js";
 import { aggregateCampaignMetrics } from "./promoBudget.js";
+import { getReferralConfig } from "../referral.service.js";
+import { computeReferralBudgetStatus } from "../../utils/referralConfig.js";
 
 const legacy = (row) => row?.legacyMongoId || row?.id;
 
@@ -67,7 +69,7 @@ const finalizeBucket = (bucket) => {
 
 export const promoAnalyticsRepository = {
   async getUnifiedAnalytics({ type = "ALL", status = "ALL", fundedBy = "ALL", search = "" } = {}) {
-    const [discounts, platformPromos, vendorPromos] = await Promise.all([
+    const [discounts, platformPromos, vendorPromos, referralConfig, peerAttributions, peerCredits] = await Promise.all([
       prisma.discount.findMany({
         include: {
           vendor: { select: { id: true, legacyMongoId: true, storeName: true } },
@@ -122,11 +124,38 @@ export const promoAnalyticsRepository = {
         },
         orderBy: { createdAt: "desc" },
       }),
+      getReferralConfig().catch(() => null),
+      prisma.referralAttribution
+        .findMany({
+          where: { status: "rewarded" },
+          select: {
+            id: true,
+            referrerUserId: true,
+            refereeUserId: true,
+            qualifyingOrderId: true,
+            qualifyingSubtotalKobo: true,
+            referrerRewardKobo: true,
+            refereeRewardKobo: true,
+            rewardedAt: true,
+            createdAt: true,
+          },
+        })
+        .catch(() => []),
+      prisma.rewardCreditLedger
+        .findMany({
+          where: {
+            source: { in: ["referral_referrer", "referral_referee"] },
+            status: { not: "revoked" },
+          },
+          select: { originalAmountKobo: true, remainingAmountKobo: true },
+        })
+        .catch(() => []),
     ]);
 
     const allCampaigns = [];
     const byTypeMap = {
-      REFERRAL: initTypeBucket("REFERRAL", "Referral Campaigns", "PLATFORM"),
+      PEER_REFERRAL: initTypeBucket("PEER_REFERRAL", "Refer & Earn (User-to-User)", "PLATFORM"),
+      REFERRAL: initTypeBucket("REFERRAL", "Acquisition / Influencer Codes", "PLATFORM"),
       COUPON: initTypeBucket("COUPON", "Coupons & Promo Codes", "MIXED"),
       PLATFORM_DELIVERY: initTypeBucket("PLATFORM_DELIVERY", "Platform Delivery Promos", "PLATFORM"),
       VENDOR_DELIVERY: initTypeBucket("VENDOR_DELIVERY", "Vendor Delivery Promos", "VENDOR"),
@@ -360,6 +389,56 @@ export const promoAnalyticsRepository = {
 
       allCampaigns.push(campaign);
       recordIntoAggregates(campaign, validRedemptions);
+    }
+
+    // 4. Peer-to-Peer Refer & Earn Program (from /admin/referrals)
+    if (referralConfig) {
+      const committedKobo = peerCredits.reduce((s, c) => s + Number(c.originalAmountKobo || 0), 0);
+      const budgetStatus = computeReferralBudgetStatus(referralConfig, committedKobo);
+      const peerRedemptions = peerAttributions.map((a) => ({
+        userId: a.refereeUserId,
+        orderId: a.qualifyingOrderId || a.id,
+        amountKobo: Number(a.referrerRewardKobo || 0) + Number(a.refereeRewardKobo || 0),
+        orderTotalKobo: Number(a.qualifyingSubtotalKobo || 0),
+        isNewCustomer: true,
+      }));
+      const peerMetrics = aggregateCampaignMetrics({
+        totalBudgetKobo:
+          budgetStatus.totalBudgetNaira != null ? Math.round(budgetStatus.totalBudgetNaira * 100) : null,
+        spentAmountKobo: committedKobo,
+        perUseKobo: Math.round(budgetStatus.perReferralRewardNaira * 100),
+        usageLimit: budgetStatus.targetAcquisitions,
+        isActive: Boolean(referralConfig.enabled) && !budgetStatus.isBudgetExhausted,
+        exhaustedAt: budgetStatus.isBudgetExhausted ? new Date() : null,
+        redemptions: peerRedemptions,
+      });
+
+      const peerCampaign = {
+        id: "peer-refer-and-earn",
+        sourceModel: "ReferralProgram",
+        promoType: "PEER_REFERRAL",
+        code: "REFER & EARN",
+        name:
+          referralConfig.rewardMode === "two_sided"
+            ? `Refer & Earn (₦${referralConfig.referrerRewardNaira} referrer + ₦${referralConfig.refereeRewardNaira} friend)`
+            : `Refer & Earn (₦${referralConfig.referrerRewardNaira} credit to referrer)`,
+        fundedBy: "PLATFORM",
+        scope: "GLOBAL_ORDER",
+        discountType: "REWARD_CREDIT",
+        discountValue: budgetStatus.perReferralRewardNaira,
+        vendorName: "All Users (Peer Codes)",
+        isActive: Boolean(referralConfig.enabled),
+        startsAt: null,
+        endsAt: null,
+        exhaustedAt: budgetStatus.isBudgetExhausted ? new Date() : null,
+        createdAt: new Date(),
+        usageLimit: budgetStatus.targetAcquisitions,
+        usageCount: peerRedemptions.length,
+        ...peerMetrics,
+      };
+
+      allCampaigns.push(peerCampaign);
+      recordIntoAggregates(peerCampaign, peerRedemptions);
     }
 
     // Apply optional filters to the returned campaign table (global summary & byType stay complete)

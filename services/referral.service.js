@@ -8,6 +8,7 @@ import { buildPromoIdentity, hashPromoValue } from "../utils/promoIdentity.js";
 import {
   DEFAULT_REFERRAL_CONFIG,
   canonicalizeEmailForFraud,
+  computeReferralBudgetStatus,
   generateCandidateReferralCode,
   normalizeAddressKeyForFraud,
   normalizeReferralConfig,
@@ -850,6 +851,26 @@ export async function evaluateAndIssueReferralRewardForOrder({
     const referrerRewardKobo = Math.round(config.referrerRewardNaira * 100);
     const refereeRewardKobo =
       config.rewardMode === "two_sided" ? Math.round(config.refereeRewardNaira * 100) : 0;
+    const totalGrantKobo = referrerRewardKobo + refereeRewardKobo;
+
+    // Enforce global Refer & Earn budget cap (auto-pause when exhausted)
+    if (Number(config.totalBudgetNaira || 0) > 0 && totalGrantKobo > 0) {
+      const committedAgg = await prisma.rewardCreditLedger.aggregate({
+        where: {
+          source: { in: ["referral_referrer", "referral_referee"] },
+          status: { not: "revoked" },
+        },
+        _sum: { originalAmountKobo: true },
+      });
+      const committedKobo = Number(committedAgg?._sum?.originalAmountKobo || 0);
+      const budgetCapKobo = Math.round(Number(config.totalBudgetNaira) * 100);
+      if (committedKobo + totalGrantKobo > budgetCapKobo) {
+        if (config.autoPauseOnBudgetExhausted && config.enabled) {
+          await updateReferralConfig(null, { enabled: false }).catch(() => {});
+        }
+        return { issued: false, reason: "referral_budget_exhausted" };
+      }
+    }
 
     // Route soft-flagged referrals to Super Admin review queue instead of auto-crediting
     if (fraudFlags.length > 0) {
@@ -888,6 +909,21 @@ export async function evaluateAndIssueReferralRewardForOrder({
       creditExpiresAt,
       now,
     });
+
+    // If remaining budget can no longer cover another referral, auto-pause program immediately
+    if (Number(config.totalBudgetNaira || 0) > 0 && config.autoPauseOnBudgetExhausted) {
+      const postAgg = await prisma.rewardCreditLedger.aggregate({
+        where: {
+          source: { in: ["referral_referrer", "referral_referee"] },
+          status: { not: "revoked" },
+        },
+        _sum: { originalAmountKobo: true },
+      });
+      const postStatus = computeReferralBudgetStatus(config, Number(postAgg?._sum?.originalAmountKobo || 0));
+      if (postStatus.isBudgetExhausted) {
+        await updateReferralConfig(null, { enabled: false }).catch(() => {});
+      }
+    }
 
     // Best-effort in-app / push notification to referrer
     try {
@@ -1115,9 +1151,14 @@ export async function getAdminReferralOverview() {
 
   const totalAttributions = attributions.length;
   const conversionRate = totalAttributions > 0 ? Math.round((rewarded / totalAttributions) * 1000) / 10 : 0;
+  const committedKobo = credits
+    .filter((c) => c.status !== "revoked")
+    .reduce((sum, c) => sum + Number(c.originalAmountKobo || 0), 0);
+  const budget = computeReferralBudgetStatus(config, committedKobo);
 
   return {
     config,
+    budget,
     kpis: {
       totalCodes,
       totalAttributions,
