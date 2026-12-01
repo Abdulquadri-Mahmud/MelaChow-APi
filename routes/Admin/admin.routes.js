@@ -15,6 +15,7 @@ import { getOperationalVelocity } from "../../controller/Admin/dashboard.control
 import { getProductAnalyticsSummary } from "../../controller/Admin/productAnalytics.controller.js";
 import { getVendorMetrics } from "../../controller/Admin/vendorMetrics.controller.js";
 import { getUserMetrics } from "../../controller/Admin/userMetrics.controller.js";
+import { debitUserWallet } from "../../controller/user/wallet.controller.js";
 import { getCategoryMetrics } from "../../controller/Admin/categoryMetrics.controller.js";
 import { getLocationMetrics } from "../../controller/Admin/locationMetrics.controller.js";
 import {
@@ -91,6 +92,7 @@ router.get("/analytics/product-funnel", adminAuth, getProductAnalyticsSummary);
 
 // User Management Routes
 router.get("/users/metrics", adminAuth, getUserMetrics);
+router.post("/users/:userId/wallet/debit", financeAdminOnly, debitUserWallet);
 
 // Vendor Management Routes (Admin Protected)
 router.get("/vendors/metrics", adminAuth, getVendorMetrics);

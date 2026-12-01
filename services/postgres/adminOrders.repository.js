@@ -1261,7 +1261,14 @@ export const adminOrdersRepository = {
     };
   },
 
-  async adminOverrideOrderStatus({ orderCode, status, reason, adminId }) {
+  async adminOverrideOrderStatus({
+    orderCode,
+    status,
+    reason,
+    adminId,
+    refundChannel = "wallet",
+    externalRefundReference = "",
+  }) {
     const order = await prisma.order.findFirst({
       where: {
         OR: [
@@ -1329,12 +1336,42 @@ export const adminOrdersRepository = {
           paymentStatus = existing.status === "completed" ? "refunded" : freshOrder.paymentStatus;
         } else {
           const refundAmount = freshOrder.total;
+          const isExternalBankRefund = refundChannel === "external_bank";
+          const cleanExtRef = String(externalRefundReference || "").trim();
           const adminWallet = await tx.wallet.findFirst({ where: { ownerModel: "Admin" }, orderBy: { createdAt: "asc" } });
           let credited = false;
-          if (adminWallet && refundAmount > 0) {
+
+          if (isExternalBankRefund) {
+            // Customer is refunded directly via external bank transfer — NEVER credit their MelaChow wallet.
+            // Still debit Admin Wallet so internal ledger reflects that this cancelled order's funds left MelaChow.
+            if (adminWallet && refundAmount > 0) {
+              const debited = await tx.wallet.updateMany({
+                where: { id: adminWallet.id, balance: { gte: refundAmount } },
+                data: { balance: { decrement: refundAmount } },
+              });
+              if (debited.count === 1) {
+                await tx.walletTransaction.create({
+                  data: {
+                    walletId: adminWallet.id,
+                    type: "debit",
+                    amount: refundAmount,
+                    transactionType: "refund",
+                    orderId: freshOrder.id,
+                    reference: cleanExtRef || freshOrder.paymentReference || freshOrder.orderCode,
+                    idempotencyKey: `${refundKey}:admin_debit_external`,
+                    description: `External bank refund for Order ${freshOrder.orderCode}${cleanExtRef ? ` (Ref: ${cleanExtRef})` : ""} - ${reason || "admin_cancel"}`,
+                    metadata: { source: "postgres_admin_cancel_external_refund", adminId: adminLegacyId, externalRefundReference: cleanExtRef || null },
+                  },
+                });
+              }
+            }
+            credited = true;
+            paymentStatus = "refunded";
+          } else if (adminWallet && refundAmount > 0) {
             const debited = await tx.wallet.updateMany({ where: { id: adminWallet.id, balance: { gte: refundAmount } }, data: { balance: { decrement: refundAmount } } });
             if (debited.count === 1) {
               const userWallet = await tx.wallet.upsert({ where: { ownerId_ownerModel: { ownerId: freshOrder.userId, ownerModel: "User" } }, create: { ownerId: freshOrder.userId, ownerModel: "User", balance: refundAmount }, update: { balance: { increment: refundAmount } } });
+              await tx.user.update({ where: { id: freshOrder.userId }, data: { walletBalance: userWallet.balance } }).catch(() => {});
               await tx.walletTransaction.createMany({ data: [
                 { walletId: adminWallet.id, type: "debit", amount: refundAmount, transactionType: "refund", orderId: freshOrder.id, reference: freshOrder.paymentReference || freshOrder.orderCode, idempotencyKey: `${refundKey}:admin_debit`, description: `Refund to customer for Order ${freshOrder.orderCode} - ${reason || "admin_cancel"}`, metadata: { source: "postgres_admin_cancel_refund", adminId: adminLegacyId } },
                 { walletId: userWallet.id, type: "credit", amount: refundAmount, transactionType: "refund", orderId: freshOrder.id, reference: freshOrder.paymentReference || freshOrder.orderCode, idempotencyKey: `${refundKey}:user_credit`, description: `Refund for cancelled Order ${freshOrder.orderCode}`, metadata: { source: "postgres_admin_cancel_refund", adminId: adminLegacyId } },
@@ -1343,6 +1380,7 @@ export const adminOrdersRepository = {
               paymentStatus = "refunded";
             }
           }
+
           const refund = await tx.refund.create({
             data: {
               orderId: freshOrder.id,
@@ -1352,13 +1390,36 @@ export const adminOrdersRepository = {
               status: credited ? "completed" : "pending",
               idempotencyKey: refundKey,
               paymentReference: freshOrder.paymentReference || null,
-              refundChannel: "wallet",
-              walletAmountKobo: BigInt(refundAmount),
-              externalAmountKobo: 0n,
+              externalRefundId: isExternalBankRefund && cleanExtRef ? cleanExtRef : null,
+              refundChannel: isExternalBankRefund ? "external_bank" : "wallet",
+              walletAmountKobo: isExternalBankRefund ? 0n : BigInt(refundAmount),
+              externalAmountKobo: isExternalBankRefund ? BigInt(refundAmount) : 0n,
               reconciliationStatus: credited ? "reconciled" : "requires_review",
               reconciledAt: credited ? new Date() : null,
               completedAt: credited ? new Date() : null,
-              metadata: { originalTotal: refundAmount, commissionRetained: 0, orderStatusAtCancellation: previousStatus, walletCreditSucceeded: credited, notes: credited ? "Full refund credited to customer wallet" : "Admin wallet missing or insufficient; manual wallet credit required" },
+              metadata: {
+                originalTotal: refundAmount,
+                commissionRetained: 0,
+                orderStatusAtCancellation: previousStatus,
+                walletCreditSucceeded: !isExternalBankRefund && credited,
+                notes: isExternalBankRefund
+                  ? `Refunded externally via bank transfer${cleanExtRef ? ` (Ref: ${cleanExtRef})` : ""} — customer wallet not credited`
+                  : credited
+                  ? "Full refund credited to customer wallet"
+                  : "Admin wallet missing or insufficient; manual wallet credit required",
+                ...(isExternalBankRefund
+                  ? {
+                      externalSettlement: {
+                        mode: "cancel_external_bank",
+                        bankReference: cleanExtRef || null,
+                        reimbursementStatus: "reimbursed",
+                        reversedAt: new Date().toISOString(),
+                        reversedBy: adminLegacyId || "Admin",
+                        reason: reason || "admin_cancel",
+                      },
+                    }
+                  : {}),
+              },
             },
           });
           if (credited && freshOrder.paymentReference) {

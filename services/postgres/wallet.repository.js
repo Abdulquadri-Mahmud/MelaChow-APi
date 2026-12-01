@@ -752,4 +752,333 @@ export const walletRepository = {
       return { wallet: walletShape(updated), idempotent: false };
     }, { isolationLevel: "Serializable" });
   },
+
+  /**
+   * Finance/Super-Admin controlled customer wallet debit / refund reversal.
+   *
+   * Modes:
+   * - "external_bank_refund": Customer was already refunded directly via personal/company bank
+   *   after the system auto-credited their MelaChow wallet. Debits the customer wallet cleanly
+   *   WITHOUT crediting Admin Wallet (Admin Wallet was already reduced on cancel; real cash
+   *   was paid/withdrawn externally), and updates any linked Refund record to external_bank.
+   * - "mistaken_credit_reversal": Reverses an erroneous wallet credit. Optionally returns funds
+   *   to Admin Wallet only when creditAdminWallet is true.
+   */
+  async debitUserWalletAdmin({
+    userId,
+    amountNaira,
+    reason,
+    mode = "external_bank_refund",
+    orderCode = null,
+    refundId = null,
+    bankReference = "",
+    reimbursementStatus = "reimbursed",
+    creditAdminWallet = false,
+    adminId = null,
+    adminName = "",
+    adminRole = "finance-admin",
+    idempotencyKey = null,
+  }) {
+    const resolvedUserId = await resolveOwnerId("User", userId);
+    if (!resolvedUserId) {
+      const error = new Error("User not found");
+      error.statusCode = 404;
+      throw error;
+    }
+
+    const amountKobo = Math.round(Number(amountNaira) * 100);
+    if (!Number.isFinite(amountKobo) || amountKobo <= 0) {
+      const error = new Error("A positive debit amount is required");
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const cleanReason = String(reason || "").trim();
+    if (!cleanReason) {
+      const error = new Error("An audit reason is required to debit a customer wallet");
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const normalizedMode =
+      mode === "mistaken_credit_reversal" ? "mistaken_credit_reversal" : "external_bank_refund";
+    const normalizedReimbStatus = ["reimbursed", "pending", "company_bank"].includes(
+      String(reimbursementStatus || "")
+    )
+      ? String(reimbursementStatus)
+      : "reimbursed";
+    const cleanBankRef = String(bankReference || "").trim();
+    const cleanOrderCode = String(orderCode || "").trim();
+    const resolvedAdminId = adminId ? await resolveOwnerId("Admin", adminId).catch(() => null) : null;
+    const dedupeKey = idempotencyKey ? `admin_wallet_debit:${String(idempotencyKey).trim()}` : null;
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+    return prisma.$transaction(async (tx) => {
+      if (dedupeKey) {
+        const existing = await tx.walletTransaction.findUnique({
+          where: { idempotencyKey: dedupeKey },
+          select: { walletId: true, amount: true },
+        });
+        if (existing) {
+          const wallet = await tx.wallet.findUnique({ where: { id: existing.walletId }, include: walletInclude });
+          return {
+            wallet: walletShape(wallet),
+            idempotent: true,
+            debitedNaira: Number(existing.amount || 0) / 100,
+            refundUpdated: null,
+          };
+        }
+      }
+
+      const existingWallet = await tx.wallet.findUnique({
+        where: { ownerId_ownerModel: { ownerId: resolvedUserId, ownerModel: "User" } },
+      });
+      if (!existingWallet || Number(existingWallet.balance || 0) < amountKobo) {
+        const availableNaira = Number(existingWallet?.balance || 0) / 100;
+        const error = new Error(
+          `Insufficient customer wallet balance. Available: ₦${availableNaira.toLocaleString("en-NG", {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+          })}`
+        );
+        error.statusCode = 409;
+        throw error;
+      }
+
+      const beforeBalanceKobo = Number(existingWallet.balance);
+      const debited = await tx.wallet.updateMany({
+        where: {
+          id: existingWallet.id,
+          balance: { gte: amountKobo },
+        },
+        data: { balance: { decrement: amountKobo } },
+      });
+      if (debited.count !== 1) {
+        const error = new Error("Wallet balance changed concurrently. Please refresh and try again.");
+        error.statusCode = 409;
+        throw error;
+      }
+
+      const afterBalanceKobo = beforeBalanceKobo - amountKobo;
+
+      // Keep legacy User.walletBalance mirror in sync
+      await tx.user.update({
+        where: { id: resolvedUserId },
+        data: { walletBalance: Math.max(0, afterBalanceKobo) },
+      });
+
+      // Optionally resolve linked order / refund
+      let linkedOrder = null;
+      if (cleanOrderCode) {
+        linkedOrder = await tx.order.findFirst({
+          where: {
+            OR: [
+              { orderCode: cleanOrderCode },
+              { legacyMongoId: cleanOrderCode },
+              ...(uuidRe.test(cleanOrderCode) ? [{ id: cleanOrderCode }] : []),
+            ],
+          },
+          select: { id: true, orderCode: true, userId: true },
+        });
+      }
+
+      let linkedRefund = null;
+      if (refundId) {
+        const cleanRefundId = String(refundId).trim();
+        linkedRefund = await tx.refund.findFirst({
+          where: {
+            OR: [
+              ...(uuidRe.test(cleanRefundId) ? [{ id: cleanRefundId }] : []),
+              { legacyMongoId: cleanRefundId },
+            ],
+          },
+        });
+      } else if (linkedOrder) {
+        linkedRefund = await tx.refund.findFirst({
+          where: { orderId: linkedOrder.id, userId: resolvedUserId },
+          orderBy: { createdAt: "desc" },
+        });
+      }
+
+      const txDescription =
+        normalizedMode === "external_bank_refund"
+          ? `Wallet refund reversed — paid directly via bank transfer${
+              cleanOrderCode ? ` (Order #${cleanOrderCode})` : ""
+            }${cleanBankRef ? ` · Ref: ${cleanBankRef}` : ""}`
+          : `Admin wallet adjustment debit: ${cleanReason}`;
+
+      await tx.walletTransaction.create({
+        data: {
+          walletId: existingWallet.id,
+          type: "debit",
+          amount: amountKobo,
+          transactionType: "manual_debit",
+          orderId: linkedOrder?.id || linkedRefund?.orderId || null,
+          reference: cleanBankRef || linkedOrder?.orderCode || dedupeKey || null,
+          idempotencyKey: dedupeKey,
+          description: txDescription,
+          metadata: {
+            source: "admin_wallet_debit",
+            mode: normalizedMode,
+            reason: cleanReason,
+            bankReference: cleanBankRef || null,
+            orderCode: linkedOrder?.orderCode || cleanOrderCode || null,
+            refundId: linkedRefund?.id || null,
+            reimbursementStatus: normalizedMode === "external_bank_refund" ? normalizedReimbStatus : null,
+            creditAdminWallet: Boolean(normalizedMode === "mistaken_credit_reversal" && creditAdminWallet),
+            adminId: resolvedAdminId || adminId || null,
+            adminName: adminName || null,
+          },
+        },
+      });
+
+      // Only credit Admin Wallet on mistaken credit reversals when explicitly requested.
+      // NEVER credit Admin Wallet for external_bank_refund (Admin Wallet was already debited
+      // when the order was cancelled and real cash was settled/withdrawn externally).
+      let adminWalletCredited = false;
+      if (normalizedMode === "mistaken_credit_reversal" && creditAdminWallet === true) {
+        const adminWallet = await tx.wallet.findFirst({
+          where: { ownerModel: "Admin" },
+          orderBy: { createdAt: "asc" },
+        });
+        if (adminWallet) {
+          await tx.wallet.update({
+            where: { id: adminWallet.id },
+            data: { balance: { increment: amountKobo } },
+          });
+          await tx.walletTransaction.create({
+            data: {
+              walletId: adminWallet.id,
+              type: "credit",
+              amount: amountKobo,
+              transactionType: "manual_credit",
+              orderId: linkedOrder?.id || null,
+              reference: dedupeKey || cleanOrderCode || null,
+              idempotencyKey: dedupeKey ? `${dedupeKey}:admin_credit` : null,
+              description: `Reversal of mistaken customer wallet credit: ${cleanReason}`,
+              metadata: {
+                source: "admin_wallet_debit_reversal",
+                customerUserId: resolvedUserId,
+                adminId: resolvedAdminId || adminId || null,
+              },
+            },
+          });
+          adminWalletCredited = true;
+        }
+      }
+
+      // Update linked Refund record when clearing a wallet refund settled via external bank
+      let refundUpdated = null;
+      if (linkedRefund && normalizedMode === "external_bank_refund") {
+        const existingMeta =
+          linkedRefund.metadata && typeof linkedRefund.metadata === "object" && !Array.isArray(linkedRefund.metadata)
+            ? linkedRefund.metadata
+            : {};
+        const nextWalletKobo = Math.max(0, Number(linkedRefund.walletAmountKobo || 0) - amountKobo);
+        const nextExternalKobo = Number(linkedRefund.externalAmountKobo || 0) + amountKobo;
+        const nowIso = new Date().toISOString();
+
+        const updatedRefund = await tx.refund.update({
+          where: { id: linkedRefund.id },
+          data: {
+            refundChannel: nextWalletKobo === 0 ? "external_bank" : "split_wallet_external",
+            walletAmountKobo: BigInt(nextWalletKobo),
+            externalAmountKobo: BigInt(nextExternalKobo),
+            externalRefundId: cleanBankRef || linkedRefund.externalRefundId || null,
+            reconciliationStatus: "reconciled",
+            reconciledAt: new Date(),
+            metadata: {
+              ...existingMeta,
+              notes: `Wallet refund reversed (₦${(amountKobo / 100).toLocaleString("en-NG")}) — settled via external bank transfer`,
+              externalSettlement: {
+                mode: normalizedMode,
+                bankReference: cleanBankRef || null,
+                reimbursementStatus: normalizedReimbStatus,
+                reimbursedAt: normalizedReimbStatus === "reimbursed" ? nowIso : null,
+                reversedAmountKobo: amountKobo,
+                reversedAt: nowIso,
+                reversedBy: adminName || String(resolvedAdminId || adminId || "Admin"),
+                reason: cleanReason,
+              },
+            },
+          },
+        });
+        refundUpdated = {
+          id: updatedRefund.legacyMongoId || updatedRefund.id,
+          refundChannel: updatedRefund.refundChannel,
+          reimbursementStatus: normalizedReimbStatus,
+        };
+      }
+
+      await tx.activityLog.create({
+        data: {
+          actorId: resolvedAdminId || null,
+          actorModel: "Admin",
+          action:
+            normalizedMode === "external_bank_refund"
+              ? "ADMIN_WALLET_REFUND_REVERSAL"
+              : "ADMIN_WALLET_MANUAL_DEBIT",
+          targetId: resolvedUserId,
+          targetModel: "User",
+          metadata: {
+            walletId: existingWallet.id,
+            mode: normalizedMode,
+            amountKobo,
+            amountNaira: amountKobo / 100,
+            beforeBalanceKobo,
+            afterBalanceKobo,
+            reason: cleanReason,
+            bankReference: cleanBankRef || null,
+            orderCode: linkedOrder?.orderCode || cleanOrderCode || null,
+            reimbursementStatus: normalizedMode === "external_bank_refund" ? normalizedReimbStatus : null,
+            adminWalletCredited,
+            idempotencyKey: dedupeKey,
+          },
+        },
+      });
+
+      await tx.financeAuditLog
+        .create({
+          data: {
+            entityType: "USER_WALLET",
+            entityId: existingWallet.id,
+            action:
+              normalizedMode === "external_bank_refund"
+                ? "WALLET_REFUND_REVERSAL_EXTERNAL_BANK"
+                : "WALLET_MANUAL_DEBIT",
+            actorAdminId: resolvedAdminId || null,
+            actorName: String(adminName || "Admin"),
+            actorRole: String(adminRole || "finance-admin"),
+            reason: cleanReason,
+            beforeSnapshot: {
+              userId: resolvedUserId,
+              walletBalanceKobo: beforeBalanceKobo,
+              refundChannel: linkedRefund?.refundChannel || null,
+            },
+            afterSnapshot: {
+              userId: resolvedUserId,
+              walletBalanceKobo: afterBalanceKobo,
+              debitedKobo: amountKobo,
+              mode: normalizedMode,
+              bankReference: cleanBankRef || null,
+              reimbursementStatus: normalizedMode === "external_bank_refund" ? normalizedReimbStatus : null,
+              adminWalletCredited,
+              refundUpdated,
+            },
+          },
+        })
+        .catch(() => {});
+
+      const updated = await tx.wallet.findUnique({ where: { id: existingWallet.id }, include: walletInclude });
+      return {
+        wallet: walletShape(updated),
+        idempotent: false,
+        debitedNaira: amountKobo / 100,
+        previousBalanceNaira: beforeBalanceKobo / 100,
+        newBalanceNaira: afterBalanceKobo / 100,
+        adminWalletCredited,
+        refundUpdated,
+      };
+    }, { isolationLevel: "Serializable" });
+  },
 };

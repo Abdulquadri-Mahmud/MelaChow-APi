@@ -289,7 +289,7 @@ export const getOrderStats = async (req, res) => {
 export const adminOverrideOrderStatus = async (req, res) => {
     try {
         const { orderId } = req.params;
-        const { status, reason } = req.body;
+        const { status, reason, refundChannel = "wallet", externalRefundReference = "" } = req.body;
 
         if (!reason) {
             return res.status(400).json({ success: false, message: "Reason is required for admin status override" });
@@ -311,6 +311,8 @@ export const adminOverrideOrderStatus = async (req, res) => {
                 status,
                 reason,
                 adminId: req.admin?._id,
+                refundChannel,
+                externalRefundReference,
             });
 
             if (response.status) {

@@ -6,6 +6,7 @@ import {
     getVendorBreakdown,
     getUnreleasedEscrowList,
     getRefundsList,
+    updateRefundReimbursement,
     getPaymentRecoveryList,
     reconcilePaymentReference,
     getDailyFinancialSnapshot,
@@ -66,6 +67,7 @@ router.get("/transactions", financeAdminOnly, getTransactionLedger);
 router.get("/vendor-breakdown", financeAdminOnly, getVendorBreakdown);
 router.get("/escrow", financeAdminOnly, getUnreleasedEscrowList);
 router.get("/refunds", financeAdminOnly, getRefundsList);
+router.patch("/refunds/:refundId/reimbursement", financeAdminOnly, updateRefundReimbursement);
 router.get("/payment-recovery", financeAdminOnly, getPaymentRecoveryList);
 router.post("/payment-recovery/:reference/reconcile", financeAdminOnly, reconcilePaymentReference);
 router.get("/daily-snapshot", financeAdminOnly, getDailyFinancialSnapshot);

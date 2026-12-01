@@ -870,6 +870,12 @@ const adminFinanceRepositoryKobo = {
           orderId: refund.order ? { _id: legacyId(refund.order), orderId: refund.order.orderCode, total: refund.order.total, paymentStatus: refund.order.paymentStatus } : refund.metadata?.legacyOrderId || null,
           userId: refund.user ? { _id: legacyId(refund.user), email: refund.user.email, firstname: refund.user.firstname, lastname: refund.user.lastname } : refund.metadata?.legacyUserId || null,
           amount: Number(refund.amount || 0),
+          walletAmount: Number(refund.walletAmountKobo || 0),
+          externalAmount: Number(refund.externalAmountKobo || 0),
+          refundChannel: refund.refundChannel || "wallet",
+          externalRefundId: refund.externalRefundId || null,
+          reconciliationStatus: refund.reconciliationStatus || "unreconciled",
+          externalSettlement: refund.metadata?.externalSettlement || null,
           reason: refund.reason,
           status: refund.metadata?.legacyStatus || refund.status,
           originalTotal: refund.metadata?.originalTotal,
@@ -881,6 +887,59 @@ const adminFinanceRepositoryKobo = {
           __v: 0,
         })),
         pagination: { total, page: pageNumber, limit: limitNumber, totalPages: Math.ceil(total / limitNumber) },
+      },
+    };
+  },
+
+  async updateRefundReimbursementStatus({ refundId, reimbursementStatus = "reimbursed", note = "", adminId = null, adminName = "" }) {
+    const cleanId = String(refundId || "").trim();
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    const refund = await prisma.refund.findFirst({
+      where: {
+        OR: [
+          ...(uuidRe.test(cleanId) ? [{ id: cleanId }] : []),
+          { legacyMongoId: cleanId },
+        ],
+      },
+    });
+    if (!refund) return { success: false, status: 404, message: "Refund record not found" };
+
+    const normalized = ["reimbursed", "pending", "company_bank"].includes(String(reimbursementStatus))
+      ? String(reimbursementStatus)
+      : "reimbursed";
+    const meta = refund.metadata && typeof refund.metadata === "object" && !Array.isArray(refund.metadata)
+      ? refund.metadata
+      : {};
+    const existingSettlement =
+      meta.externalSettlement && typeof meta.externalSettlement === "object" ? meta.externalSettlement : {};
+    const nowIso = new Date().toISOString();
+
+    const updated = await prisma.refund.update({
+      where: { id: refund.id },
+      data: {
+        reconciliationStatus: "reconciled",
+        reconciledAt: new Date(),
+        metadata: {
+          ...meta,
+          externalSettlement: {
+            ...existingSettlement,
+            reimbursementStatus: normalized,
+            reimbursedAt: normalized === "reimbursed" ? nowIso : existingSettlement.reimbursedAt || null,
+            reimbursementNote: String(note || "").trim() || existingSettlement.reimbursementNote || null,
+            updatedBy: adminName || String(adminId || "Admin"),
+            updatedAt: nowIso,
+          },
+        },
+      },
+    });
+
+    return {
+      success: true,
+      message: `Reimbursement status updated to ${normalized}`,
+      data: {
+        _id: legacyId(updated),
+        refundChannel: updated.refundChannel,
+        externalSettlement: updated.metadata?.externalSettlement || null,
       },
     };
   },

@@ -336,3 +336,68 @@ export const creditUserWallet = async (req, res) => {
         return res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : "Error crediting wallet" });
     }
 };
+
+// ====================================================
+// ADMIN DEBIT / REVERSE CUSTOMER WALLET (FINANCE ONLY)
+// ====================================================
+export const debitUserWallet = async (req, res) => {
+    try {
+        const userId = req.params.userId || req.body?.userId;
+        const {
+            amount,
+            reason,
+            mode = "external_bank_refund",
+            orderCode = null,
+            refundId = null,
+            bankReference = "",
+            reimbursementStatus = "reimbursed",
+            creditAdminWallet = false,
+            idempotencyKey = null,
+        } = req.body || {};
+
+        const debitAmount = Number(amount);
+        if (!userId || !String(reason || "").trim() || !Number.isFinite(debitAmount) || debitAmount <= 0 || debitAmount > 10000000) {
+            return res.status(400).json({
+                success: false,
+                message: "userId, reason, and a valid positive amount (up to ₦10,000,000) are required",
+            });
+        }
+
+        const effectiveIdempotencyKey = idempotencyKey || req.headers["idempotency-key"] || null;
+        const adminId = req.admin?._id || req.admin?.id || req.adminId || null;
+        const adminName = req.admin?.name || req.admin?.email || "Admin";
+        const adminRole = req.admin?.role || "finance-admin";
+
+        const result = await walletRepository.debitUserWalletAdmin({
+            userId,
+            amountNaira: debitAmount,
+            reason: String(reason).trim(),
+            mode,
+            orderCode,
+            refundId,
+            bankReference,
+            reimbursementStatus,
+            creditAdminWallet: Boolean(creditAdminWallet),
+            adminId,
+            adminName,
+            adminRole,
+            idempotencyKey: effectiveIdempotencyKey,
+        });
+
+        return res.status(200).json({
+            success: true,
+            idempotent: result.idempotent,
+            message: result.idempotent
+                ? "Customer wallet reversal already applied"
+                : `Cleared ₦${Number(result.debitedNaira || debitAmount).toLocaleString("en-NG")} from customer wallet`,
+            data: result,
+            wallet: result.wallet,
+        });
+    } catch (error) {
+        console.error("Admin Debit User Wallet Error:", error);
+        return res.status(error.statusCode || 500).json({
+            success: false,
+            message: error.statusCode ? error.message : "Error debiting customer wallet",
+        });
+    }
+};

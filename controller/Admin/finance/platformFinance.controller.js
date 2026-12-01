@@ -839,6 +839,26 @@ export const getUnreleasedEscrowList = async (req, res) => {
  * GET REFUNDS LIST
  * Route: GET /api/admin/finance/refunds
  */
+export const updateRefundReimbursement = async (req, res) => {
+    try {
+        const { refundId } = req.params;
+        const { reimbursementStatus = "reimbursed", note = "" } = req.body || {};
+        const result = await adminFinanceRepository.updateRefundReimbursementStatus({
+            refundId,
+            reimbursementStatus,
+            note,
+            adminId: req.admin?._id || req.admin?.id || null,
+            adminName: req.admin?.name || req.admin?.email || "Admin",
+        });
+        if (!result.success) {
+            return res.status(result.status || 400).json(result);
+        }
+        return res.status(200).json(result);
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
 export const getRefundsList = async (req, res) => {
     try {
         const { page = 1, limit = 20, search, startDate, endDate } = req.query;

@@ -72,8 +72,41 @@ export const adminDirectoryRepository = {
   async getUser(token) {
     const row = await resolve(prisma.user, token);
     if (!row) return null;
-    const [wallet, orderCount] = await Promise.all([prisma.wallet.findUnique({ where: { ownerId_ownerModel: { ownerId: row.id, ownerModel: "User" } } }), prisma.order.count({ where: { userId: row.id } })]);
-    return { ...publicRow(row), wallet: walletShape(wallet), walletBalance: koboToNaira(row.walletBalance), orderCount, moneyUnit: "naira" };
+    const [wallet, orderCount, refunds] = await Promise.all([
+      prisma.wallet.findUnique({
+        where: { ownerId_ownerModel: { ownerId: row.id, ownerModel: "User" } },
+        include: { transactions: { orderBy: { date: "desc" }, take: 25 } },
+      }),
+      prisma.order.count({ where: { userId: row.id } }),
+      prisma.refund.findMany({
+        where: { userId: row.id },
+        orderBy: { createdAt: "desc" },
+        take: 10,
+        include: {
+          order: { select: { id: true, legacyMongoId: true, orderCode: true, total: true } },
+        },
+      }),
+    ]);
+    return {
+      ...publicRow(row),
+      wallet: walletShape(wallet),
+      walletBalance: wallet ? koboToNaira(wallet.balance) : koboToNaira(row.walletBalance),
+      orderCount,
+      refunds: refunds.map((r) => ({
+        _id: legacyId(r),
+        orderCode: r.order?.orderCode || null,
+        amount: koboToNaira(Number(r.amount || 0)),
+        walletAmount: koboToNaira(Number(r.walletAmountKobo || 0)),
+        externalAmount: koboToNaira(Number(r.externalAmountKobo || 0)),
+        refundChannel: r.refundChannel || "wallet",
+        status: r.status,
+        reason: r.reason || "",
+        externalRefundId: r.externalRefundId || null,
+        externalSettlement: r.metadata?.externalSettlement || null,
+        createdAt: r.createdAt,
+      })),
+      moneyUnit: "naira",
+    };
   },
 
   async userStats() {
