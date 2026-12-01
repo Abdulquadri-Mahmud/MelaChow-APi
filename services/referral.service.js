@@ -268,7 +268,7 @@ export async function getCustomerReferralDashboard(userToken) {
   const user = await resolveUserRow(userToken);
   if (!user) throw new Error("User not found");
 
-  const [config, codeRow, attributions, myAttribution, allCredits] = await Promise.all([
+  const [config, codeRow, attributions, myAttribution, allCredits, priorOrderCount] = await Promise.all([
     getReferralConfig(),
     getOrCreateReferralCode(user.id),
     prisma.referralAttribution.findMany({
@@ -283,6 +283,12 @@ export async function getCustomerReferralDashboard(userToken) {
       where: { userId: user.id },
       orderBy: { createdAt: "desc" },
       take: 100,
+    }),
+    prisma.order.count({
+      where: {
+        userId: user.id,
+        orderStatus: { notIn: ["cancelled", "failed", "refunded"] },
+      },
     }),
   ]);
 
@@ -385,6 +391,7 @@ export async function getCustomerReferralDashboard(userToken) {
     },
     stats,
     referrals,
+    canApplyReferralCode: !myAttribution && priorOrderCount === 0 && Number(user.totalOrders || 0) === 0,
     myAttribution: myAttribution
       ? {
           code: myAttribution.referralCode,
