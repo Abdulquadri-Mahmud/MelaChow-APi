@@ -22,6 +22,7 @@ import { usePostgresAdminWrites } from "../../../services/postgres/compat.js";
 import { adminMutationRepository } from "../../../services/postgres/adminMutation.repository.js";
 import { adminDirectoryRepository } from "../../../services/postgres/adminDirectory.repository.js";
 import { payoutRepository } from "../../../services/postgres/payout.repository.js";
+import prisma from "../../../config/prisma.js";
 
 const stripRecipientCode = (value) => {
   if (!value || typeof value !== "object") return value;
@@ -923,6 +924,163 @@ export const updateVendorDeliveryMode = async (req, res) => {
             "Vendor-managed delivery has been retired. " +
             "All deliveries are handled by the MelaChow platform.",
     });
+};
+
+const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+const resolveVendorRowForAdmin = async (token) => {
+  if (!token) return null;
+  const raw = String(token).trim();
+  return prisma.vendor.findFirst({
+    where: uuidRegex.test(raw) ? { id: raw } : { legacyMongoId: raw },
+  });
+};
+
+/**
+ * PATCH /api/admin/vendors/:vendorId/activity
+ * Unified admin activity controls: active (visible/paused), payoutEnabled, and openStatus override.
+ */
+export const updateVendorActivity = async (req, res) => {
+  try {
+    const { vendorId } = req.params;
+    const { active, payoutEnabled, openStatus } = req.body || {};
+    const vendor = await resolveVendorRowForAdmin(vendorId);
+    if (!vendor || vendor.deletedAt) {
+      return res.status(404).json({ success: false, message: "Vendor not found" });
+    }
+
+    const updateData = {};
+    const changes = [];
+
+    if (typeof active === "boolean") {
+      updateData.active = active;
+      changes.push(active ? "Store set to Active" : "Store paused (hidden from customers)");
+    }
+
+    if (typeof payoutEnabled === "boolean") {
+      const existingPayout =
+        vendor.payoutDetails && typeof vendor.payoutDetails === "object"
+          ? { ...vendor.payoutDetails }
+          : {};
+      updateData.payoutDetails = {
+        ...existingPayout,
+        payoutEnabled,
+      };
+      changes.push(payoutEnabled ? "Payouts enabled" : "Payouts paused");
+    }
+
+    if (openStatus !== undefined) {
+      if (!["open", "closed", "schedule"].includes(openStatus)) {
+        return res.status(400).json({
+          success: false,
+          message: "openStatus must be 'open', 'closed', or 'schedule'",
+        });
+      }
+      const existingHours =
+        vendor.openingHours && typeof vendor.openingHours === "object"
+          ? { ...vendor.openingHours }
+          : {};
+      existingHours.adminOverride =
+        openStatus === "schedule"
+          ? { status: "schedule", updatedAt: new Date().toISOString(), updatedBy: String(req.admin?._id || "") }
+          : { status: openStatus, updatedAt: new Date().toISOString(), updatedBy: String(req.admin?._id || "") };
+      updateData.openingHours = existingHours;
+      changes.push(
+        openStatus === "schedule"
+          ? "Restored to scheduled hours"
+          : `Store forced ${openStatus}`
+      );
+    }
+
+    if (Object.keys(updateData).length === 0) {
+      return res.status(400).json({ success: false, message: "No activity fields provided" });
+    }
+
+    const updated = await prisma.vendor.update({
+      where: { id: vendor.id },
+      data: updateData,
+    });
+
+    const safePayout = stripRecipientCode({ payoutDetails: updated.payoutDetails }).payoutDetails;
+    return res.status(200).json({
+      success: true,
+      message: changes.join(" · "),
+      data: {
+        active: updated.active,
+        payoutDetails: safePayout,
+        openingHours: updated.openingHours,
+        openStatus: getVendorOpenStatus(updated.openingHours),
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * PATCH /api/admin/vendors/:vendorId/menu/:itemId/availability
+ * Lets admin toggle any vendor MenuItem, ComboItem, or legacy Food in/out of stock.
+ */
+export const updateVendorMenuItemAvailability = async (req, res) => {
+  try {
+    const { vendorId, itemId } = req.params;
+    const { itemType = "menuItem", isAvailable } = req.body || {};
+
+    if (typeof isAvailable !== "boolean") {
+      return res.status(400).json({ success: false, message: "isAvailable (boolean) is required" });
+    }
+
+    const vendor = await resolveVendorRowForAdmin(vendorId);
+    if (!vendor || vendor.deletedAt) {
+      return res.status(404).json({ success: false, message: "Vendor not found" });
+    }
+
+    const rawItem = String(itemId || "").trim();
+    const idWhere = uuidRegex.test(rawItem) ? { id: rawItem } : { legacyMongoId: rawItem };
+
+    if (itemType === "combo") {
+      const item = await prisma.comboItem.findFirst({ where: { vendorId: vendor.id, ...idWhere } });
+      if (!item) return res.status(404).json({ success: false, message: "Combo item not found" });
+      await prisma.comboItem.update({
+        where: { id: item.id },
+        data: { isAvailable, isInStock: isAvailable },
+      });
+      return res.status(200).json({
+        success: true,
+        message: `${item.name} marked ${isAvailable ? "in stock" : "out of stock"}`,
+        data: { itemId: item.legacyMongoId || item.id, itemType: "combo", isAvailable },
+      });
+    }
+
+    if (itemType === "food") {
+      const item = await prisma.food.findFirst({ where: { vendorId: vendor.id, ...idWhere } });
+      if (!item) return res.status(404).json({ success: false, message: "Food item not found" });
+      await prisma.food.update({
+        where: { id: item.id },
+        data: { available: isAvailable },
+      });
+      return res.status(200).json({
+        success: true,
+        message: `${item.name} marked ${isAvailable ? "in stock" : "out of stock"}`,
+        data: { itemId: item.legacyMongoId || item.id, itemType: "food", isAvailable },
+      });
+    }
+
+    // Default: MenuItem
+    const item = await prisma.menuItem.findFirst({ where: { vendorId: vendor.id, ...idWhere } });
+    if (!item) return res.status(404).json({ success: false, message: "Menu item not found" });
+    await prisma.menuItem.update({
+      where: { id: item.id },
+      data: { isAvailable, isInStock: isAvailable },
+    });
+    return res.status(200).json({
+      success: true,
+      message: `${item.name} marked ${isAvailable ? "in stock" : "out of stock"}`,
+      data: { itemId: item.legacyMongoId || item.id, itemType: "menuItem", isAvailable },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
 };
 
 // Handle automatic commission split

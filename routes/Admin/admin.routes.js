@@ -44,6 +44,8 @@ import {
     updateVendorDeliveryMode,
     setVendorOpenOverride,
     sendVendorOnboardingReminder,
+    updateVendorActivity,
+    updateVendorMenuItemAvailability,
 } from "../../controller/Admin/vendors_management/vendor.controller.js";
 import vendorPromoRoutes from "./vendorPromo.routes.js";
 import platformPromoRoutes from "./platformPromo.routes.js";
@@ -116,6 +118,8 @@ router.patch('/vendors/commission', superAdminOnly, updateCommission);
 // Switch vendor delivery management mode
 router.patch('/vendors/:vendorId/delivery-mode', superAdminOnly, updateVendorDeliveryMode);
 router.patch('/vendors/:vendorId/open-status', superAdminOnly, setVendorOpenOverride);
+router.patch('/vendors/:vendorId/activity', adminAuth, updateVendorActivity);
+router.patch('/vendors/:vendorId/menu/:itemId/availability', adminAuth, updateVendorMenuItemAvailability);
 
 // Vendor performance metrics
 // GET /api/vendors/performance?vendorId=123

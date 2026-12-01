@@ -124,11 +124,34 @@ export const adminDirectoryRepository = {
   async getVendor(token) {
     const vendor = await resolve(prisma.vendor, token);
     if (!vendor || vendor.deletedAt) return null;
-    const [wallet, menuItems, foods, comboItems, vendorOrders, withdrawals, vendorDeliveryPromos, vendorDiscounts] = await Promise.all([
+    const [wallet, menuItems, foods, comboItems, menuSections, vendorOrders, withdrawals, vendorDeliveryPromos, vendorDiscounts] = await Promise.all([
       prisma.wallet.findUnique({ where: { ownerId_ownerModel: { ownerId: vendor.id, ownerModel: "Vendor" } }, include: { transactions: { orderBy: { date: "desc" } } } }),
-      prisma.menuItem.findMany({ where: { vendorId: vendor.id }, include: { portions: true }, orderBy: { createdAt: "desc" } }),
+      prisma.menuItem.findMany({
+        where: { vendorId: vendor.id },
+        include: {
+          portions: { orderBy: [{ sortOrder: "asc" }, { price: "asc" }] },
+          choiceGroups: {
+            orderBy: { sortOrder: "asc" },
+            include: { options: { orderBy: { sortOrder: "asc" } } },
+          },
+          vendorSection: { select: { id: true, name: true, sortOrder: true } },
+          platformCategory: { select: { id: true, name: true } },
+        },
+        orderBy: [{ sortOrder: "asc" }, { createdAt: "desc" }],
+      }),
       prisma.food.findMany({ where: { vendorId: vendor.id }, orderBy: { createdAt: "desc" } }),
-      prisma.comboItem.findMany({ where: { vendorId: vendor.id }, orderBy: { createdAt: "desc" } }),
+      prisma.comboItem.findMany({
+        where: { vendorId: vendor.id },
+        include: {
+          vendorSection: { select: { id: true, name: true, sortOrder: true } },
+          platformCategory: { select: { id: true, name: true } },
+        },
+        orderBy: [{ sortOrder: "asc" }, { createdAt: "desc" }],
+      }),
+      prisma.vendorMenuSection.findMany({
+        where: { vendorId: vendor.id, deletedAt: null },
+        orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
+      }),
       prisma.vendorOrder.findMany({ where: { restaurantId: vendor.id }, include: { userOrder: { select: { id: true, legacyMongoId: true, orderCode: true, paymentStatus: true, total: true, createdAt: true } } }, orderBy: { updatedAt: "desc" } }),
       prisma.withdrawal.findMany({ where: { vendorId: vendor.id }, orderBy: { initiatedAt: "desc" }, take: 50 }),
       prisma.vendorDeliveryPromo.findMany({ where: { vendorId: vendor.id }, orderBy: { createdAt: "desc" }, take: 10 }),
@@ -150,9 +173,85 @@ export const adminDirectoryRepository = {
       totalSales: koboToNaira(vendor.totalSales),
       flatRateDeliveryFee: koboToNaira(vendor.flatRateDeliveryFee),
       platformDeliveryFeeOverride: vendor.platformDeliveryFeeOverride == null ? null : koboToNaira(vendor.platformDeliveryFeeOverride),
-      foods: foods.map((food) => ({ ...publicRow(food), image_url: Array.isArray(food.images) ? food.images[0] : null, price: koboToNaira(food.price), packagingFee: koboToNaira(food.packagingFee), moneyUnit: "naira" })),
-      menuItems: menuItems.map((item) => ({ ...publicRow(item), image_url: item.imageUrl, is_available: item.isAvailable, portions: item.portions.map((portion) => ({ ...publicRow(portion), price: koboToNaira(portion.price) })), moneyUnit: "naira" })),
-      comboItems: comboItems.map((item) => ({ ...publicRow(item), image_url: item.imageUrl, is_available: item.isAvailable, price: koboToNaira(item.price), moneyUnit: "naira" })),
+      menuSections: menuSections.map((s) => ({
+        _id: s.legacyMongoId || s.id,
+        id: s.id,
+        name: s.name,
+        isVisible: Boolean(s.isVisible),
+        sortOrder: s.sortOrder,
+      })),
+      foods: foods.map((food) => ({
+        ...publicRow(food),
+        dbId: food.id,
+        image_url: Array.isArray(food.images) ? food.images[0] : null,
+        price: koboToNaira(food.price),
+        packagingFee: koboToNaira(food.packagingFee),
+        sectionName: food.category || "Legacy Menu",
+        categoryName: food.category || "Legacy",
+        moneyUnit: "naira",
+      })),
+      menuItems: menuItems.map((item) => {
+        const shapedPortions = (item.portions || []).map((portion) => ({
+          ...publicRow(portion),
+          id: portion.id,
+          label: portion.label,
+          price: koboToNaira(portion.price),
+          isDefault: Boolean(portion.isDefault),
+          isAvailable: Boolean(portion.isAvailable),
+          isInStock: Boolean(portion.isInStock),
+          trackStock: Boolean(portion.trackStock),
+          stockQuantity: Number(portion.stockQuantity || 0),
+        }));
+        const defaultPortion = shapedPortions.find((p) => p.isDefault) || shapedPortions[0];
+        const minPortionPrice = shapedPortions.length
+          ? Math.min(...shapedPortions.map((p) => Number(p.price || 0)))
+          : 0;
+        const shapedChoiceGroups = (item.choiceGroups || []).map((group) => ({
+          _id: group.legacyMongoId || group.id,
+          name: group.name,
+          min: Number(group.minSelections || 0),
+          max: Number(group.maxSelections || 1),
+          isRequired: Boolean(group.isRequired),
+          options: (group.options || []).map((opt) => ({
+            _id: opt.legacyMongoId || opt.id,
+            name: opt.label,
+            price: koboToNaira(opt.priceModifier || 0),
+            isAvailable: Boolean(opt.isAvailable),
+            stock: opt.trackStock ? Number(opt.stockQuantity || 0) : "Infinity",
+            imageUrl: opt.imageUrl || null,
+          })),
+        }));
+        return {
+          ...publicRow(item),
+          dbId: item.id,
+          image_url: item.imageUrl,
+          price: defaultPortion ? defaultPortion.price : minPortionPrice,
+          minPrice: minPortionPrice,
+          is_available: Boolean(item.isAvailable && item.isInStock),
+          isAvailable: Boolean(item.isAvailable),
+          isInStock: Boolean(item.isInStock),
+          isArchived: Boolean(item.isArchived),
+          sectionName: item.vendorSection?.name || item.platformCategory?.name || "Menu",
+          categoryName: item.platformCategory?.name || "General",
+          portions: shapedPortions,
+          choiceGroups: shapedChoiceGroups,
+          moneyUnit: "naira",
+        };
+      }),
+      comboItems: comboItems.map((item) => ({
+        ...publicRow(item),
+        dbId: item.id,
+        image_url: item.imageUrl,
+        is_available: Boolean(item.isAvailable && item.isInStock),
+        isAvailable: Boolean(item.isAvailable),
+        isInStock: Boolean(item.isInStock),
+        isArchived: Boolean(item.isArchived),
+        price: koboToNaira(item.price),
+        contents: Array.isArray(item.contents) ? item.contents : [],
+        sectionName: item.vendorSection?.name || "Combos",
+        categoryName: item.platformCategory?.name || "Combos",
+        moneyUnit: "naira",
+      })),
       activePromos: {
         deliveryPromos: vendorDeliveryPromos.map((p) => ({
           _id: p.legacyMongoId || p.id,
