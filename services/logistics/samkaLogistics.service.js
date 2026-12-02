@@ -309,11 +309,15 @@ async function applyExternalStatus(delivery, externalStatus, responsePayload) {
   const mapped = externalStatus >= 6 ? "out_for_delivery" : externalStatus >= 4 ? "rider_assigned" : "ready_for_pickup";
   const platformConfig = externalStatus === 8 ? await loadSafePlatformConfig() : null;
   let samkaJobSnapshot = responsePayload?.data && typeof responsePayload.data === "object" ? responsePayload.data : responsePayload;
+  const hasWebhookFleetData =
+    samkaJobSnapshot?.fleetCommissionAmount !== undefined ||
+    samkaJobSnapshot?.fleetCommission !== undefined ||
+    samkaJobSnapshot?.riderEarning !== undefined ||
+    samkaJobSnapshot?.estimatedEarning !== undefined;
   if (
     externalStatus === 8 &&
     delivery.externalDeliveryId &&
-    samkaJobSnapshot?.fleetCommission === undefined &&
-    samkaJobSnapshot?.estimatedEarning === undefined
+    !hasWebhookFleetData
   ) {
     try {
       const fetched = await request(`/api/source-deliveries/${delivery.externalDeliveryId}?source=${SOURCE_MELACHOW}`);
@@ -353,11 +357,14 @@ async function applyExternalStatus(delivery, externalStatus, responsePayload) {
         // rider's wallet directly and returns fleetCommission / estimatedEarning on the job.
         const grossFeeKobo = resolveGrossDeliveryFeeKobo(current, current.userOrder);
         const feeSplit = calculateSamkaNetFeeSplit(grossFeeKobo, platformConfig || {});
-        const rawFleetCommissionNaira = Number(samkaJobSnapshot?.fleetCommission ?? 0);
+        const rawFleetCommissionNaira = Number(
+          samkaJobSnapshot?.fleetCommissionAmount ?? samkaJobSnapshot?.fleetCommission ?? 0
+        );
         const fleetUsageShareKobo = Number.isFinite(rawFleetCommissionNaira) && rawFleetCommissionNaira > 0
           ? Math.min(feeSplit.riderFeeKobo, Math.round(rawFleetCommissionNaira * 100))
           : 0;
-        const rawEstimatedEarningNaira = samkaJobSnapshot?.estimatedEarning;
+        const rawEstimatedEarningNaira =
+          samkaJobSnapshot?.riderEarning ?? samkaJobSnapshot?.estimatedEarning;
         const riderEarningKobo =
           rawEstimatedEarningNaira !== undefined && rawEstimatedEarningNaira !== null && Number.isFinite(Number(rawEstimatedEarningNaira))
             ? Math.max(0, Math.round(Number(rawEstimatedEarningNaira) * 100))
