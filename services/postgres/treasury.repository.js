@@ -181,7 +181,7 @@ export const treasuryRepository = {
           _sum: { balance: true },
         }),
         prisma.vendorOrder.aggregate({
-          where: { escrowReleased: false, orderStatus: { notIn: ["cancelled", "rejected"] } },
+          where: { escrowReleased: false, orderStatus: { notIn: ["cancelled", "failed", "refunded"] } },
           _sum: { escrowAmount: true },
         }),
         adminFinanceRepository.getRevenueSummary({}),

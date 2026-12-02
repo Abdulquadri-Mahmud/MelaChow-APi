@@ -308,6 +308,20 @@ const parentStatus = (statuses) => {
 async function applyExternalStatus(delivery, externalStatus, responsePayload) {
   const mapped = externalStatus >= 6 ? "out_for_delivery" : externalStatus >= 4 ? "rider_assigned" : "ready_for_pickup";
   const platformConfig = externalStatus === 8 ? await loadSafePlatformConfig() : null;
+  let samkaJobSnapshot = responsePayload?.data && typeof responsePayload.data === "object" ? responsePayload.data : responsePayload;
+  if (
+    externalStatus === 8 &&
+    delivery.externalDeliveryId &&
+    samkaJobSnapshot?.fleetCommission === undefined &&
+    samkaJobSnapshot?.estimatedEarning === undefined
+  ) {
+    try {
+      const fetched = await request(`/api/source-deliveries/${delivery.externalDeliveryId}?source=${SOURCE_MELACHOW}`);
+      if (fetched && typeof fetched === "object") samkaJobSnapshot = fetched;
+    } catch {
+      // Non-fatal: continue settlement with base MelaChow commission split if Samka lookup fails
+    }
+  }
   const transition = await prisma.$transaction(async (tx) => {
     const current = await tx.vendorOrder.findUnique({ where: { id: delivery.vendorOrderId }, include: { userOrder: { include: { vendorOrders: true, vendorDeliveryFees: true } }, restaurant: true } });
     if (!current) throw new Error("Vendor order no longer exists");
@@ -334,16 +348,64 @@ async function applyExternalStatus(delivery, externalStatus, responsePayload) {
           ] });
         }
 
-        // Record MelaChow's retained delivery commission independently upon successful
-        // delivery (never on acceptance). SamkaTech Logistics credits the rider's wallet
-        // and manages any separate fleet deduction.
+        // Record MelaChow's retained delivery commission and any Samka fleet usage share
+        // upon successful delivery (never on acceptance). SamkaTech Logistics credits the
+        // rider's wallet directly and returns fleetCommission / estimatedEarning on the job.
         const grossFeeKobo = resolveGrossDeliveryFeeKobo(current, current.userOrder);
         const feeSplit = calculateSamkaNetFeeSplit(grossFeeKobo, platformConfig || {});
+        const rawFleetCommissionNaira = Number(samkaJobSnapshot?.fleetCommission ?? 0);
+        const fleetUsageShareKobo = Number.isFinite(rawFleetCommissionNaira) && rawFleetCommissionNaira > 0
+          ? Math.min(feeSplit.riderFeeKobo, Math.round(rawFleetCommissionNaira * 100))
+          : 0;
+        const rawEstimatedEarningNaira = samkaJobSnapshot?.estimatedEarning;
+        const riderEarningKobo =
+          rawEstimatedEarningNaira !== undefined && rawEstimatedEarningNaira !== null && Number.isFinite(Number(rawEstimatedEarningNaira))
+            ? Math.max(0, Math.round(Number(rawEstimatedEarningNaira) * 100))
+            : Math.max(0, feeSplit.riderFeeKobo - fleetUsageShareKobo);
+        const totalPlatformDeliveryRevenueKobo = feeSplit.melachowCommissionKobo + fleetUsageShareKobo;
+        const ownershipType = fleetUsageShareKobo > 0 ? "platform" : "independent";
+
+        if (adminWallet && totalPlatformDeliveryRevenueKobo > 0) {
+          const existingSpread = tx.walletTransaction?.findFirst
+            ? await tx.walletTransaction.findFirst({
+                where: { orderId: current.userOrderId, transactionType: "delivery_spread" },
+                select: { id: true },
+              })
+            : null;
+          if (!existingSpread && tx.walletTransaction?.create) {
+            await tx.walletTransaction.create({
+              data: {
+                walletId: adminWallet.id,
+                type: "credit",
+                amount: 0,
+                reportingAmount: totalPlatformDeliveryRevenueKobo,
+                description: `Delivery spread (Samka ${ownershipType === "platform" ? "Fleet" : "Independent"}): ₦${(feeSplit.melachowCommissionKobo / 100).toFixed(0)} commission${fleetUsageShareKobo > 0 ? ` + ₦${(fleetUsageShareKobo / 100).toFixed(0)} fleet usage` : ""} | Rider payout ₦${(riderEarningKobo / 100).toFixed(0)}`,
+                transactionType: "delivery_spread",
+                orderId: current.userOrderId,
+                metadata: {
+                  logisticsProvider: "samka",
+                  externalDeliveryId: delivery.externalDeliveryId,
+                  ownershipType,
+                  grossDeliveryFeeKobo: feeSplit.grossFeeKobo,
+                  samkaFundedRiderFeeKobo: feeSplit.riderFeeKobo,
+                  riderPayoutKobo: riderEarningKobo,
+                  riderCommissionKobo: feeSplit.melachowCommissionKobo,
+                  fleetUsageShareKobo,
+                },
+              },
+            });
+          }
+        }
+
         deliverySettlement = {
           settledAt: new Date().toISOString(),
           grossFeeKobo: feeSplit.grossFeeKobo,
           melachowCommissionKobo: feeSplit.melachowCommissionKobo,
+          fleetUsageShareKobo,
+          totalPlatformDeliveryRevenueKobo,
           riderFeeKobo: feeSplit.riderFeeKobo,
+          riderEarningKobo,
+          ownershipType,
           commissionPct: feeSplit.commissionPct,
           logisticsCreditsRiderWallet: true,
         };
@@ -367,7 +429,7 @@ async function applyExternalStatus(delivery, externalStatus, responsePayload) {
       ? externalStatus : null;
     await tx.order.update({ where: { id: current.userOrderId }, data: {
       orderStatus: parentStatus(siblingStatuses),
-      ...(deliverySettlement ? { riderEarnings: deliverySettlement.riderFeeKobo } : {}),
+      ...(deliverySettlement ? { riderEarnings: deliverySettlement.riderEarningKobo } : {}),
       riderAssignment: {
         ...assignment,
         provider: "samka",
