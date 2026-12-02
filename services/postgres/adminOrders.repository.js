@@ -654,9 +654,12 @@ export const commissionLedgerOrderShape = (order, platformConfig) => {
       ? customerDeliveryFeeKobo
       : platformFreeDeliveryKobo || vendorFreeDeliveryKobo;
 
-  // Rider ownership & exact delivery split (prefer actual Admin wallet ledger metadata if recorded)
-  const ownership = normalizeVehicleOwnership(order.rider?.vehicleOwnership);
-  const split = calculateDeliveryRevenueSplitKobo(grossDeliveryFeeKobo, platformConfig, ownership);
+  // Rider ownership & exact delivery split (prefer actual Admin wallet ledger metadata or Samka settlement if recorded)
+  const assignment =
+    order.riderAssignment && typeof order.riderAssignment === "object" ? order.riderAssignment : null;
+  const externalRider = assignment?.rider && typeof assignment.rider === "object" ? assignment.rider : null;
+  const externalSettlement =
+    assignment?.settlement && typeof assignment.settlement === "object" ? assignment.settlement : null;
   const adminDeliveryTx = (order.walletTransactions || []).find(
     (tx) => tx.transactionType === "delivery_spread"
   );
@@ -664,6 +667,10 @@ export const commissionLedgerOrderShape = (order, platformConfig) => {
     adminDeliveryTx?.metadata && typeof adminDeliveryTx.metadata === "object"
       ? adminDeliveryTx.metadata
       : null;
+  const ownership = normalizeVehicleOwnership(
+    order.rider?.vehicleOwnership || txMeta?.ownershipType || externalSettlement?.ownershipType
+  );
+  const split = calculateDeliveryRevenueSplitKobo(grossDeliveryFeeKobo, platformConfig, ownership);
 
   let riderPayoutKobo;
   let fleetUsageShareKobo;
@@ -675,9 +682,24 @@ export const commissionLedgerOrderShape = (order, platformConfig) => {
     riderCommissionKobo = Number(txMeta.riderCommissionKobo || 0);
     deliveryMarginKobo = fleetUsageShareKobo + riderCommissionKobo;
     riderPayoutKobo =
-      order.riderEarnings != null
-        ? Number(order.riderEarnings)
-        : Math.max(0, grossDeliveryFeeKobo - deliveryMarginKobo);
+      txMeta.riderPayoutKobo != null
+        ? Number(txMeta.riderPayoutKobo)
+        : order.riderEarnings != null
+          ? Number(order.riderEarnings)
+          : Math.max(0, grossDeliveryFeeKobo - deliveryMarginKobo);
+  } else if (
+    externalSettlement &&
+    (externalSettlement.fleetUsageShareKobo != null || externalSettlement.melachowCommissionKobo != null)
+  ) {
+    fleetUsageShareKobo = Number(externalSettlement.fleetUsageShareKobo || 0);
+    riderCommissionKobo = Number(externalSettlement.melachowCommissionKobo || 0);
+    deliveryMarginKobo = fleetUsageShareKobo + riderCommissionKobo;
+    riderPayoutKobo =
+      externalSettlement.riderEarningKobo != null
+        ? Number(externalSettlement.riderEarningKobo)
+        : order.riderEarnings != null
+          ? Number(order.riderEarnings)
+          : Math.max(0, grossDeliveryFeeKobo - deliveryMarginKobo);
   } else if (order.riderEarnings != null && Number(order.riderEarnings) !== split.riderPayoutKobo) {
     riderPayoutKobo = Math.max(0, Number(order.riderEarnings));
     deliveryMarginKobo = grossDeliveryFeeKobo - riderPayoutKobo;
@@ -759,7 +781,19 @@ export const commissionLedgerOrderShape = (order, platformConfig) => {
           vehicleType: order.rider.vehicleType || "bicycle",
           payoutPct: split.riderPayoutPct,
         }
-      : null,
+      : externalRider
+        ? {
+            name: externalRider.name || externalRider.fullName || "Samka Rider",
+            phone: externalRider.phone || externalRider.phoneNumber || "",
+            vehicleOwnership: ownership,
+            ownershipLabel: ownership === "platform" ? "Company Fleet (Samka)" : "Samka Independent",
+            vehicleType: externalRider.vehicleType || "motorcycle",
+            payoutPct:
+              grossDeliveryFeeKobo > 0
+                ? Number(((riderPayoutKobo / grossDeliveryFeeKobo) * 100).toFixed(1))
+                : split.riderPayoutPct,
+          }
+        : null,
     subtotal: koboToNaira(subtotalKobo),
     deliveryFee: koboToNaira(customerDeliveryFeeKobo),
     grossDeliveryFee: koboToNaira(grossDeliveryFeeKobo),
@@ -965,6 +999,7 @@ export const adminOrdersRepository = {
         freeDeliveryPromo: true,
         vendorDeliveryPromo: true,
         riderEarnings: true,
+        riderAssignment: true,
         total: true,
         user: {
           select: {
