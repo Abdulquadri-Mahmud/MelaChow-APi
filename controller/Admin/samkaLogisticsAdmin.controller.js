@@ -38,6 +38,13 @@ export const uploadFleetDocument = async (req, res) => {
     if (!req.file || !req.file.buffer) {
       return res.status(400).json({ success: false, message: "Please attach an image (JPEG, PNG, WebP) or PDF file." });
     }
+    const cfg = cloudinary.config();
+    if (!cfg?.cloud_name || !cfg?.api_key || !cfg?.api_secret) {
+      return res.status(503).json({
+        success: false,
+        message: "Cloudinary is not configured on the API server (missing CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, or CLOUDINARY_API_SECRET).",
+      });
+    }
     const result = await new Promise((resolve, reject) => {
       const stream = cloudinary.uploader.upload_stream(
         {
@@ -61,7 +68,13 @@ export const uploadFleetDocument = async (req, res) => {
       },
     });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message || "Document upload failed." });
+    const detail =
+      error?.message ||
+      error?.error?.message ||
+      (typeof error === "string" ? error : "") ||
+      "Document upload failed.";
+    console.error("[samka-fleet-upload] Cloudinary upload failed:", error);
+    return res.status(500).json({ success: false, message: detail });
   }
 };
 export const listRiders = respond((req) => samkaLogisticsAdmin.listRiders(adminId(req), req.query));
