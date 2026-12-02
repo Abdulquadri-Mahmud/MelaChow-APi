@@ -346,10 +346,11 @@ async function sendCustomerCallPush(customerId, dataPayload) {
         ownerId: customerId,
         ownerModel: "User",
       },
+      orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }],
       select: { id: true, subscription: true },
     });
 
-    const fcmTokens = subscriptions
+    const allFcmTokens = subscriptions
       .map((row) => ({
         id: row.id,
         token:
@@ -358,6 +359,12 @@ async function sendCustomerCallPush(customerId, dataPayload) {
             : null,
       }))
       .filter((item) => Boolean(item.token));
+
+    // Only ring the customer's single most recently active device for incoming calls
+    // (avoiding simultaneous ringing on old/secondary test devices). For call_ended,
+    // still fan out to all devices so any ringing device silences cleanly.
+    const fcmTokens =
+      dataPayload?.type === "incoming_call" ? allFcmTokens.slice(0, 1) : allFcmTokens;
 
     await Promise.allSettled(
       fcmTokens.map(async ({ id, token }) => {
