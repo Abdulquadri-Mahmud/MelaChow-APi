@@ -33,6 +33,8 @@ const respond = (handler) => async (req, res) => {
 
 export const getBanks = respond(() => samkaLogisticsAdmin.getBanks());
 export const resolveBankAccount = respond((req) => samkaLogisticsAdmin.resolveBankAccount(req.body));
+export const verifyRiderEmail = respond((req) => samkaLogisticsAdmin.verifyRiderEmail(req.body));
+export const resendRiderVerification = respond((req) => samkaLogisticsAdmin.resendRiderVerification(req.body));
 export const uploadFleetDocument = async (req, res) => {
   try {
     if (!req.file || !req.file.buffer) {

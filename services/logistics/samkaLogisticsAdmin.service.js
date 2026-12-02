@@ -122,6 +122,38 @@ export const samkaLogisticsAdmin = {
       bankCode: cleanBankCode,
     });
   },
+  verifyRiderEmail: async ({ email, code } = {}) => {
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    const cleanCode = String(code || "").replace(/\D/g, "");
+    if (!cleanEmail || !cleanEmail.includes("@")) {
+      const error = new Error("A valid rider email is required");
+      error.status = 400;
+      throw error;
+    }
+    if (!/^[0-9]{6}$/.test(cleanCode)) {
+      const error = new Error("Verification code must be 6 digits");
+      error.status = 400;
+      throw error;
+    }
+    await sendPublic("POST", "/api/rider-auth/verify-email", {
+      email: cleanEmail,
+      code: cleanCode,
+    });
+    return { verified: true, email: cleanEmail };
+  },
+  resendRiderVerification: async ({ email } = {}) => {
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes("@")) {
+      const error = new Error("A valid rider email is required");
+      error.status = 400;
+      throw error;
+    }
+    await sendPublic("POST", "/api/rider-auth/resend-email-verification", {
+      email: cleanEmail,
+      code: "",
+    });
+    return { sent: true, email: cleanEmail };
+  },
   listRiders: (adminId, params) => send("GET", `/api/source-admin/riders?${query(params)}`, adminId),
   createRider: (adminId, payload = {}) => {
     const rider = payload?.rider && typeof payload.rider === "object" ? payload.rider : null;

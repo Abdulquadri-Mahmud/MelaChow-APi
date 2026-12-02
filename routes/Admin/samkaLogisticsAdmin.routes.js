@@ -23,6 +23,8 @@ const router = express.Router();
 router.use(adminAuth);
 router.get("/banks", controller.getBanks);
 router.post("/bank-account/resolve", controller.resolveBankAccount);
+router.post("/riders/verify-email", controller.verifyRiderEmail);
+router.post("/riders/resend-verification", controller.resendRiderVerification);
 router.post(
   "/upload-document",
   (req, res, next) => {
