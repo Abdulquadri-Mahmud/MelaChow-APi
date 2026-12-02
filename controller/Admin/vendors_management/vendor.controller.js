@@ -1122,6 +1122,11 @@ export const updateVendorActivity = async (req, res) => {
       where: { id: vendor.id },
       data: updateData,
     });
+    if (updateData.active !== undefined) {
+      import("../../../services/logistics/samkaBusinessSync.service.js")
+        .then(({ triggerSamkaVendorSync }) => triggerSamkaVendorSync(updated.id))
+        .catch(() => {});
+    }
 
     const safePayout = stripRecipientCode({ payoutDetails: updated.payoutDetails }).payoutDetails;
     return res.status(200).json({

@@ -1,6 +1,7 @@
 import bcrypt from "bcryptjs";
 import prisma from "../../config/prisma.js";
 import MongoVendor from "../../model/vendor/vendor.model.js";
+import { triggerSamkaVendorSync } from "../logistics/samkaBusinessSync.service.js";
 import { syncVendorPickupPoint } from "./geography.js";
 import { normalizeAvailabilityConfig } from "../../utils/vendorOpenStatus.js";
 
@@ -96,6 +97,7 @@ export const registerVendorIdentity = async (data) => {
     }
     if (!vendor.legacyMongoId) vendor = await prisma.vendor.update({ where: { id: vendor.id }, data: { legacyMongoId: String(mirror._id) } });
   } catch (error) { console.error("[vendor-identity] Mongo registration mirror failed:", error.message); }
+  triggerSamkaVendorSync(vendor.id);
   return { conflict: false, vendor };
 };
 
@@ -297,6 +299,9 @@ export const updateVendorProfileIdentity = async (tokenId, updates = {}) => {
   if (hasProviderLocation) {
     await syncVendorPickupPoint({ id: updated.id, latitude: updated.pickupLatitude, longitude: updated.pickupLongitude });
   }
+  if (data.storeName !== undefined || data.active !== undefined) {
+    triggerSamkaVendorSync(updated.id);
+  }
   return updated;
 };
 
@@ -347,12 +352,14 @@ export const setVendorLiveStatusIdentity = async (tokenId, isLive) => {
 export const setVendorDeletedIdentity = async (tokenId, deleted) => {
   const vendor = await findVendorByTokenId(tokenId);
   if (!vendor) return null;
-  return prisma.vendor.update({
+  const updated = await prisma.vendor.update({
     where: { id: vendor.id },
     data: deleted
       ? { deletedAt: new Date(), active: false, isLive: false, publishedAt: null }
       : { deletedAt: null, active: true },
     include: includeLocation,
   });
+  triggerSamkaVendorSync(updated.id);
+  return updated;
 };
 

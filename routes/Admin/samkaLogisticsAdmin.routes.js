@@ -5,6 +5,9 @@ import * as controller from "../../controller/Admin/samkaLogisticsAdmin.controll
 const router = express.Router();
 router.use(adminAuth);
 router.get("/riders", controller.listRiders);
+router.post("/riders", controller.createRider);
+router.get("/fleet-revenue", controller.getFleetRevenue);
+router.post("/businesses/sync", controller.syncBusinesses);
 router.get("/riders/:riderId", controller.getRider);
 router.get("/riders/:riderId/deliveries", controller.getRiderDeliveries);
 router.get("/riders/:riderId/wallet", controller.getRiderWallet);

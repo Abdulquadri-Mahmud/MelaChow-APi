@@ -26,8 +26,15 @@ const send = async (method, path, adminId, body) => {
     let payload = null;
     try { payload = text ? JSON.parse(text) : null; } catch { payload = text || null; }
     if (!response.ok) {
-      const error = new Error(`Samka Logistics admin request failed with status ${response.status}`);
+      const upstreamMessage =
+        (payload && typeof payload === "object" && (payload.message || payload.error || payload.title)) || null;
+      const error = new Error(
+        upstreamMessage
+          ? `Samka Logistics admin request failed (${response.status}): ${upstreamMessage}`
+          : `Samka Logistics admin request failed with status ${response.status}`
+      );
       error.status = response.status;
+      error.responseBody = payload;
       throw error;
     }
     return payload;
@@ -40,8 +47,48 @@ const query = (params = {}) => {
   return values.toString();
 };
 
+const normalizeCommissionMode = (mode) => {
+  const value = String(mode || "").trim().toLowerCase();
+  if (value === "fixed") return "Fixed";
+  if (value === "percentage") return "Percentage";
+  const error = new Error("commissionMode must be 'Fixed' or 'Percentage'");
+  error.status = 400;
+  throw error;
+};
+
+const normalizeCommissionValue = (mode, rawValue) => {
+  const value = Number(rawValue);
+  if (!Number.isFinite(value) || value < 0) {
+    const error = new Error("commissionValue must be a non-negative number");
+    error.status = 400;
+    throw error;
+  }
+  if (mode === "Percentage" && value > 100) {
+    const error = new Error("Percentage commissionValue cannot exceed 100");
+    error.status = 400;
+    throw error;
+  }
+  return value;
+};
+
 export const samkaLogisticsAdmin = {
   listRiders: (adminId, params) => send("GET", `/api/source-admin/riders?${query(params)}`, adminId),
+  createRider: (adminId, payload = {}) => {
+    const rider = payload?.rider && typeof payload.rider === "object" ? payload.rider : null;
+    if (!rider) {
+      const error = new Error("A rider registration object is required");
+      error.status = 400;
+      throw error;
+    }
+    const commissionMode = normalizeCommissionMode(payload.commissionMode);
+    const commissionValue = normalizeCommissionValue(commissionMode, payload.commissionValue);
+    return send("POST", `/api/source-admin/riders?${query()}`, adminId, {
+      rider,
+      commissionMode,
+      commissionValue,
+    });
+  },
+  getFleetRevenue: (adminId, params) => send("GET", `/api/source-admin/fleet-revenue?${query(params)}`, adminId),
   getRider: (adminId, riderId) => send("GET", `/api/source-admin/riders/${encodeURIComponent(riderId)}?${query()}`, adminId),
   getRiderDeliveries: (adminId, riderId, params) => send("GET", `/api/source-admin/riders/${encodeURIComponent(riderId)}/deliveries?${query(params)}`, adminId),
   getRiderWallet: (adminId, riderId) => send("GET", `/api/source-admin/riders/${encodeURIComponent(riderId)}/wallet?${query()}`, adminId),

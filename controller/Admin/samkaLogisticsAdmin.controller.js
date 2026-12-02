@@ -1,4 +1,5 @@
 import { samkaLogisticsAdmin } from "../../services/logistics/samkaLogisticsAdmin.service.js";
+import { syncAllVendorsToSamka } from "../../services/logistics/samkaBusinessSync.service.js";
 
 const adminId = (req) => req.postgresAdminId || req.admin?.id || req.admin?._id;
 const sourceAdminId = (req) => {
@@ -18,7 +19,7 @@ const respond = (handler) => async (req, res) => {
     // An upstream Samka 401 is an integration credential/identity failure, not
     // a rejected MelaChow session. Never forward it as a browser-facing 401.
     const upstreamUnauthorized = error.status === 401;
-    const status = upstreamUnauthorized ? 502 : (error.status || 502);
+    const status = upstreamUnauthorized ? 502 : (error.status || error.statusCode || 502);
     return res.status(status).json({
       success: false,
       ...(upstreamUnauthorized ? { code: "SAMKA_UPSTREAM_UNAUTHORIZED", upstreamStatus: 401 } : {}),
@@ -30,6 +31,12 @@ const respond = (handler) => async (req, res) => {
 };
 
 export const listRiders = respond((req) => samkaLogisticsAdmin.listRiders(adminId(req), req.query));
+export const createRider = respond((req) => samkaLogisticsAdmin.createRider(sourceAdminId(req), req.body));
+export const getFleetRevenue = respond((req) => samkaLogisticsAdmin.getFleetRevenue(adminId(req), req.query));
+export const syncBusinesses = respond((req) => {
+  sourceAdminId(req);
+  return syncAllVendorsToSamka();
+});
 export const getRider = respond((req) => samkaLogisticsAdmin.getRider(adminId(req), req.params.riderId));
 export const getRiderDeliveries = respond((req) => samkaLogisticsAdmin.getRiderDeliveries(adminId(req), req.params.riderId, req.query));
 export const getRiderWallet = respond((req) => samkaLogisticsAdmin.getRiderWallet(adminId(req), req.params.riderId));
