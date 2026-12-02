@@ -1,6 +1,8 @@
 import { jest } from "@jest/globals";
 import jwt from "jsonwebtoken";
 
+process.env.JWT_SECRET = process.env.JWT_SECRET || "test-jwt-secret";
+
 const databaseId = "c56ee91b-4766-4a33-94e5-9a13b47d4fed";
 const legacyMongoId = "65f012345678901234567890";
 

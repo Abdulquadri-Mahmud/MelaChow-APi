@@ -132,7 +132,7 @@ describe("auth middleware — JWT blocklist", () => {
             expect(next).not.toHaveBeenCalled();
         });
 
-        it("prefers cookie token over Authorization header", async () => {
+        it("prefers Authorization header over cookie token", async () => {
             const cookieToken = makeToken({ id: "cookie_user" });
             const headerToken = makeToken({ id: "header_user" });
             isTokenBlocked.mockResolvedValue(false);
@@ -146,8 +146,8 @@ describe("auth middleware — JWT blocklist", () => {
 
             await auth(req, res, next);
 
-            expect(isTokenBlocked).toHaveBeenCalledWith(cookieToken);
-            expect(isTokenBlocked).not.toHaveBeenCalledWith(headerToken);
+            expect(isTokenBlocked).toHaveBeenCalledWith(headerToken);
+            expect(isTokenBlocked).not.toHaveBeenCalledWith(cookieToken);
         });
 
         it("rejects token immediately without hitting the database when blocked", async () => {

@@ -16,8 +16,8 @@ for (const path of ['vendor/food.model.js', 'menu/MenuItem.js', 'menu/ComboItem.
 }
 jest.unstable_mockModule('../../model/vendor/vendor.model.js', () => ({ default: { findById } }));
 jest.unstable_mockModule('../../services/locationService.js', () => ({ resolveVendorLocation: jest.fn() }));
-jest.unstable_mockModule('../../services/bank.service.js', () => ({ resolveBankAccount: jest.fn(), createTransferRecipient: jest.fn() }));
-jest.unstable_mockModule('../../utils/vendorOpenStatus.js', () => ({ getVendorOpenStatus: jest.fn() }));
+jest.unstable_mockModule('../../services/bank.service.js', () => ({ resolveBankAccount: jest.fn(), createTransferRecipient: jest.fn(), fetchBankList: jest.fn() }));
+jest.unstable_mockModule('../../utils/vendorOpenStatus.js', () => ({ getVendorOpenStatus: jest.fn(), normalizeAvailabilityConfig: jest.fn() }));
 jest.unstable_mockModule('../../config/mailer.js', () => ({ sendMail }));
 
 const { sendVendorOnboardingReminder } = await import('../../controller/Admin/vendors_management/vendor.controller.js');
