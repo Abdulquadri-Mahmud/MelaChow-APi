@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 const db={logisticsDelivery:{findUnique:jest.fn(),update:jest.fn()}};
 jest.unstable_mockModule("../config/prisma.js",()=>({default:db}));
+jest.unstable_mockModule("../services/platformConfig.service.js",()=>({getPlatformConfig:jest.fn().mockResolvedValue({})}));
 const {ensureSamkaDeliveryContents}=await import("../services/logistics/samkaLogistics.service.js");
 const delivery={id:"handoff",externalDeliveryId:"existing-delivery"};
 const full={...delivery,sourceOrderId:"vendor-order",sourceOrderReference:"ORD-TEST",vendorOrder:{restaurantId:"vendor",deliveryShare:47500,items:[{name:"Rice",quantity:1}],restaurant:{storeName:"Mela Kitchen",pickupLatitude:6.5,pickupLongitude:3.5,pickupFormattedAddress:"Pickup"},userOrder:{deliveryAddress:{latitude:6.6,longitude:3.6,address:"Drop-off"}}}};

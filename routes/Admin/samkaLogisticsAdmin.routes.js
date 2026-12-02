@@ -1,12 +1,12 @@
 import express from "express";
-import { adminAuth } from "../../middleware/adminAuth.js";
+import { adminAuth, financeAdminOnly } from "../../middleware/adminAuth.js";
 import * as controller from "../../controller/Admin/samkaLogisticsAdmin.controller.js";
 
 const router = express.Router();
 router.use(adminAuth);
 router.get("/riders", controller.listRiders);
 router.post("/riders", controller.createRider);
-router.get("/fleet-revenue", controller.getFleetRevenue);
+router.get("/fleet-revenue", financeAdminOnly, controller.getFleetRevenue);
 router.post("/businesses/sync", controller.syncBusinesses);
 router.get("/riders/:riderId", controller.getRider);
 router.get("/riders/:riderId/deliveries", controller.getRiderDeliveries);

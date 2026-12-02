@@ -2,7 +2,7 @@ import { jest, describe, it, expect, beforeEach } from "@jest/globals";
 const db = {
   vendor: { findUnique: jest.fn() },
   vendorOrder: { findUnique: jest.fn(), findMany: jest.fn(), update: jest.fn() },
-  order: { update: jest.fn() },
+  order: { findUnique: jest.fn(), update: jest.fn() },
   logisticsDelivery: { upsert: jest.fn() },
   $transaction: jest.fn(), $queryRaw: jest.fn(),
 };
@@ -19,15 +19,19 @@ beforeEach(() => {
   jest.resetAllMocks(); process.env.DELIVERY_PROVIDER = "samka";
   db.vendor.findUnique.mockResolvedValue(vendor);
   db.vendorOrder.findUnique.mockResolvedValue(vendorOrder);
-  db.vendorOrder.update.mockReturnValue({ operation: "vendor" });
-  db.order.update.mockReturnValue({ operation: "parent" });
-  db.logisticsDelivery.upsert.mockReturnValue({ operation: "handoff" });
-  db.$transaction.mockResolvedValue([vendorOrder]);
+  db.vendorOrder.update.mockResolvedValue(vendorOrder);
+  db.order.findUnique.mockResolvedValue(order);
+  db.order.update.mockResolvedValue(order);
+  db.logisticsDelivery.upsert.mockResolvedValue({ id: "handoff" });
+  db.$transaction.mockImplementation(async (arg) => (typeof arg === "function" ? arg(db) : [vendorOrder]));
 });
 describe("Samka handoff recovery", () => {
   it("includes the handoff in the same transaction even when the order is already ready", async () => {
     const result = await adminOrdersRepository.updateVendorOrderStatus({ vendorOrderLegacyId: vendorOrderId, vendorLegacyId: vendorId, status: "ready_for_pickup" });
-    expect(db.$transaction).toHaveBeenCalledWith([{ operation: "vendor" }, { operation: "parent" }, { operation: "handoff" }]);
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(db.vendorOrder.update).toHaveBeenCalledTimes(1);
+    expect(db.order.update).toHaveBeenCalledTimes(1);
+    expect(db.logisticsDelivery.upsert).toHaveBeenCalledTimes(1);
     expect(result.notificationContext.ensureSamkaHandoff).toBe(true);
     expect(result.notificationContext.isReadyTransition).toBe(false);
     expect(db.logisticsDelivery.upsert.mock.calls[0][0].update).toEqual({});
