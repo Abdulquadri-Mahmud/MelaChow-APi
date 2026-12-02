@@ -898,43 +898,94 @@ export async function notifyAdmins(type, data = {}) {
 }
 
 /**
- * Send email notification to Super-Admin(s) on successful order creation
+ * Send email notification to Super-Admin(s) and Operations Admin(s) / Ops Team on successful paid order
  */
 export async function sendSuperAdminOrderEmail(order, restaurantNames = '') {
     try {
         const { sendMail } = await import('../config/mailer.js');
-        const Admin = (await import('../model/Admin/admin.model.js')).default;
-        const Vendor = (await import('../model/vendor/vendor.model.js')).default;
+        const { usePostgresAdminWrites } = await import('./postgres/compat.js');
 
-        // Query active super-admins specifically
-        const superAdmins = await Admin.find({
-            role: { $in: ["super-admin", "super_admin"] },
-            isActive: true
-        }).select('email name');
+        const emailSet = new Map();
+        const addEmails = (raw) => {
+            if (!raw) return;
+            const list = Array.isArray(raw) ? raw : String(raw).split(',');
+            for (const item of list) {
+                const cleaned = String(item || '').trim();
+                if (cleaned && cleaned.includes('@')) {
+                    emailSet.set(cleaned.toLowerCase(), cleaned);
+                }
+            }
+        };
 
-        const adminEmails = superAdmins.map(a => a.email).filter(Boolean);
-
-        // Fallback configured email if env set
-        const fallbackEmail = process.env.SUPER_ADMIN_EMAIL || process.env.ADMIN_NOTIFY_EMAIL || process.env.ADMIN_EMAIL;
-        if (fallbackEmail && !adminEmails.includes(fallbackEmail)) {
-            adminEmails.push(fallbackEmail);
+        // 1. Query active Super-Admins AND Operations Admins ("admin") from PostgreSQL (or Mongo fallback)
+        if (usePostgresAdminWrites()) {
+            const prisma = (await import('../config/prisma.js')).default;
+            const admins = await prisma.admin.findMany({
+                where: {
+                    role: { in: ['super_admin', 'admin'] },
+                    isActive: true,
+                },
+                select: { email: true, name: true, role: true },
+            });
+            addEmails(admins.map((a) => a.email));
+        } else {
+            const Admin = (await import('../model/Admin/admin.model.js')).default;
+            const admins = await Admin.find({
+                role: { $in: ['super-admin', 'super_admin', 'admin'] },
+                isActive: true,
+            }).select('email name');
+            addEmails(admins.map((a) => a.email));
         }
 
+        // 2. Include any configured Super-Admin / Ops Team notification env emails (comma-separated supported)
+        addEmails(process.env.SUPER_ADMIN_EMAIL);
+        addEmails(process.env.ADMIN_NOTIFY_EMAIL);
+        addEmails(process.env.ADMIN_EMAIL);
+        addEmails(process.env.OPS_TEAM_EMAILS);
+        addEmails(process.env.OPS_NOTIFY_EMAIL);
+
+        const adminEmails = [...emailSet.values()];
+
         if (adminEmails.length === 0) {
-            console.warn('[sendSuperAdminOrderEmail] No super-admin emails found to receive order notification');
+            console.warn('[sendSuperAdminOrderEmail] No super-admin or ops team emails found to receive order notification');
             return;
         }
 
-        // Get restaurant details for phone numbers
-        const restaurantIds = [...new Set((order.items || []).map(item => String(item.restaurantId || item.restaurant)))].filter(Boolean);
-        const vendors = await Vendor.find({ _id: { $in: restaurantIds } }).select('storeName phone email');
-        const vendorContacts = vendors.map(v => `${v.storeName} (${v.phone || 'No phone'})`).join(', ');
+        // Get restaurant details for phone numbers when restaurantNames wasn't pre-formatted
+        let vendorContacts = '';
+        if (!restaurantNames) {
+            const restaurantIds = [...new Set((order.items || []).map((item) => String(item.restaurantId || item.restaurant || '')))].filter(Boolean);
+            if (restaurantIds.length > 0) {
+                try {
+                    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+                    const uuidIds = restaurantIds.filter((id) => UUID_RE.test(id));
+                    if (uuidIds.length > 0) {
+                        const prisma = (await import('../config/prisma.js')).default;
+                        const pgVendors = await prisma.vendor.findMany({
+                            where: { id: { in: uuidIds } },
+                            select: { storeName: true, phone: true },
+                        });
+                        vendorContacts = pgVendors.map((v) => `${v.storeName} (${v.phone || 'No phone'})`).join(', ');
+                    } else {
+                        const Vendor = (await import('../model/vendor/vendor.model.js')).default;
+                        const vendors = await Vendor.find({ _id: { $in: restaurantIds } }).select('storeName phone email');
+                        vendorContacts = vendors.map((v) => `${v.storeName} (${v.phone || 'No phone'})`).join(', ');
+                    }
+                } catch {
+                    vendorContacts = '';
+                }
+            }
+        }
 
-        const orderCode = order.orderId || String(order._id).slice(-8);
-        const customerName = order.deliveryAddress?.name || order.userId?.firstname || 'Customer';
-        const customerPhone = order.deliveryAddress?.phone || order.phone || order.userId?.phone || 'N/A';
+        const orderCode = order.orderId || order.orderCode || String(order._id || order.id || '').slice(-8);
+        const customerName = order.customerName || order.deliveryAddress?.name || order.userId?.firstname || 'Customer';
+        const customerPhone = order.phone || order.deliveryAddress?.phone || order.userId?.phone || 'N/A';
         const totalAmount = Number(order.total || 0).toLocaleString();
-        const addressText = order.deliveryAddress ? `${order.deliveryAddress.address || ''}, ${order.deliveryAddress.city || ''}` : 'Standard Delivery';
+        const addressParts = [
+            order.deliveryAddress?.addressLine || order.deliveryAddress?.address || '',
+            order.deliveryAddress?.city || '',
+        ].filter(Boolean);
+        const addressText = addressParts.length > 0 ? addressParts.join(', ') : 'Standard Delivery';
 
         const itemsHtml = (order.items || []).map(item => {
             const itemName = item.name || item.foodId?.name || item.variant?.name || 'Food Item';
@@ -947,13 +998,13 @@ export async function sendSuperAdminOrderEmail(order, restaurantNames = '') {
             </tr>`;
         }).join('');
 
-        const adminOrderUrl = `${process.env.ADMIN_URL || 'https://admin.melachow.com'}/admin/orders/${order._id}`;
+        const adminOrderUrl = `${process.env.ADMIN_URL || 'https://admin.melachow.com'}/admin/orders/${order._id || order.id}`;
 
         const htmlContent = `
         <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f8fafc; padding: 30px 15px;">
             <div style="max-width: 600px; margin: 0 auto; background-color: #ffffff; border-radius: 16px; overflow: hidden; box-shadow: 0 10px 25px rgba(0,0,0,0.06); border: 1px solid #e2e8f0;">
                 <div style="background-color: #ea580c; padding: 24px; text-align: center;">
-                    <h1 style="color: #ffffff; margin: 0; font-size: 22px; font-weight: 900; letter-spacing: -0.5px; text-transform: uppercase;">🛒 New Order Placed — Super Admin Alert</h1>
+                    <h1 style="color: #ffffff; margin: 0; font-size: 22px; font-weight: 900; letter-spacing: -0.5px; text-transform: uppercase;">🛒 New Order Placed — Admin &amp; Ops Alert</h1>
                 </div>
                 <div style="padding: 28px; color: #334155;">
                     <div style="background-color: #fff7ed; border-left: 4px solid #ea580c; padding: 14px 18px; border-radius: 8px; margin-bottom: 24px;">
@@ -1005,17 +1056,19 @@ export async function sendSuperAdminOrderEmail(order, restaurantNames = '') {
         </div>
         `;
 
-        for (const recipient of adminEmails) {
-            sendMail({
-                to: recipient,
-                subject: `🛒 New Order #${orderCode} — ₦${totalAmount} (${restaurantNames || 'MelaChow'})`,
-                html: htmlContent
-            }).catch(e => console.error(`[sendSuperAdminOrderEmail] Failed sending to ${recipient}:`, e.message));
-        }
+        await Promise.allSettled(
+            adminEmails.map((recipient) =>
+                sendMail({
+                    to: recipient,
+                    subject: `🛒 New Order #${orderCode} — ₦${totalAmount} (${restaurantNames || 'MelaChow'})`,
+                    html: htmlContent,
+                }).catch((e) => console.error(`[sendSuperAdminOrderEmail] Failed sending to ${recipient}:`, e.message))
+            )
+        );
 
-        console.log(`[sendSuperAdminOrderEmail] ✉️ Order notification email queued for ${adminEmails.length} super-admin email(s)`);
+        console.log(`[sendSuperAdminOrderEmail] ✉️ Order notification email queued for ${adminEmails.length} admin/ops email(s)`);
 
     } catch (err) {
-        console.error('[sendSuperAdminOrderEmail] Error sending super-admin email:', err.message);
+        console.error('[sendSuperAdminOrderEmail] Error sending admin/ops order email:', err.message);
     }
 }

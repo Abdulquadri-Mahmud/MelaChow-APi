@@ -219,7 +219,7 @@ export async function dispatchFulfilledOrderNotifications(fulfillment) {
   }
 
   const context = fulfillment.notificationContext;
-  const [{ sendOrderNotification, sendVendorNotification, notifyAdmins }, { emitNewOrderToRestaurant }] = await Promise.all([
+  const [{ sendOrderNotification, sendVendorNotification, notifyAdmins, sendSuperAdminOrderEmail }, { emitNewOrderToRestaurant }] = await Promise.all([
     import("../notification.service.js"),
     import("../../socket/events/orderEvents.js"),
   ]);
@@ -269,13 +269,38 @@ export async function dispatchFulfilledOrderNotifications(fulfillment) {
     }
   }
 
+  const restaurantNames = (context.vendors || [])
+    .map((v) => v.restaurantName)
+    .filter(Boolean)
+    .join(", ");
+
+  const emailOrderItems = (context.vendors || []).flatMap((v) =>
+    (v.items || []).map((item) => ({
+      name: item.name || item.variant?.name || "Food Item",
+      quantity: item.quantity || 1,
+      price: koboToNaira(item.price),
+      restaurantId: item.restaurantId || v.vendorUuid,
+    }))
+  );
+
   notificationTasks.push(
     notifyAdmins("system", {
       orderId: fulfillment.order.orderId,
       orderDatabaseId: fulfillment.order._id,
       message: `New paid order #${fulfillment.order.orderId} is awaiting vendor acceptance.`,
       url: `/admin/orders/${fulfillment.order._id}`,
-    })
+    }),
+    sendSuperAdminOrderEmail(
+      {
+        ...fulfillment.order,
+        customerName: context.customerName,
+        phone: context.phone || fulfillment.order.phone,
+        deliveryAddress: context.deliveryAddress || fulfillment.order.deliveryAddress,
+        total: koboToNaira(context.totalKobo),
+        items: emailOrderItems,
+      },
+      restaurantNames
+    )
   );
 
   const results = await Promise.allSettled(notificationTasks);
