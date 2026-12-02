@@ -7,6 +7,18 @@ const config = () => {
   return { baseUrl, adminKey };
 };
 
+const extractUpstreamMessage = (payload) => {
+  if (!payload || typeof payload !== "object") return null;
+  if (payload.detail) return String(payload.detail);
+  if (payload.message) return String(payload.message);
+  if (payload.error && typeof payload.error === "string") return payload.error;
+  if (payload.errors && typeof payload.errors === "object") {
+    const first = Object.values(payload.errors).flat().find(Boolean);
+    if (first) return String(first);
+  }
+  return payload.title ? String(payload.title) : null;
+};
+
 const send = async (method, path, adminId, body) => {
   const { baseUrl, adminKey } = config();
   const controller = new AbortController();
@@ -26,8 +38,7 @@ const send = async (method, path, adminId, body) => {
     let payload = null;
     try { payload = text ? JSON.parse(text) : null; } catch { payload = text || null; }
     if (!response.ok) {
-      const upstreamMessage =
-        (payload && typeof payload === "object" && (payload.message || payload.error || payload.title)) || null;
+      const upstreamMessage = extractUpstreamMessage(payload);
       const error = new Error(
         upstreamMessage
           ? `Samka Logistics admin request failed (${response.status}): ${upstreamMessage}`
@@ -87,8 +98,7 @@ const sendPublic = async (method, path, body) => {
     let payload = null;
     try { payload = text ? JSON.parse(text) : null; } catch { payload = text || null; }
     if (!response.ok) {
-      const upstreamMessage =
-        (payload && typeof payload === "object" && (payload.message || payload.error || payload.title)) || null;
+      const upstreamMessage = extractUpstreamMessage(payload);
       const error = new Error(
         upstreamMessage
           ? `Samka Logistics request failed (${response.status}): ${upstreamMessage}`
