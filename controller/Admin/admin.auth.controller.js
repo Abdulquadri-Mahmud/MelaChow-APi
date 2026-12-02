@@ -10,6 +10,7 @@ import { usePostgresAdminWrites } from "../../services/postgres/compat.js";
 import { adminAccountRepository } from "../../services/postgres/adminAccount.repository.js";
 
 const apiAdmin = (row) => ({ ...row, _id: row.id, role: row.role === "super_admin" ? "super-admin" : row.role === "finance_admin" ? "finance-admin" : row.role });
+const ALL_ADMIN_ROLES = new Set(['admin', 'super-admin', 'finance-admin']);
 
 const hashLoginOtp = (otp) => crypto.createHash("sha256").update(String(otp)).digest("hex");
 const signMfaChallenge = (admin) => jwt.sign(
@@ -83,15 +84,15 @@ export const loginAdmin = async (req, res) => {
             }
             stage = 'login_attempt_reset';
             await adminAccountRepository.resetLoginAttempts(raw.id);
-            if (admin.role === 'super-admin') {
+            if (ALL_ADMIN_ROLES.has(admin.role)) {
                 const otp = generateOTP();
                 stage = 'mfa_storage';
                 await adminAccountRepository.setLoginOtp(raw.id, { hash: hashLoginOtp(otp), expires: new Date(Date.now() + 10 * 60 * 1000) });
                 stage = 'mfa_challenge';
                 const challengeToken = signMfaChallenge(admin);
                 stage = 'mfa_delivery';
-                await sendMail({ to: raw.email, subject: 'Your MelaChow Super-Admin Login Code', html: `<div><h2>Super-admin sign-in verification</h2><p>Enter this code: <strong>${otp}</strong></p><p>It expires in 10 minutes.</p></div>` });
-                return res.status(200).json({ success: true, requiresMfa: true, challengeToken, message: 'A verification code was sent to your super-admin email.' });
+                await sendMail({ to: raw.email, subject: 'Your MelaChow Admin Login Code', html: `<div style="font-family:Arial,sans-serif;padding:24px"><h2>Admin sign-in verification</h2><p>Enter this one-time code to finish signing in:</p><p style="font-size:32px;font-weight:800;letter-spacing:8px">${otp}</p><p>It expires in 10 minutes. If this was not you, change your password immediately.</p></div>` });
+                return res.status(200).json({ success: true, requiresMfa: true, challengeToken, message: 'A verification code was sent to your admin email.' });
             }
             stage = 'session_tokens';
             const accessToken = generateAccessToken(raw.id, admin.role), refreshToken = generateRefreshToken(raw.id, admin.role);
@@ -144,7 +145,7 @@ export const loginAdmin = async (req, res) => {
         // Reset password attempts after the password has been proven.
         await admin.resetLoginAttempts();
 
-        if (admin.role === 'super-admin') {
+        if (ALL_ADMIN_ROLES.has(admin.role || 'admin')) {
             const otp = generateOTP();
             admin.loginOtpHash = hashLoginOtp(otp);
             admin.loginOtpExpires = new Date(Date.now() + 10 * 60 * 1000);
@@ -153,15 +154,15 @@ export const loginAdmin = async (req, res) => {
 
             await sendMail({
                 to: admin.email,
-                subject: 'Your MelaChow Super-Admin Login Code',
-                html: `<div style="font-family:Arial,sans-serif;padding:24px"><h2>Super-admin sign-in verification</h2><p>Enter this one-time code to finish signing in:</p><p style="font-size:32px;font-weight:800;letter-spacing:8px">${otp}</p><p>This code expires in 10 minutes. If this was not you, change your password immediately.</p></div>`,
+                subject: 'Your MelaChow Admin Login Code',
+                html: `<div style="font-family:Arial,sans-serif;padding:24px"><h2>Admin sign-in verification</h2><p>Enter this one-time code to finish signing in:</p><p style="font-size:32px;font-weight:800;letter-spacing:8px">${otp}</p><p>This code expires in 10 minutes. If this was not you, change your password immediately.</p></div>`,
             });
 
             return res.status(200).json({
                 success: true,
                 requiresMfa: true,
                 challengeToken: signMfaChallenge(admin),
-                message: 'A verification code was sent to your super-admin email.',
+                message: 'A verification code was sent to your admin email.',
             });
         }
 
@@ -199,27 +200,27 @@ export const verifyAdminLoginOtp = async (req, res) => {
         if (!challengeToken || !otp) return res.status(400).json({ message: 'Challenge token and verification code are required' });
 
         const challenge = jwt.verify(challengeToken, process.env.JWT_SECRET);
-        if (challenge.type !== 'admin_mfa' || challenge.role !== 'super-admin') {
+        if (challenge.type !== 'admin_mfa' || !ALL_ADMIN_ROLES.has(challenge.role)) {
             return res.status(401).json({ message: 'Invalid login challenge' });
         }
 
         if (usePostgresAdminWrites()) {
             const publicAdmin = await adminAccountRepository.get(challenge.id);
             const raw = publicAdmin ? await adminAccountRepository.findByEmail(publicAdmin.email, { raw: true }) : null;
-            if (!raw || !raw.isActive || raw.role !== 'super_admin') return res.status(401).json({ message: 'Invalid login challenge' });
+            if (!raw || !raw.isActive || apiAdmin(raw).role !== challenge.role) return res.status(401).json({ message: 'Invalid login challenge' });
             if (!raw.loginOtpHash || !raw.loginOtpExpires || raw.loginOtpExpires < new Date()) return res.status(401).json({ message: 'Verification code expired. Sign in again.' });
             if (raw.loginOtpAttempts >= 5) return res.status(423).json({ message: 'Too many verification attempts. Sign in again.' });
             const submitted = Buffer.from(hashLoginOtp(otp), 'hex'), expected = Buffer.from(raw.loginOtpHash, 'hex');
             if (submitted.length !== expected.length || !crypto.timingSafeEqual(submitted, expected)) { await adminAccountRepository.failLoginOtp(raw.id, raw.loginOtpAttempts + 1); return res.status(401).json({ message: 'Invalid verification code' }); }
             const loginContext = getLoginContext(req);
-            const admin = await adminAccountRepository.completeMfa(raw.id, { details: `Super-admin login verified from ${loginContext.device.label}; ${loginContext.location.label}`, ipAddress: loginContext.ipAddress, userAgent: loginContext.userAgent, authentication: 'password+email-otp', device: loginContext.device, location: loginContext.location, requestId: req.id || req.headers['x-request-id'] || null });
+            const admin = await adminAccountRepository.completeMfa(raw.id, { details: `${challenge.role} login verified from ${loginContext.device.label}; ${loginContext.location.label}`, ipAddress: loginContext.ipAddress, userAgent: loginContext.userAgent, authentication: 'password+email-otp', device: loginContext.device, location: loginContext.location, requestId: req.id || req.headers['x-request-id'] || null });
             const accessToken = generateAccessToken(raw.id, admin.role), refreshToken = generateRefreshToken(raw.id, admin.role);
             sendAuthCookies(res, accessToken, refreshToken, 'admin');
             return res.status(200).json({ success: true, message: 'Login verified', admin });
         }
 
         const admin = await Admin.findById(challenge.id).select('+loginOtpHash +loginOtpExpires +loginOtpAttempts');
-        if (!admin || !admin.isActive || admin.role !== 'super-admin') return res.status(401).json({ message: 'Invalid login challenge' });
+        if (!admin || !admin.isActive || !ALL_ADMIN_ROLES.has(admin.role) || admin.role !== challenge.role) return res.status(401).json({ message: 'Invalid login challenge' });
         if (!admin.loginOtpHash || !admin.loginOtpExpires || admin.loginOtpExpires < new Date()) {
             return res.status(401).json({ message: 'Verification code expired. Sign in again.' });
         }
@@ -417,10 +418,7 @@ export const resetAdminPassword = async (req, res) => {
         if (usePostgresAdminWrites()) {
             const admin = await adminAccountRepository.resetPassword(email, resetToken, newPassword);
             if (!admin) return res.status(400).json({ message: 'Invalid or expired reset token' });
-            if (admin.role === 'super-admin') return res.status(200).json({ success: true, requiresLogin: true, message: 'Password reset successful. Sign in with your new password and verification code.' });
-            const accessToken = generateAccessToken(admin._id, admin.role), refreshToken = generateRefreshToken(admin._id, admin.role);
-            sendAuthCookies(res, accessToken, refreshToken, 'admin');
-            return res.status(200).json({ success: true, message: 'Password reset successful', admin, accessToken });
+            return res.status(200).json({ success: true, requiresLogin: true, message: 'Password reset successful. Sign in with your new password and verification code.' });
         }
 
         const admin = await Admin.findOne({
@@ -442,14 +440,12 @@ export const resetAdminPassword = async (req, res) => {
         admin.lastLogin = Date.now();
         await admin.save();
 
-        // A password reset must not silently bypass super-admin MFA.
-        if (admin.role === 'super-admin') {
-            return res.status(200).json({
-                success: true,
-                requiresLogin: true,
-                message: 'Password reset successful. Sign in with your new password and verification code.',
-            });
-        }
+        // A password reset must not silently bypass admin MFA.
+        return res.status(200).json({
+            success: true,
+            requiresLogin: true,
+            message: 'Password reset successful. Sign in with your new password and verification code.',
+        });
 
         // Generate tokens
         const accessToken = generateAccessToken(admin._id, admin.role || 'admin');
