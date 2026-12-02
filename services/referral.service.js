@@ -360,7 +360,20 @@ export async function getCustomerReferralDashboard(userToken) {
     rejectedCount: referrals.filter((r) => r.status === "rejected_fraud").length,
   };
 
-  const baseAppUrl = (process.env.CLIENT_URL || "https://melachow.com").replace(/\/+$/, "");
+  const isLocalhostUrl = (url = "") =>
+    /^(https?:\/\/)?(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(String(url).trim()) ||
+    /^capacitor:\/\//i.test(String(url).trim());
+
+  const candidateUrls = [
+    process.env.PUBLIC_APP_URL,
+    process.env.CUSTOMER_APP_URL,
+    process.env.FRONTEND_URL,
+    process.env.CLIENT_URL,
+  ]
+    .map((u) => String(u || "").trim())
+    .filter((u) => u && /^https?:\/\//i.test(u) && !isLocalhostUrl(u));
+
+  const baseAppUrl = (candidateUrls[0] || "https://melachow.com").replace(/\/+$/, "");
 
   return {
     config: {
