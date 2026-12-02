@@ -3,6 +3,7 @@ import rateLimit from "express-rate-limit";
 import {
     registerVendor,
     verifyVendorRegistration,
+    resendVendorOtp,
     setVendorPassword,
     loginVendorWithPassword,
     vendorForgotPasswordNew,
@@ -31,6 +32,7 @@ router.get("/locations/autocomplete", vendorLocationLimiter, autocompleteDeliver
 router.get("/locations/place/:placeId", vendorLocationLimiter, getDeliveryPlaceDetails);
 router.post("/verify-registration", verifyVendorRegistration);
 router.post("/verify-otp", verifyVendorRegistration); // Alias for frontend compatibility
+router.post("/resend-otp", resendVendorOtp);
 router.post("/set-password", setVendorPassword);
 
 // Login

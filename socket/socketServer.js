@@ -13,9 +13,11 @@ import { JWT_SECRET } from '../utils/jwt.js';
 import { isTokenBlocked } from '../middleware/tokenBlocklist.js';
 import { findIdentityByTokenId, postgresUserIdentityEnabled, publicUser } from '../services/postgres/userIdentity.repository.js';
 import { findVendorByTokenId, postgresVendorIdentityEnabled, publicVendor } from '../services/postgres/vendorIdentity.repository.js';
-import { usePostgresAdminWrites, usePostgresRiderReads } from '../services/postgres/compat.js';
+import { usePostgresAdminWrites, usePostgresNotificationWrites, usePostgresOrderStatusWrites, usePostgresRiderReads } from '../services/postgres/compat.js';
 import { adminAccountRepository } from '../services/postgres/adminAccount.repository.js';
 import { riderAccountsRepository } from '../services/postgres/riderAccounts.repository.js';
+import { notificationRepository } from '../services/postgres/notification.repository.js';
+import prisma from '../config/prisma.js';
 
 let io;
 
@@ -272,14 +274,20 @@ export async function initializeSocket(server) {
 
             // Deliver any notifications that arrived while vendor was disconnected
             try {
-                const Notification = (await import('../model/notification/notification.model.js')).default;
-                const missedNotifications = await Notification.find({
-                    restaurantId: vendorId,
-                    read: false
-                })
-                    .sort({ createdAt: -1 })
-                    .limit(20)
-                    .lean();
+                let missedNotifications = [];
+                if (usePostgresNotificationWrites()) {
+                    const result = await notificationRepository.list('vendor', vendorId, { limit: 20, unread: 'true' });
+                    missedNotifications = result.notifications || [];
+                } else {
+                    const Notification = (await import('../model/notification/notification.model.js')).default;
+                    missedNotifications = await Notification.find({
+                        restaurantId: vendorId,
+                        read: false
+                    })
+                        .sort({ createdAt: -1 })
+                        .limit(20)
+                        .lean();
+                }
 
                 if (missedNotifications.length > 0) {
                     socket.emit('missed_notifications', {
@@ -310,14 +318,20 @@ export async function initializeSocket(server) {
 
             // Deliver missed notifications for customer
             try {
-                const Notification = (await import('../model/notification/notification.model.js')).default;
-                const missedNotifications = await Notification.find({
-                    userId: userId,
-                    read: false
-                })
-                    .sort({ createdAt: -1 })
-                    .limit(20)
-                    .lean();
+                let missedNotifications = [];
+                if (usePostgresNotificationWrites()) {
+                    const result = await notificationRepository.list('user', userId, { limit: 20, unread: 'true' });
+                    missedNotifications = result.notifications || [];
+                } else {
+                    const Notification = (await import('../model/notification/notification.model.js')).default;
+                    missedNotifications = await Notification.find({
+                        userId: userId,
+                        read: false
+                    })
+                        .sort({ createdAt: -1 })
+                        .limit(20)
+                        .lean();
+                }
 
                 if (missedNotifications.length > 0) {
                     socket.emit('missed_notifications', {
@@ -334,15 +348,69 @@ export async function initializeSocket(server) {
         // Subscribe to order-specific updates
         socket.on('subscribe_order', async (orderId) => {
             if (!orderId) return;
-            const order = await (await import('../model/order/Order.js')).default.findById(orderId)
-                .select('userId riderId vendorId').lean();
-            if (!order) return;
-            const allowedIds = [order.userId, order.riderId, order.vendorId]
-                .filter(Boolean).map((id) => id.toString());
-            if (!allowedIds.includes(socket.userId) && !['admin', 'super-admin'].includes(socket.userRole)) return;
-            // ✅ FIX: Use "order:{id}" colon format to match SOCKET_ROOMS.order()
-            socket.join(`order:${orderId}`);
-            console.log(`📦 Subscribed to order room: order:${orderId}`);
+            try {
+                const isAdmin = ['admin', 'super-admin', 'finance-admin'].includes(socket.userRole);
+                let allowed = isAdmin;
+
+                if (!allowed) {
+                    if (usePostgresOrderStatusWrites()) {
+                        const token = String(orderId);
+                        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(token);
+                        const pgOrder = await prisma.order.findFirst({
+                            where: {
+                                OR: [
+                                    ...(isUuid ? [{ id: token }] : []),
+                                    { legacyMongoId: token },
+                                    { orderCode: token },
+                                ],
+                            },
+                            select: {
+                                id: true,
+                                userId: true,
+                                riderId: true,
+                                user: { select: { legacyMongoId: true } },
+                                rider: { select: { legacyMongoId: true } },
+                                vendorOrders: {
+                                    select: {
+                                        restaurantId: true,
+                                        restaurant: { select: { legacyMongoId: true } },
+                                    },
+                                },
+                            },
+                        });
+                        if (!pgOrder) return;
+                        const allowedIds = new Set(
+                            [
+                                pgOrder.userId,
+                                pgOrder.user?.legacyMongoId,
+                                pgOrder.riderId,
+                                pgOrder.rider?.legacyMongoId,
+                                ...(pgOrder.vendorOrders || []).flatMap((vo) => [vo.restaurantId, vo.restaurant?.legacyMongoId]),
+                            ]
+                                .filter(Boolean)
+                                .map((id) => String(id))
+                        );
+                        allowed =
+                            allowedIds.has(String(socket.userId)) ||
+                            (socket.postgresUserId && allowedIds.has(String(socket.postgresUserId))) ||
+                            (socket.postgresVendorId && allowedIds.has(String(socket.postgresVendorId)));
+                    } else {
+                        const order = await (await import('../model/order/Order.js')).default.findById(orderId)
+                            .select('userId riderId vendorId').lean();
+                        if (!order) return;
+                        const allowedIds = [order.userId, order.riderId, order.vendorId]
+                            .filter(Boolean).map((id) => id.toString());
+                        allowed = allowedIds.includes(socket.userId);
+                    }
+                }
+
+                if (!allowed) return;
+                // ✅ FIX: Use "order:{id}" colon format to match SOCKET_ROOMS.order()
+                socket.join(`order:${orderId}`);
+                console.log(`📦 Subscribed to order room: order:${orderId}`);
+            } catch (err) {
+                console.error('❌ Failed to subscribe to order room:', err.message);
+            }
         });
 
         socket.on('unsubscribe_order', (orderId) => {
@@ -352,24 +420,30 @@ export async function initializeSocket(server) {
         });
 
         // ── Admin room ─────────────────────────────────────────────────────
-        if (socket.userRole === 'admin' || socket.userRole === 'super-admin') {
+        if (socket.userRole === 'admin' || socket.userRole === 'super-admin' || socket.userRole === 'finance-admin') {
             socket.join('admin_room');
             console.log(`🛡️ Admin joined admin_room`);
 
             // Deliver any notifications that arrived while admin was disconnected
             try {
-                const Notification = (await import('../model/notification/notification.model.js')).default;
-                // Fetch unread notifications meant for admins (either broad role-based or specific adminId)
-                const missedNotifications = await Notification.find({
-                    $or: [
-                        { role: 'admin' },
-                        { adminId: socket.userId }
-                    ],
-                    read: false
-                })
-                    .sort({ createdAt: -1 })
-                    .limit(20)
-                    .lean();
+                let missedNotifications = [];
+                if (usePostgresNotificationWrites()) {
+                    const result = await notificationRepository.list('admin', socket.userId, { limit: 20, unread: 'true' });
+                    missedNotifications = result.notifications || [];
+                } else {
+                    const Notification = (await import('../model/notification/notification.model.js')).default;
+                    // Fetch unread notifications meant for admins (either broad role-based or specific adminId)
+                    missedNotifications = await Notification.find({
+                        $or: [
+                            { role: 'admin' },
+                            { adminId: socket.userId }
+                        ],
+                        read: false
+                    })
+                        .sort({ createdAt: -1 })
+                        .limit(20)
+                        .lean();
+                }
 
                 if (missedNotifications.length > 0) {
                     socket.emit('missed_notifications', {

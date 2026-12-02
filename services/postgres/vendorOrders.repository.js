@@ -538,11 +538,13 @@ export const vendorOrdersRepository = {
       where: {
         paymentStatus: "paid",
         orderStatus: "pending",
-        createdAt: { lte: cutoff },
+        // Use updatedAt (updated when paymentStatus transitions to 'paid') rather than createdAt
+        // so customers taking several minutes on Paystack do not shorten the vendor accept window.
+        updatedAt: { lte: cutoff },
         vendorOrders: { some: {}, every: { orderStatus: "pending" } },
       },
-      select: { id: true, userId: true, orderCode: true },
-      orderBy: { createdAt: "asc" },
+      select: { id: true, legacyMongoId: true, userId: true, orderCode: true, total: true },
+      orderBy: { updatedAt: "asc" },
       take: limit,
     });
 
@@ -554,9 +556,21 @@ export const vendorOrdersRepository = {
           source: "postgres_vendor_timeout",
           changedBy: "system:vendor_timeout",
         });
-        results.push({ orderId: order.orderCode, success: !result.error, error: result.error || null });
+        results.push({
+          id: order.id,
+          orderDatabaseId: order.legacyMongoId || order.id,
+          orderId: order.id,
+          orderCode: order.orderCode,
+          userId: order.userId,
+          order: result.order ? { ...result.order, orderId: order.orderCode, moneyUnit: "kobo" } : null,
+          refund: result.refund || null,
+          refundAmount: result.refund?.amount != null ? Number(result.refund.amount) : Number(order.total || 0),
+          vendorOrders: result.vendorOrders || [],
+          success: !result.error,
+          error: result.error || null,
+        });
       } catch (error) {
-        results.push({ orderId: order.orderCode, success: false, error: error.message });
+        results.push({ id: order.id, orderId: order.id, orderCode: order.orderCode, success: false, error: error.message });
       }
     }
     return results;

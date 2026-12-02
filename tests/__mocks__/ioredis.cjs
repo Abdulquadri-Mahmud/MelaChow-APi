@@ -1,6 +1,7 @@
 class RedisMock {
   constructor() {
     this.store = new Map();
+    this.status = "ready";
     this.isOpen = true;
   }
 
@@ -19,11 +20,13 @@ class RedisMock {
   }
 
   async quit() {
+    this.status = "end";
     this.isOpen = false;
     return "OK";
   }
 
   async disconnect() {
+    this.status = "end";
     this.isOpen = false;
   }
 

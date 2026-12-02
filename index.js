@@ -356,7 +356,7 @@ const orderLimiter = rateLimit({
 
 const supportLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 8,
+  max: (req) => (req.path === '/chat' || req.originalUrl?.includes('/api/support/chat') ? 40 : 8),
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: 'Too many support requests, please wait before submitting again.' },
@@ -408,6 +408,7 @@ app.use([
   '/api/user/auth/verify-reset-code',
   '/api/vendor/auth/verify-registration',
   '/api/vendor/auth/verify-otp',
+  '/api/vendor/auth/resend-otp',
   '/api/vendor/auth/verify-reset-code',
   '/api/user/auth/verify-account',
   '/api/vendor/auth/verify-reset',
@@ -434,10 +435,32 @@ app.use('/api/admin/finance/reconciliation/integrity-checks', adminRecoveryLimit
 
 
 // -----------------------------
-// Root Endpoint
+// Root & Health Endpoints
 // -----------------------------
 app.get("/", (req, res) => {
   res.send('Hello World');
+});
+
+app.get("/health", async (_req, res) => {
+  const dbProvider = (process.env.DB_PRIMARY_PROVIDER || "mongo").toLowerCase();
+  let dbOk = false;
+  try {
+    if (dbProvider === "postgres") {
+      await prisma.$queryRaw`SELECT 1`;
+      dbOk = true;
+    } else {
+      dbOk = mongoose.connection.readyState === 1;
+    }
+  } catch {
+    dbOk = false;
+  }
+  const redisOk = redisClient?.status === "ready";
+  res.status(dbOk ? 200 : 503).json({
+    ok: dbOk,
+    db: { provider: dbProvider, connected: dbOk },
+    redis: { connected: redisOk },
+    uptimeSeconds: Math.floor(process.uptime()),
+  });
 });
 
 // -----------------------------
@@ -840,13 +863,18 @@ const startServer = async () => {
 
     // 5. Graceful shutdown
     // Render sends SIGTERM before stopping the instance
-    process.on("SIGTERM", () => {
-      logger.info("SIGTERM received, shutting down gracefully...");
+    const gracefulShutdown = (signal) => {
+      logger.info(`${signal} received, shutting down gracefully...`);
       server.close(async () => {
         try {
           await shutdownPostHog();
         } catch (e) {
           logger.warn({ err: e.message }, "PostHog shutdown error");
+        }
+        try {
+          await prisma.$disconnect();
+        } catch (e) {
+          logger.warn({ err: e.message }, "Prisma disconnect error");
         }
         try {
           await redisClient.quit();
@@ -857,22 +885,10 @@ const startServer = async () => {
         logger.info("Server closed");
         process.exit(0);
       });
-    });
+    };
 
-    process.on("SIGINT", () => {
-      logger.info("SIGINT received‚ shutting down...");
-      server.close(async () => {
-        try {
-          await shutdownPostHog();
-        } catch (e) {
-          logger.warn({ err: e.message }, "PostHog shutdown error");
-        }
-        try {
-          await redisClient.quit();
-        } catch (e) {}
-        process.exit(0);
-      });
-    });
+    process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+    process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
   } catch (error) {
     logger.error({ err: error.message }, "Failed to start server");

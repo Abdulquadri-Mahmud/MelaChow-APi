@@ -6,7 +6,8 @@ import {
     getVendorUnreadCount,
     markVendorAsRead,
     markAllVendorAsRead,
-    deleteVendorNotification
+    deleteVendorNotification,
+    clearAllVendorNotifications
 } from '../../controller/vendor/vendor.notification.controller.js';
 import { registerNativePushToken, removeNativePushToken } from '../../controller/notification/nativePush.controller.js';
 import authVendor from '../../middleware/vendor.middleware.js';
@@ -21,6 +22,7 @@ router.get('/history', authVendor, getVendorNotifications);
 router.get('/unread-count', authVendor, getVendorUnreadCount);
 router.patch('/:id/read', authVendor, markVendorAsRead);
 router.patch('/read-all', authVendor, markAllVendorAsRead);
+router.delete('/clear-all', authVendor, clearAllVendorNotifications);
 router.delete('/:id', authVendor, deleteVendorNotification);
 
 export default router;

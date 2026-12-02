@@ -1,4 +1,4 @@
-import redisClient from '../config/redis.js';
+import redisClient, { isRedisReady } from '../config/redis.js';
 
 const BLOCKLIST_PREFIX = 'blocklist:';
 
@@ -13,7 +13,7 @@ export const blockToken = async (token, expTimestamp) => {
     const now = Math.floor(Date.now() / 1000);
     const ttl = expTimestamp - now;
     if (ttl <= 0) return; // Already expired, no need to block
-    await redisClient.set(`${BLOCKLIST_PREFIX}${token}`, '1', { EX: ttl });
+    await redisClient.set(`${BLOCKLIST_PREFIX}${token}`, '1', 'EX', ttl);
   } catch (err) {
     console.error('❌ Failed to add token to blocklist:', err.message);
     // Non-fatal — log and continue
@@ -27,9 +27,12 @@ export const blockToken = async (token, expTimestamp) => {
  */
 export const isTokenBlocked = async (token) => {
   try {
-    // If Redis is not connected, skip the check
-    if (!redisClient.isOpen) {
-        return false;
+    // If Redis is not connected, skip the check (ioredis exposes status === 'ready')
+    const ready = typeof isRedisReady === 'function'
+      ? isRedisReady()
+      : redisClient.status === 'ready';
+    if (!ready) {
+      return false;
     }
     const result = await redisClient.get(`${BLOCKLIST_PREFIX}${token}`);
     return result !== null;

@@ -164,6 +164,14 @@ export const authenticateVendorIdentity = async ({ email, password }) => {
   return { vendor: updated };
 };
 
+export const resendVendorRegistrationOtpIdentity = async ({ email, otp, otpExpires }) => {
+  const vendor = await findVendorByEmail(email);
+  if (!vendor) return { error: "not_found" };
+  if (vendor.verified && vendor.password) return { error: "already_verified" };
+  const updated = await prisma.vendor.update({ where: { id: vendor.id }, data: { otp, otpExpires }, include: includeLocation });
+  return { vendor: updated };
+};
+
 export const startVendorPasswordResetIdentity = async ({ email, otp, otpExpires }) => {
   const vendor = await findVendorByEmail(email);
   if (!vendor || !vendor.verified) return { error: "not_found" };

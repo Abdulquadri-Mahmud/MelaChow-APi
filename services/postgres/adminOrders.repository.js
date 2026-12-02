@@ -1340,6 +1340,7 @@ export const adminOrdersRepository = {
           const cleanExtRef = String(externalRefundReference || "").trim();
           const adminWallet = await tx.wallet.findFirst({ where: { ownerModel: "Admin" }, orderBy: { createdAt: "asc" } });
           let credited = false;
+          let externalAdminDebited = false;
 
           if (isExternalBankRefund) {
             // Customer is refunded directly via external bank transfer — NEVER credit their MelaChow wallet.
@@ -1363,6 +1364,7 @@ export const adminOrdersRepository = {
                     metadata: { source: "postgres_admin_cancel_external_refund", adminId: adminLegacyId, externalRefundReference: cleanExtRef || null },
                   },
                 });
+                externalAdminDebited = true;
               }
             }
             credited = true;
@@ -1381,6 +1383,7 @@ export const adminOrdersRepository = {
             }
           }
 
+          const ledgerReconciled = isExternalBankRefund ? (refundAmount <= 0 || externalAdminDebited) : credited;
           const refund = await tx.refund.create({
             data: {
               orderId: freshOrder.id,
@@ -1394,16 +1397,19 @@ export const adminOrdersRepository = {
               refundChannel: isExternalBankRefund ? "external_bank" : "wallet",
               walletAmountKobo: isExternalBankRefund ? 0n : BigInt(refundAmount),
               externalAmountKobo: isExternalBankRefund ? BigInt(refundAmount) : 0n,
-              reconciliationStatus: credited ? "reconciled" : "requires_review",
-              reconciledAt: credited ? new Date() : null,
+              reconciliationStatus: ledgerReconciled ? "reconciled" : "requires_review",
+              reconciledAt: ledgerReconciled ? new Date() : null,
               completedAt: credited ? new Date() : null,
               metadata: {
                 originalTotal: refundAmount,
                 commissionRetained: 0,
                 orderStatusAtCancellation: previousStatus,
                 walletCreditSucceeded: !isExternalBankRefund && credited,
+                adminWalletDebited: isExternalBankRefund ? externalAdminDebited : credited,
                 notes: isExternalBankRefund
-                  ? `Refunded externally via bank transfer${cleanExtRef ? ` (Ref: ${cleanExtRef})` : ""} — customer wallet not credited`
+                  ? (externalAdminDebited
+                    ? `Refunded externally via bank transfer${cleanExtRef ? ` (Ref: ${cleanExtRef})` : ""} — customer wallet not credited`
+                    : `Refunded externally via bank transfer${cleanExtRef ? ` (Ref: ${cleanExtRef})` : ""} — admin wallet insufficient; ledger adjustment required`)
                   : credited
                   ? "Full refund credited to customer wallet"
                   : "Admin wallet missing or insufficient; manual wallet credit required",
