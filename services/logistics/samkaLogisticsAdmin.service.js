@@ -71,7 +71,57 @@ const normalizeCommissionValue = (mode, rawValue) => {
   return value;
 };
 
+const sendPublic = async (method, path, body) => {
+  const baseUrl = String(process.env.SAMKA_LOGISTICS_BASE_URL || "").replace(/\/$/, "");
+  if (!baseUrl) throw new Error("Samka Logistics base URL is not configured");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), Number(process.env.SAMKA_LOGISTICS_TIMEOUT_MS || 10000));
+  try {
+    const response = await fetch(`${baseUrl}${path}`, {
+      method,
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const text = await response.text();
+    let payload = null;
+    try { payload = text ? JSON.parse(text) : null; } catch { payload = text || null; }
+    if (!response.ok) {
+      const upstreamMessage =
+        (payload && typeof payload === "object" && (payload.message || payload.error || payload.title)) || null;
+      const error = new Error(
+        upstreamMessage
+          ? `Samka Logistics request failed (${response.status}): ${upstreamMessage}`
+          : `Samka Logistics request failed with status ${response.status}`
+      );
+      error.status = response.status;
+      error.responseBody = payload;
+      throw error;
+    }
+    return payload;
+  } finally { clearTimeout(timeout); }
+};
+
 export const samkaLogisticsAdmin = {
+  getBanks: () => sendPublic("GET", "/api/rider-auth/banks"),
+  resolveBankAccount: ({ accountNumber, bankCode } = {}) => {
+    const cleanAccount = String(accountNumber || "").trim();
+    const cleanBankCode = String(bankCode || "").trim();
+    if (!/^[0-9]{10}$/.test(cleanAccount)) {
+      const error = new Error("Account number must be exactly 10 digits");
+      error.status = 400;
+      throw error;
+    }
+    if (!cleanBankCode) {
+      const error = new Error("Bank code is required");
+      error.status = 400;
+      throw error;
+    }
+    return sendPublic("POST", "/api/rider-auth/bank-account/resolve", {
+      accountNumber: cleanAccount,
+      bankCode: cleanBankCode,
+    });
+  },
   listRiders: (adminId, params) => send("GET", `/api/source-admin/riders?${query(params)}`, adminId),
   createRider: (adminId, payload = {}) => {
     const rider = payload?.rider && typeof payload.rider === "object" ? payload.rider : null;

@@ -1,9 +1,29 @@
 import express from "express";
+import multer from "multer";
 import { adminAuth, financeAdminOnly } from "../../middleware/adminAuth.js";
 import * as controller from "../../controller/Admin/samkaLogisticsAdmin.controller.js";
 
+const ALLOWED_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "application/pdf",
+]);
+
+const fleetDocUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED_MIME_TYPES.has(file.mimetype)) return cb(null, true);
+    return cb(new Error("Only JPEG, PNG, WebP, or PDF files are allowed."));
+  },
+});
+
 const router = express.Router();
 router.use(adminAuth);
+router.get("/banks", controller.getBanks);
+router.post("/bank-account/resolve", controller.resolveBankAccount);
+router.post("/upload-document", fleetDocUpload.single("file"), controller.uploadFleetDocument);
 router.get("/riders", controller.listRiders);
 router.post("/riders", controller.createRider);
 router.get("/fleet-revenue", financeAdminOnly, controller.getFleetRevenue);

@@ -1,3 +1,4 @@
+import cloudinary from "../../config/cloudinary.js";
 import { samkaLogisticsAdmin } from "../../services/logistics/samkaLogisticsAdmin.service.js";
 import { syncAllVendorsToSamka } from "../../services/logistics/samkaBusinessSync.service.js";
 
@@ -30,6 +31,39 @@ const respond = (handler) => async (req, res) => {
   }
 };
 
+export const getBanks = respond(() => samkaLogisticsAdmin.getBanks());
+export const resolveBankAccount = respond((req) => samkaLogisticsAdmin.resolveBankAccount(req.body));
+export const uploadFleetDocument = async (req, res) => {
+  try {
+    if (!req.file || !req.file.buffer) {
+      return res.status(400).json({ success: false, message: "Please attach an image (JPEG, PNG, WebP) or PDF file." });
+    }
+    const result = await new Promise((resolve, reject) => {
+      const stream = cloudinary.uploader.upload_stream(
+        {
+          folder: "melachow/fleet/rider-documents",
+          resource_type: "auto",
+        },
+        (error, uploaded) => {
+          if (error) return reject(error);
+          return resolve(uploaded);
+        }
+      );
+      stream.end(req.file.buffer);
+    });
+    return res.status(200).json({
+      success: true,
+      data: {
+        url: result.secure_url,
+        publicId: result.public_id,
+        format: result.format,
+        bytes: result.bytes,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message || "Document upload failed." });
+  }
+};
 export const listRiders = respond((req) => samkaLogisticsAdmin.listRiders(adminId(req), req.query));
 export const createRider = respond((req) => samkaLogisticsAdmin.createRider(sourceAdminId(req), req.body));
 export const getFleetRevenue = respond((req) => samkaLogisticsAdmin.getFleetRevenue(adminId(req), req.query));
