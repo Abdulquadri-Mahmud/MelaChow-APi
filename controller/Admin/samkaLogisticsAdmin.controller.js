@@ -1,6 +1,7 @@
 import cloudinary from "../../config/cloudinary.js";
 import { samkaLogisticsAdmin } from "../../services/logistics/samkaLogisticsAdmin.service.js";
 import { syncAllVendorsToSamka } from "../../services/logistics/samkaBusinessSync.service.js";
+import { backfillSamkaFleetSettlements } from "../../services/logistics/samkaLogistics.service.js";
 
 const adminId = (req) => req.postgresAdminId || req.admin?.id || req.admin?._id;
 const sourceAdminId = (req) => {
@@ -86,6 +87,7 @@ export const syncBusinesses = respond((req) => {
   sourceAdminId(req);
   return syncAllVendorsToSamka();
 });
+export const backfillSettlements = respond(() => backfillSamkaFleetSettlements());
 export const getRider = respond((req) => samkaLogisticsAdmin.getRider(adminId(req), req.params.riderId));
 export const getRiderDeliveries = respond((req) => samkaLogisticsAdmin.getRiderDeliveries(adminId(req), req.params.riderId, req.query));
 export const getRiderWallet = respond((req) => samkaLogisticsAdmin.getRiderWallet(adminId(req), req.params.riderId));

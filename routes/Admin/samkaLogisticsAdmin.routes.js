@@ -43,6 +43,7 @@ router.post(
 router.get("/riders", controller.listRiders);
 router.post("/riders", controller.createRider);
 router.get("/fleet-revenue", financeAdminOnly, controller.getFleetRevenue);
+router.post("/backfill-settlements", financeAdminOnly, controller.backfillSettlements);
 router.post("/businesses/sync", controller.syncBusinesses);
 router.get("/riders/:riderId", controller.getRider);
 router.get("/riders/:riderId/deliveries", controller.getRiderDeliveries);

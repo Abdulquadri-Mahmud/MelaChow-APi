@@ -736,6 +736,144 @@ registerSamkaCallHooks({
   refreshDeliveryRider: refreshSamkaDeliveryRider,
 });
 
+export async function backfillSamkaFleetSettlements() {
+  const platformConfig = await loadSafePlatformConfig();
+  const adminWallet = await prisma.wallet.findFirst({
+    where: { ownerModel: "Admin" },
+    orderBy: { createdAt: "asc" },
+  });
+  if (!adminWallet) throw new Error("Admin wallet not found");
+
+  const deliveries = await prisma.logisticsDelivery.findMany({
+    where: { externalStatus: 8 },
+    include: {
+      vendorOrder: {
+        include: {
+          userOrder: {
+            include: {
+              vendorDeliveryFees: true,
+              walletTransactions: {
+                where: { transactionType: "delivery_spread" },
+                select: { id: true },
+              },
+            },
+          },
+        },
+      },
+    },
+    orderBy: { createdAt: "asc" },
+  });
+
+  let backfilled = 0;
+  let skipped = 0;
+  const details = [];
+
+  for (const delivery of deliveries) {
+    const vendorOrder = delivery.vendorOrder;
+    const order = vendorOrder?.userOrder;
+    if (!order || (order.walletTransactions || []).length > 0) {
+      skipped += 1;
+      continue;
+    }
+
+    let samkaJob = null;
+    try {
+      samkaJob = await request(`/api/source-deliveries/${delivery.externalDeliveryId}?source=${SOURCE_MELACHOW}`);
+    } catch {
+      // Non-fatal fallback
+    }
+
+    const grossFeeKobo = resolveGrossDeliveryFeeKobo(vendorOrder, order);
+    const feeSplit = calculateSamkaNetFeeSplit(grossFeeKobo, platformConfig || {});
+    const rawFleetCommissionNaira = Number(samkaJob?.fleetCommission ?? 0);
+    const fleetUsageShareKobo =
+      Number.isFinite(rawFleetCommissionNaira) && rawFleetCommissionNaira > 0
+        ? Math.min(feeSplit.riderFeeKobo, Math.round(rawFleetCommissionNaira * 100))
+        : 0;
+    const rawEstimatedEarningNaira = samkaJob?.estimatedEarning;
+    const riderEarningKobo =
+      rawEstimatedEarningNaira !== undefined &&
+      rawEstimatedEarningNaira !== null &&
+      Number.isFinite(Number(rawEstimatedEarningNaira))
+        ? Math.max(0, Math.round(Number(rawEstimatedEarningNaira) * 100))
+        : Math.max(0, feeSplit.riderFeeKobo - fleetUsageShareKobo);
+    const totalPlatformDeliveryRevenueKobo = feeSplit.melachowCommissionKobo + fleetUsageShareKobo;
+    const ownershipType = fleetUsageShareKobo > 0 ? "platform" : "independent";
+    const resolvedRider = samkaJob?.rider || delivery.assignedRider || order.riderAssignment?.rider || null;
+
+    await prisma.$transaction(async (tx) => {
+      const existing = await tx.walletTransaction.findFirst({
+        where: { orderId: order.id, transactionType: "delivery_spread" },
+        select: { id: true },
+      });
+      if (existing) return;
+
+      if (totalPlatformDeliveryRevenueKobo > 0) {
+        await tx.walletTransaction.create({
+          data: {
+            walletId: adminWallet.id,
+            type: "credit",
+            amount: 0,
+            reportingAmount: totalPlatformDeliveryRevenueKobo,
+            date: delivery.lastSyncedAt || order.updatedAt || order.createdAt,
+            description: `Delivery spread (Samka ${ownershipType === "platform" ? "Fleet" : "Independent"}): ₦${(feeSplit.melachowCommissionKobo / 100).toFixed(0)} commission${fleetUsageShareKobo > 0 ? ` + ₦${(fleetUsageShareKobo / 100).toFixed(0)} fleet usage` : ""} | Rider payout ₦${(riderEarningKobo / 100).toFixed(0)}`,
+            transactionType: "delivery_spread",
+            orderId: order.id,
+            metadata: {
+              logisticsProvider: "samka",
+              externalDeliveryId: delivery.externalDeliveryId,
+              ownershipType,
+              grossDeliveryFeeKobo: feeSplit.grossFeeKobo,
+              samkaFundedRiderFeeKobo: feeSplit.riderFeeKobo,
+              riderPayoutKobo: riderEarningKobo,
+              riderCommissionKobo: feeSplit.melachowCommissionKobo,
+              fleetUsageShareKobo,
+              backfilled: true,
+            },
+          },
+        });
+      }
+
+      const existingAssignment =
+        order.riderAssignment && typeof order.riderAssignment === "object" ? order.riderAssignment : {};
+      await tx.order.update({
+        where: { id: order.id },
+        data: {
+          riderEarnings: riderEarningKobo,
+          riderAssignment: {
+            ...existingAssignment,
+            ...(resolvedRider ? { rider: resolvedRider } : {}),
+            settlement: {
+              ...(existingAssignment.settlement || {}),
+              settledAt: existingAssignment.settlement?.settledAt || (delivery.lastSyncedAt || new Date()).toISOString(),
+              grossFeeKobo: feeSplit.grossFeeKobo,
+              melachowCommissionKobo: feeSplit.melachowCommissionKobo,
+              fleetUsageShareKobo,
+              totalPlatformDeliveryRevenueKobo,
+              riderFeeKobo: feeSplit.riderFeeKobo,
+              riderEarningKobo,
+              ownershipType,
+              commissionPct: feeSplit.commissionPct,
+              logisticsCreditsRiderWallet: true,
+            },
+          },
+        },
+      });
+    });
+
+    backfilled += 1;
+    details.push({
+      orderCode: order.orderCode,
+      fleetUsageShareNaira: fleetUsageShareKobo / 100,
+      riderCommissionNaira: feeSplit.melachowCommissionKobo / 100,
+      riderPayoutNaira: riderEarningKobo / 100,
+      ownershipType,
+    });
+  }
+
+  return { scanned: deliveries.length, backfilled, skipped, details };
+}
+
 export async function processSamkaCallback({ eventType, externalDeliveryId, sourceOrderId, data = {}, payload = {} }) {
   const normalizedExternalId = String(externalDeliveryId || "").trim();
   const normalizedSourceId = String(sourceOrderId || "").trim();
