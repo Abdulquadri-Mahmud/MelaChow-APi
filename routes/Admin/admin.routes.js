@@ -8,7 +8,9 @@ import {
     resetPassword,
     logoutAdmin,
     getRecentActivities,
-    getMe
+    getMe,
+    updateAdminStatus,
+    updateAdminRole
 } from "../../controller/Admin/admin.controller.js";
 import { adminAuth, financeAdminOnly, superAdminOnly } from '../../middleware/adminAuth.js';
 import { getOperationalVelocity } from "../../controller/Admin/dashboard.controller.js";
@@ -82,7 +84,9 @@ router.post("/logout", retiredAdminAuth);
 
 // Admin management
 router.get("/me", adminAuth, getMe);
-router.get("/get-all", adminAuth, getAllAdmins);
+router.get("/get-all", superAdminOnly, getAllAdmins);
+router.patch("/status/:id", superAdminOnly, updateAdminStatus);
+router.patch("/role/:id", superAdminOnly, updateAdminRole);
 router.delete('/delete/:id', superAdminOnly, deleteAdmin);
 router.get("/activities", adminAuth, getRecentActivities);
 

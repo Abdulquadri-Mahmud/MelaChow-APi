@@ -36,6 +36,15 @@ export const registerAdmin = async (req, res) => {
   try {
     const { name, email, password, role } = req.body;
 
+    if (!name || String(name).trim().length < 2) {
+      return res.status(400).json({ success: false, message: "Admin name is required (at least 2 characters)." });
+    }
+    if (!email || !String(email).includes("@")) {
+      return res.status(400).json({ success: false, message: "A valid email address is required." });
+    }
+    if (!password || String(password).length < 8) {
+      return res.status(400).json({ success: false, message: "Password must be at least 8 characters." });
+    }
     if (!role || !["admin", "super-admin", "finance-admin"].includes(role)) {
       return res.status(400).json({
         success: false,
@@ -195,10 +204,86 @@ export const getAllAdmins = async (req, res) => {
 // =============================
 // DELETE ADMIN (SUPER ADMIN USE)
 // =============================
+const ADMIN_GUARD_MESSAGES = {
+  not_found: { status: 404, message: "Admin not found" },
+  self_delete: { status: 400, message: "You cannot delete your own admin account." },
+  self_deactivate: { status: 400, message: "You cannot deactivate your own admin account." },
+  self_demote: { status: 400, message: "You cannot demote your own super-admin role." },
+  last_super_admin: { status: 400, message: "Cannot remove or demote the last active Super Admin." },
+};
+
+export const updateAdminStatus = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { isActive } = req.body;
+    if (typeof isActive !== "boolean") {
+      return res.status(400).json({ success: false, message: "isActive boolean is required." });
+    }
+    if (usePostgresAdminWrites()) {
+      const result = await adminAccountRepository.updateStatus(id, isActive, req.admin?._id);
+      if (result.error) {
+        const mapped = ADMIN_GUARD_MESSAGES[result.error] || { status: 400, message: result.error };
+        return res.status(mapped.status).json({ success: false, message: mapped.message });
+      }
+      return res.status(200).json({
+        success: true,
+        message: isActive ? "Admin activated successfully" : "Admin deactivated successfully",
+        admin: result.admin,
+      });
+    }
+    const target = await Admin.findById(id);
+    if (!target) return res.status(404).json({ success: false, message: "Admin not found" });
+    if (!isActive && String(target._id) === String(req.admin?._id)) {
+      return res.status(400).json({ success: false, message: ADMIN_GUARD_MESSAGES.self_deactivate.message });
+    }
+    target.isActive = isActive;
+    await target.save();
+    return res.status(200).json({
+      success: true,
+      message: isActive ? "Admin activated successfully" : "Admin deactivated successfully",
+      admin: target.getPublicProfile(),
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: "Failed to update admin status", error: err.message });
+  }
+};
+
+export const updateAdminRole = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { role } = req.body;
+    if (!["admin", "super-admin", "finance-admin"].includes(role)) {
+      return res.status(400).json({ success: false, message: "Allowed roles: admin, super-admin, finance-admin." });
+    }
+    if (usePostgresAdminWrites()) {
+      const result = await adminAccountRepository.updateRole(id, role, req.admin?._id);
+      if (result.error) {
+        const mapped = ADMIN_GUARD_MESSAGES[result.error] || { status: 400, message: result.error };
+        return res.status(mapped.status).json({ success: false, message: mapped.message });
+      }
+      return res.status(200).json({ success: true, message: "Admin role updated successfully", admin: result.admin });
+    }
+    const target = await Admin.findById(id);
+    if (!target) return res.status(404).json({ success: false, message: "Admin not found" });
+    target.role = role;
+    await target.save();
+    return res.status(200).json({ success: true, message: "Admin role updated successfully", admin: target.getPublicProfile() });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: "Failed to update admin role", error: err.message });
+  }
+};
+
 export const deleteAdmin = async (req, res) => {
   try {
     const { id } = req.params;
-    if(usePostgresAdminWrites()){const deleted=await adminAccountRepository.remove(id,req.admin?._id);if(!deleted)return res.status(404).json({success:false,message:"Admin not found"});return res.status(200).json({success:true,message:"Admin deleted successfully"});}
+    if (usePostgresAdminWrites()) {
+      const result = await adminAccountRepository.remove(id, req.admin?._id);
+      if (result?.error) {
+        const mapped = ADMIN_GUARD_MESSAGES[result.error] || { status: 400, message: result.error };
+        return res.status(mapped.status).json({ success: false, message: mapped.message });
+      }
+      return res.status(200).json({ success: true, message: "Admin deleted successfully" });
+    }
     const adminToDelete = await Admin.findById(id);
     await Admin.findByIdAndDelete(id);
 
