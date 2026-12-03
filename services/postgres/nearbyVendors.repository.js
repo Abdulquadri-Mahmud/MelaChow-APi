@@ -35,24 +35,70 @@ export const nearbyVendorsRepository = {
     const targetState = state || address?.stateName || address?.stateText;
     const addressHasCoordinates = savedHasCoords || queryHasCoords;
     if (!addressHasCoordinates && (!targetCity || !targetState)) return [];
-    const locationWhere = addressHasCoordinates
-      ? {}
-      : {
-          city: { is: { name: { equals: String(targetCity).trim(), mode: "insensitive" }, isActive: true } },
-          state: { is: { OR: stateNames(targetState).map((name) => ({ name: { equals: name, mode: "insensitive" } })), isActive: true } },
-        };
-    const vendors = await prisma.vendor.findMany({
-      where: {
-        verified: true, isApproved: true, isLive: true, active: true,
-        suspended: false, deletedAt: null,
-        ...locationWhere,
+
+    const baseVendorWhere = {
+      verified: true,
+      isApproved: true,
+      isLive: true,
+      active: true,
+      suspended: false,
+      deletedAt: null,
+    };
+    const vendorInclude = {
+      city: true,
+      state: true,
+      vendorDeliveryPromos: {
+        where: {
+          isActive: true,
+          OR: [{ startsAt: null }, { startsAt: { lte: now } }],
+          AND: [{ OR: [{ endsAt: null }, { endsAt: { gte: now } }] }],
+        },
+        orderBy: { createdAt: "desc" },
       },
-      include: {
-        city: true, state: true,
-        vendorDeliveryPromos: { where: { isActive: true, OR: [{ startsAt: null }, { startsAt: { lte: now } }], AND: [{ OR: [{ endsAt: null }, { endsAt: { gte: now } }] }] }, orderBy: { createdAt: "desc" } },
-      },
-      orderBy: [{ rating: "desc" }, { createdAt: "desc" }],
-    });
+    };
+
+    let vendors = [];
+    if (addressHasCoordinates) {
+      vendors = await prisma.vendor.findMany({
+        where: baseVendorWhere,
+        include: vendorInclude,
+        orderBy: [{ rating: "desc" }, { createdAt: "desc" }],
+      });
+    } else {
+      const trimmedCity = String(targetCity).trim();
+      const normalizedStates = stateNames(targetState);
+      const stateOr = normalizedStates.flatMap((name) => [
+        { state: { is: { name: { equals: name, mode: "insensitive" }, isActive: true } } },
+        { requestedState: { equals: name, mode: "insensitive" } },
+      ]);
+      const cityOr = [
+        { city: { is: { name: { equals: trimmedCity, mode: "insensitive" }, isActive: true } } },
+        { city: { is: { name: { contains: trimmedCity, mode: "insensitive" }, isActive: true } } },
+        { requestedCity: { contains: trimmedCity, mode: "insensitive" } },
+        { address: { path: ["city"], string_contains: trimmedCity } },
+      ];
+
+      vendors = await prisma.vendor.findMany({
+        where: {
+          ...baseVendorWhere,
+          AND: [{ OR: cityOr }, { OR: stateOr }],
+        },
+        include: vendorInclude,
+        orderBy: [{ rating: "desc" }, { createdAt: "desc" }],
+      });
+
+      // Fallback to same-state live vendors if the guest's suburb/LGA string had no exact city match
+      if (vendors.length === 0 && stateOr.length > 0) {
+        vendors = await prisma.vendor.findMany({
+          where: {
+            ...baseVendorWhere,
+            OR: stateOr,
+          },
+          include: vendorInclude,
+          orderBy: [{ rating: "desc" }, { createdAt: "desc" }],
+        });
+      }
+    }
     const globalConfig = await getGlobalDeliveryConfig();
     const postgisDistances = savedHasCoords && savedAddress?.id
       ? await getPostgisDistancesFromAddress({ addressId: savedAddress.id, vendorIds: vendors.map((vendor) => vendor.id) })
