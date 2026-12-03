@@ -74,6 +74,7 @@ import { RIDER_SWEEP_CRON, VENDOR_SWEEP_CRON } from "./config/payouts.js";
 import { releaseExpiredOptionStockReservations, releaseExpiredPortionStockReservations } from "./services/optionStock.service.js";
 import { cancelStalePostgresOrders } from "./jobs/postgresOrderTimeout.job.js";
 import { shutdownPostHog } from "./services/analytics/posthog.service.js";
+import { runKitchenShiftAutoScheduler } from "./services/kitchenShiftScheduler.service.js";
 
 // Environment loaded via ./config/env.js import above
 
@@ -836,6 +837,24 @@ const startServer = async () => {
       );
       processSamkaLogistics().catch((err) => logger.error({ err: err.message }, "Initial Samka logistics synchronization failed"));
       console.log("Samka logistics synchronization registered (every minute)");
+    }
+
+    if (dbProvider === "postgres") {
+      cron.schedule(
+        "*/2 * * * *",
+        async () => {
+          try {
+            const applied = await runKitchenShiftAutoScheduler();
+            if (applied > 0) {
+              logger.info({ applied }, "Auto-switched vendor kitchen shifts on schedule");
+            }
+          } catch (err) {
+            logger.warn({ err: err.message }, "Kitchen shift auto-scheduler sweep failed");
+          }
+        },
+        { timezone: "Africa/Lagos" }
+      );
+      console.log("Kitchen shift auto-scheduler registered (every 2 minutes, Africa/Lagos)");
     }
 
     if (dbProvider === "mongo") {

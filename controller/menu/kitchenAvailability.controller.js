@@ -1,4 +1,8 @@
 import prisma from "../../config/prisma.js";
+import {
+  normalizeShiftTime,
+  syncVendorScheduledShiftNow,
+} from "../../services/kitchenShiftScheduler.service.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -65,6 +69,7 @@ export const bulkUpdateMenuAvailability = async (req, res) => {
       is_available,
       enableItemIds,
       disableOthers,
+      shiftId,
     } = req.body || {};
 
     // Mode 3: Apply Kitchen Shift (turn ON checked items, optionally turn OFF everything else)
@@ -104,11 +109,37 @@ export const bulkUpdateMenuAvailability = async (req, res) => {
         ? (targetUuids.length > 0 ? results[1]?.count : results[0]?.count) || 0
         : 0;
 
+      if (shiftId) {
+        try {
+          const existing = await prisma.vendor.findUnique({
+            where: { id: vendorUuid },
+            select: { metadata: true },
+          });
+          const prevMeta =
+            existing?.metadata && typeof existing.metadata === "object" && !Array.isArray(existing.metadata)
+              ? existing.metadata
+              : {};
+          await prisma.vendor.update({
+            where: { id: vendorUuid },
+            data: {
+              metadata: {
+                ...prevMeta,
+                activeKitchenShiftId: String(shiftId),
+                activeKitchenShiftUpdatedAt: new Date().toISOString(),
+              },
+            },
+          });
+        } catch (metaErr) {
+          console.warn("[KitchenAvailability] Failed to record activeKitchenShiftId:", metaErr?.message);
+        }
+      }
+
       return res.json({
         success: true,
         message: `Kitchen shift applied: ${enabledCount} dish(es) ON${disableOthers ? `, ${disabledCount} OFF` : ""}.`,
         enabledCount,
         disabledCount,
+        activeShiftId: shiftId ? String(shiftId) : null,
       });
     }
 
@@ -207,6 +238,7 @@ export const getKitchenShifts = async (req, res) => {
     return res.json({
       success: true,
       shifts,
+      activeShiftId: meta.activeKitchenShiftId || null,
     });
   } catch (error) {
     console.error("[KitchenAvailability] getKitchenShifts error:", error);
@@ -220,7 +252,9 @@ export const getKitchenShifts = async (req, res) => {
 
 /**
  * PUT /v1/menu/:vendorId/kitchen-shifts
- * Saves Kitchen Shift presets into vendor.metadata.kitchenShifts
+ * Saves Kitchen Shift presets (with optional startTime/endTime + autoSchedule)
+ * into vendor.metadata.kitchenShifts and immediately applies any auto-scheduled
+ * shift whose window covers the current Lagos time.
  */
 export const saveKitchenShifts = async (req, res) => {
   try {
@@ -250,7 +284,10 @@ export const saveKitchenShifts = async (req, res) => {
               .filter(Boolean)
           ),
         ];
-        return { id, name, icon, itemIds };
+        const startTime = normalizeShiftTime(s?.startTime);
+        const endTime = normalizeShiftTime(s?.endTime);
+        const autoSchedule = Boolean(s?.autoSchedule && startTime && endTime);
+        return { id, name, icon, itemIds, startTime, endTime, autoSchedule };
       })
       .filter(Boolean);
 
@@ -274,10 +311,23 @@ export const saveKitchenShifts = async (req, res) => {
       },
     });
 
+    // If any saved shift is set to Auto-Switch and covers the current Lagos time,
+    // apply it immediately so the Customer App reflects it right away.
+    let autoApplied = null;
+    try {
+      autoApplied = await syncVendorScheduledShiftNow(vendorUuid, { force: true });
+    } catch (syncErr) {
+      console.warn("[KitchenAvailability] Immediate shift sync failed:", syncErr?.message);
+    }
+
     return res.json({
       success: true,
-      message: "Kitchen shifts saved",
+      message: autoApplied
+        ? `Kitchen shifts saved and "${autoApplied.shift.name}" is now live (${autoApplied.enabledCount} ON, ${autoApplied.disabledCount} OFF).`
+        : "Kitchen shifts saved",
       shifts: sanitized,
+      activeShiftId: autoApplied?.shift?.id || prevMeta.activeKitchenShiftId || null,
+      autoAppliedShiftName: autoApplied?.shift?.name || null,
     });
   } catch (error) {
     console.error("[KitchenAvailability] saveKitchenShifts error:", error);
