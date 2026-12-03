@@ -358,11 +358,50 @@ export const vendorOrdersRepository = {
   async listCustomerOrders(userToken) {
     const userId = await resolveId(prisma.user, userToken);
     if (!userId) return [];
-    return (await prisma.order.findMany({
-      where: { userId },
-      include: customerOrderInclude,
-      orderBy: { createdAt: "desc" },
-    })).map(customerOrderShape);
+    const [orders, userReviews] = await Promise.all([
+      prisma.order.findMany({
+        where: { userId },
+        include: customerOrderInclude,
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.review.findMany({
+        where: { userId },
+        select: { vendorId: true, foodId: true, createdAt: true },
+      }),
+    ]);
+
+    return orders.map((order) => {
+      const shaped = customerOrderShape(order);
+      const orderCreatedMs = new Date(order.createdAt || 0).getTime();
+      const orderVendorIds = new Set(
+        [
+          ...(order.vendorOrders || []).map((vo) => vo.restaurantId),
+          ...(order.items || []).map((item) => item.restaurantId),
+        ]
+          .filter(Boolean)
+          .map(String)
+      );
+      const orderFoodIds = new Set(
+        (order.items || [])
+          .map((item) => item.foodId)
+          .filter(Boolean)
+          .map(String)
+      );
+
+      const isReviewed = userReviews.some((rev) => {
+        const revMs = new Date(rev.createdAt || 0).getTime();
+        if (orderCreatedMs > 0 && revMs < orderCreatedMs) return false;
+        if (rev.foodId && orderFoodIds.has(String(rev.foodId))) return true;
+        if (rev.vendorId && orderVendorIds.has(String(rev.vendorId))) return true;
+        return false;
+      });
+
+      return {
+        ...shaped,
+        isReviewed,
+        hasReview: isReviewed,
+      };
+    });
   },
 
   async getCustomerOrder(orderToken, userToken) {
