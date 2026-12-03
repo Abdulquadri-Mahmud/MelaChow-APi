@@ -600,33 +600,44 @@ app.use((err, req, res, next) => {
 // process. Vercel serverless export removed Ã¢â‚¬â€
 // incompatible with persistent WebSocket connections.
 // Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
+const withStartupTimeout = (promise, ms, label) => {
+  let timer;
+  return Promise.race([
+    promise.finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    }),
+  ]);
+};
+
 const startServer = async () => {
   try {
     // Connect only to the selected primary database. This prevents local
     // PostgreSQL testing from reading or mutating the production MongoDB.
     const dbProvider = (process.env.DB_PRIMARY_PROVIDER || "mongo").toLowerCase();
+    console.log(`[BOOT] startServer() dbProvider=${dbProvider} PORT=${process.env.PORT || 5000}`);
     if (dbProvider === "postgres") {
       // Fail any legacy migration mirror call immediately instead of buffering
       // it for an absent MongoDB connection.
       mongoose.set("bufferCommands", false);
       if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");
-      await prisma.$queryRaw`SELECT 1`;
-      await assertSamkaSchemaReady();
+      await withStartupTimeout(prisma.$queryRaw`SELECT 1`, 15000, "PostgreSQL health query");
+      await withStartupTimeout(assertSamkaSchemaReady(), 15000, "Samka schema verification");
       try {
         const { ensureReferralSchemaReady } = await import("./services/referral.service.js");
-        await ensureReferralSchemaReady();
+        await withStartupTimeout(ensureReferralSchemaReady(), 10000, "Referral schema ensure");
       } catch (refSchemaErr) {
         logger.warn({ err: refSchemaErr.message }, "Referral schema startup ensure failed (will retry lazily)");
       }
       try {
         const { ensurePaymentIntegritySchemaReady } = await import("./services/postgres/paymentIntegritySchema.js");
-        await ensurePaymentIntegritySchemaReady();
+        await withStartupTimeout(ensurePaymentIntegritySchemaReady(), 10000, "Payment integrity schema ensure");
       } catch (paySchemaErr) {
         logger.warn({ err: paySchemaErr.message }, "Payment integrity schema startup ensure failed (will retry lazily)");
       }
       try {
         const { ensureTreasuryAndPromoSchemaReady } = await import("./services/postgres/treasuryAndPromoSchema.js");
-        await ensureTreasuryAndPromoSchemaReady();
+        await withStartupTimeout(ensureTreasuryAndPromoSchemaReady(), 10000, "Treasury & promo schema ensure");
       } catch (treasurySchemaErr) {
         logger.warn({ err: treasurySchemaErr.message }, "Treasury & promo budget schema startup ensure failed (will retry lazily)");
       }
@@ -635,7 +646,7 @@ const startServer = async () => {
       await connectDB();
     }
 
-    const PORT = process.env.PORT || 5000;
+    const PORT = Number(process.env.PORT || 5000);
 
     // 2. Run category seeder
     // Wrapped so a seed failure never blocks startup
@@ -669,8 +680,9 @@ const startServer = async () => {
     const io     = await initializeSocket(server);
     app.set("io", io);
 
-    // 4. Start listening
-    server.listen(PORT, () => {
+    // 4. Start listening (bind explicitly to 0.0.0.0 for Render port scanner)
+    server.listen(PORT, "0.0.0.0", () => {
+      console.log(`[BOOT] HTTP server listening on 0.0.0.0:${PORT}`);
       logger.info({ port: PORT, env: process.env.NODE_ENV || "development" }, 'Server running');
       logger.info('Socket.IO ready for connections');
     });
