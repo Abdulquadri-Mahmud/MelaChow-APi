@@ -213,9 +213,108 @@ export async function initializeShoppingPayment({ tokenUserId, orderId }) {
   }
 }
 
+export async function initializeShoppingApprovalTopUp({ tokenUserId, approvalId }) {
+  const customer = await customerIdentity(tokenUserId);
+  const approval = await prisma.shoppingApproval.findFirst({ where: { id: String(approvalId), customerId: customer.id, customerDecision: "pending", expiryAt: { gt: new Date() } }, include: { shoppingOrder: { include: { items: true } }, item: true } });
+  if (!approval?.item || approval.shoppingOrder.paymentStatus !== "paid") throw Object.assign(new Error("A current paid-order approval is required."), { statusCode: 404 });
+  const proposed = approval.proposedValue && typeof approval.proposedValue === "object" ? approval.proposedValue : {};
+  const proposedTotal = BigInt(String(proposed.actualTotalKobo || "0"));
+  const revisedTotal = approval.shoppingOrder.items.reduce((sum, row) => sum + (row.id === approval.item.id ? proposedTotal : row.actualTotal || 0n), 0n);
+  const additional = revisedTotal - approval.shoppingOrder.authorisedShoppingBudget;
+  if (additional <= 0n) return null;
+  if (additional > BigInt(Number.MAX_SAFE_INTEGER)) throw Object.assign(new Error("Additional authorization exceeds the payment provider limit."), { statusCode: 409 });
+  const activeAttempts = await prisma.paymentAttempt.findMany({ where: { shoppingOrderId: approval.shoppingOrderId, transactionType: "melachow_go_shop_additional_budget", status: { in: ["initialized", "pending", "processing"] } }, orderBy: { createdAt: "desc" } });
+  const matching = activeAttempts.find((attempt) => attempt.orderSnapshot?.approvalId === approval.id);
+  if (matching && matching.expectedAmount !== additional) throw Object.assign(new Error("A different additional-payment request is already in progress."), { statusCode: 409 });
+  if (matching) {
+    if (matching.authorizationUrl) return { reference: matching.reference, authorizationUrl: matching.authorizationUrl, accessCode: matching.accessCode, totalKobo: String(additional) };
+  }
+  if (activeAttempts.some((entry) => entry.orderSnapshot?.approvalId !== approval.id)) throw Object.assign(new Error("Another Go payment is already in progress for this order."), { statusCode: 409 });
+  const platformConfig = await getPlatformConfig().catch(() => ({}));
+  const feeBearer = platformConfig?.paystackFeeBearer || "customer";
+  const attempt = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${approval.shoppingOrderId}::uuid FOR UPDATE`;
+    const fresh = await tx.shoppingApproval.findFirst({ where: { id: approval.id, customerId: customer.id, customerDecision: "pending", expiryAt: { gt: new Date() } }, include: { shoppingOrder: { include: { items: true } }, item: true } });
+    if (!fresh?.item || fresh.shoppingOrder.paymentStatus !== "paid") throw Object.assign(new Error("This approval request is no longer available."), { statusCode: 409 });
+    const pending = await tx.shoppingApproval.count({ where: { shoppingOrderId: fresh.shoppingOrderId, customerDecision: "pending", id: { not: fresh.id } } });
+    if (pending) throw Object.assign(new Error("Resolve the other pending item approvals before authorizing additional funds."), { statusCode: 409 });
+    const total = fresh.shoppingOrder.items.reduce((sum, row) => sum + (row.id === fresh.item.id ? proposedTotal : row.actualTotal || 0n), 0n);
+    const exactAmount = total - fresh.shoppingOrder.authorisedShoppingBudget;
+    if (exactAmount <= 0n) return null;
+    if (exactAmount > BigInt(Number.MAX_SAFE_INTEGER)) throw Object.assign(new Error("Additional authorization exceeds the payment provider limit."), { statusCode: 409 });
+    const concurrent = await tx.paymentAttempt.findMany({ where: { shoppingOrderId: fresh.shoppingOrderId, transactionType: "melachow_go_shop_additional_budget", status: { in: ["initialized", "pending", "processing"] } } });
+    const current = concurrent.find((entry) => entry.orderSnapshot?.approvalId === fresh.id);
+    if (current) {
+      if (current.expectedAmount !== exactAmount) throw Object.assign(new Error("A different additional-payment request is already in progress."), { statusCode: 409 });
+      return current;
+    }
+    if (concurrent.length) throw Object.assign(new Error("Another Go payment is already in progress for this order."), { statusCode: 409 });
+    const reference = `GO_SHOP_TOPUP_${fresh.shoppingOrderId.replaceAll("-", "")}_${crypto.randomBytes(6).toString("hex")}`;
+    return tx.paymentAttempt.create({ data: { reference, provider: "paystack", transactionType: "melachow_go_shop_additional_budget", paymentMethod: "paystack", shoppingOrderId: fresh.shoppingOrderId, orderCode: fresh.shoppingOrder.orderReference, userId: customer.id, status: "initialized", expectedAmount: exactAmount, expectedAmountKobo: exactAmount, orderSnapshot: { service: "SHOP", orderId: fresh.shoppingOrderId, approvalId: fresh.id, additionalBudgetKobo: String(exactAmount), feeBearer }, events: [{ type: "additional_budget_payment_initialized", at: new Date().toISOString() }] } });
+  });
+  if (!attempt) return null;
+  if (attempt.authorizationUrl) return { reference: attempt.reference, authorizationUrl: attempt.authorizationUrl, accessCode: attempt.accessCode, totalKobo: String(attempt.expectedAmount) };
+  const claim = await prisma.paymentAttempt.updateMany({ where: { reference: attempt.reference, status: "initialized", authorizationUrl: "" }, data: { status: "processing" } });
+  if (!claim.count) throw Object.assign(new Error("Additional payment initialization is already in progress. Retry in a moment."), { statusCode: 409 });
+  try {
+    const response = await axios.post("https://api.paystack.co/transaction/initialize", { email: customer.email, amount: Number(attempt.expectedAmount), reference: attempt.reference, callback_url: process.env.CALL_BACK_URL, metadata: { platform: "melachow", transactionType: "melachow_go_shop_additional_budget", shoppingOrderId: approval.shoppingOrderId, approvalId: approval.id, userId: customer.id, feeBearer } }, { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`, "Content-Type": "application/json" }, timeout: 15000 });
+    const data = response.data?.data;
+    if (!data?.authorization_url || !data?.reference) throw new Error("Paystack did not return an authorization URL.");
+    await prisma.paymentAttempt.update({ where: { reference: attempt.reference }, data: { status: "pending", authorizationUrl: data.authorization_url, accessCode: data.access_code || "", providerReference: data.reference, providerPayload: { authorizationUrl: data.authorization_url, accessCode: data.access_code || "" }, events: [{ type: "additional_budget_payment_provider_initialized", at: new Date().toISOString() }] } });
+    return { reference: data.reference, authorizationUrl: data.authorization_url, accessCode: data.access_code || "", totalKobo: String(attempt.expectedAmount) };
+  } catch (error) {
+    await prisma.paymentAttempt.update({ where: { reference: attempt.reference }, data: { status: "failed", recoveryState: "review", failureReason: error.message, events: [{ type: "additional_budget_payment_initialization_failed", message: error.message, at: new Date().toISOString() }] } }).catch(() => null);
+    throw Object.assign(new Error("Additional payment could not be initialized. Please retry."), { statusCode: 502 });
+  }
+}
+
+async function finalizeShoppingApprovalTopUp(attempt, payData, source) {
+  const snapshot = attempt.orderSnapshot && typeof attempt.orderSnapshot === "object" ? attempt.orderSnapshot : {};
+  const feeBearer = payData?.metadata?.feeBearer || snapshot.feeBearer || (await getPlatformConfig().catch(() => ({})))?.paystackFeeBearer || "customer";
+  const fees = payData?.fees == null ? null : Number(payData.fees);
+  const paid = Number(payData?.amount);
+  const expected = attempt.expectedAmount;
+  const amountValid = paid === Number(expected) || (feeBearer === "customer" && fees !== null && paid === Number(expected) + fees);
+  if (payData?.status !== "success" || String(payData.reference || "") !== attempt.reference || String(payData.currency || "").toUpperCase() !== "NGN" || !amountValid) {
+    await prisma.paymentAttempt.update({ where: { reference: attempt.reference }, data: { status: payData?.status === "success" ? "amount_mismatch" : "failed", recoveryState: payData?.status === "success" ? "review" : "failed", paidAmount: BigInt(Number.isSafeInteger(paid) ? paid : 0), paidAmountKobo: BigInt(Number.isSafeInteger(paid) ? paid : 0), currency: String(payData?.currency || ""), providerStatus: String(payData?.status || ""), failureReason: !amountValid ? "Provider amount mismatch" : "Payment not successful", events: [{ type: "additional_budget_payment_rejected", source, at: new Date().toISOString(), amount: paid }] } });
+    throw Object.assign(new Error("Additional payment could not be confirmed. If you were charged, contact support with the payment reference."), { statusCode: 409 });
+  }
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${attempt.shoppingOrderId}::uuid FOR UPDATE`;
+    const current = await tx.shoppingOrder.findUnique({ where: { id: attempt.shoppingOrderId }, include: { items: true } });
+    const freshAttempt = await tx.paymentAttempt.findUnique({ where: { reference: attempt.reference }, select: { status: true, events: true } });
+    if (freshAttempt?.status === "success") return current;
+    const approvalId = String(snapshot.approvalId || "");
+    const approval = await tx.shoppingApproval.findFirst({ where: { id: approvalId, shoppingOrderId: current.id, customerDecision: "pending" }, include: { item: true } });
+    if (!approval?.item) throw Object.assign(new Error("The approved price change is no longer available; the payment requires Finance review."), { statusCode: 409 });
+    const proposed = approval.proposedValue && typeof approval.proposedValue === "object" ? approval.proposedValue : {};
+    const actualTotal = BigInt(String(proposed.actualTotalKobo || "0"));
+    const revisedTotal = current.items.reduce((sum, item) => sum + (item.id === approval.item.id ? actualTotal : item.actualTotal || 0n), 0n);
+    const remaining = revisedTotal > current.authorisedShoppingBudget ? revisedTotal - current.authorisedShoppingBudget : 0n;
+    if (expected < remaining) throw Object.assign(new Error("The payment no longer covers the approved shopping change."), { statusCode: 409 });
+    if (!current.assignedAgentId) throw Object.assign(new Error("An assigned Agent is required to allocate additional shopping funds."), { statusCode: 409 });
+    const float = await tx.shoppingFloat.findFirst({ where: { shoppingOrderId: current.id, agentProfile: { adminId: current.assignedAgentId }, status: "allocated" } });
+    if (!float) throw Object.assign(new Error("An active company float is required to allocate the additional shopping authorization."), { statusCode: 409 });
+    const extra = expected;
+    const pendingApprovalCount = await tx.shoppingApproval.count({ where: { shoppingOrderId: current.id, customerDecision: "pending", id: { not: approval.id } } });
+    const updatedOrder = await tx.shoppingOrder.update({ where: { id: current.id }, data: { authorisedShoppingBudget: { increment: extra }, totalPaid: { increment: extra }, status: pendingApprovalCount ? "awaiting_customer_approval" : "shopping" } });
+    await tx.shoppingOrderItem.update({ where: { id: approval.item.id }, data: { itemName: String(proposed.itemName || approval.item.itemName), availabilityStatus: proposed.availabilityStatus || approval.item.availabilityStatus, actualUnitPrice: BigInt(String(proposed.actualUnitPriceKobo || "0")), purchasedQuantity: Number(proposed.purchasedQuantity || 0), actualTotal } });
+    await tx.shoppingApproval.update({ where: { id: approval.id }, data: { customerDecision: "approved", respondedAt: new Date() } });
+    await tx.shoppingFloat.update({ where: { id: float.id }, data: { amountAllocated: { increment: extra } } });
+    await tx.shoppingTransaction.upsert({ where: { reference: `${attempt.reference}:budget` }, create: { shoppingOrderId: current.id, agentId: current.assignedAgentId, transactionType: "shopping_budget_top_up", amount: extra, direction: "credit", reference: `${attempt.reference}:budget`, paymentMethod: "paystack", description: "Customer-approved additional shopping authorization." }, update: {} });
+    await tx.shoppingTransaction.upsert({ where: { reference: `${attempt.reference}:float` }, create: { shoppingOrderId: current.id, agentId: current.assignedAgentId, transactionType: "float_top_up_allocation", amount: extra, direction: "debit", reference: `${attempt.reference}:float`, paymentMethod: "shopping_float", description: "Additional customer-authorized funds allocated to the assigned Agent." }, update: {} });
+    await tx.transaction.upsert({ where: { reference: attempt.reference }, create: { userId: current.customerId, shoppingOrderId: current.id, reference: attempt.reference, amount: extra, type: "melachow_go_shop_budget_topup", status: "success", provider: "paystack", metadata: { approvalId, source } }, update: {} });
+    const attemptEvents = Array.isArray(freshAttempt?.events) ? freshAttempt.events : [];
+    await tx.paymentAttempt.update({ where: { reference: attempt.reference }, data: { status: "success", recoveryState: "recovered", paidAmount: BigInt(paid), paidAmountKobo: BigInt(paid), currency: "NGN", providerStatus: "success", verifiedAt: new Date(), completedAt: new Date(), providerPayload: { reference: attempt.reference, status: "success", amount: paid, currency: "NGN", source }, events: [...attemptEvents, { type: "additional_budget_payment_verified", source, at: new Date().toISOString() }] } });
+    await tx.goAuditEvent.create({ data: { actorId: current.customerId, actorRole: "customer", action: "shopping.budget.top_up_paid", entityType: "ShoppingOrder", entityId: current.id, details: { approvalId, reference: attempt.reference, additionalBudgetKobo: String(extra), revisedItemTotalKobo: String(actualTotal) } } });
+    return updatedOrder;
+  }, { isolationLevel: "Serializable" });
+}
+
 async function finalizeShoppingPayment(reference, payData, source = "customer_verify") {
   const attempt = await prisma.paymentAttempt.findUnique({ where: { reference }, include: { shoppingOrder: true } });
   if (!attempt?.shoppingOrder) return null;
+  if (attempt.transactionType === "melachow_go_shop_additional_budget") return finalizeShoppingApprovalTopUp(attempt, payData, source);
   const order = attempt.shoppingOrder;
   const expected = order.authorisedShoppingBudget + order.serviceFee + order.deliveryFee;
   const fees = payData?.fees == null ? null : Number(payData.fees);
@@ -253,7 +352,7 @@ export async function verifyShoppingPayment({ tokenUserId, reference }) {
   const attempt = await prisma.paymentAttempt.findUnique({ where: { reference: String(reference) }, include: { shoppingOrder: true } });
   if (!attempt?.shoppingOrder) return null;
   if (attempt.shoppingOrder.customerId !== customer.id) throw Object.assign(new Error("You cannot verify another customer's payment."), { statusCode: 403 });
-  if (attempt.shoppingOrder.paymentStatus === "paid") return attempt.shoppingOrder;
+  if (attempt.shoppingOrder.paymentStatus === "paid" && attempt.transactionType !== "melachow_go_shop_additional_budget") return attempt.shoppingOrder;
   const response = await axios.get(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` }, timeout: 15000 });
   return finalizeShoppingPayment(String(reference), response.data?.data, "customer_verify");
 }

@@ -9,6 +9,7 @@ import {
 } from "../../services/go/parcel.service.js";
 import { toGoJson } from "../../services/go/shopping.service.js";
 import { getCustomerGoVerificationCode } from "../../services/go/verification.service.js";
+import { cancelCustomerGoOrder } from "../../services/go/cancellation.service.js";
 
 const respondError = (res, error) => res.status(error.statusCode || 500).json({ success: false, message: error.message || "MelaChow Go Send request failed." });
 
@@ -52,5 +53,10 @@ export const getOrder = async (req, res) => {
 
 export const issueDeliveryCode = async (req, res) => {
   try { return res.json({ success: true, ...(await getCustomerGoVerificationCode(req.userId, req.params.orderId, "SEND")) }); }
+  catch (error) { return respondError(res, error); }
+};
+
+export const cancelOrder = async (req, res) => {
+  try { return res.json({ success: true, ...(await cancelCustomerGoOrder(req.userId, "SEND", req.params.orderId)) }); }
   catch (error) { return respondError(res, error); }
 };

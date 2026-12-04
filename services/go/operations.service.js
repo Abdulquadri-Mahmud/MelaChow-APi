@@ -50,7 +50,7 @@ export async function acceptAgentAssignment(identity, orderId) {
   return prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${String(orderId)}::uuid FOR UPDATE`;
     const order = await tx.shoppingOrder.findUnique({ where: { id: String(orderId) }, include: { assignments: { where: { agentId: profile.id }, orderBy: { assignedAt: "desc" }, take: 1 } } });
-    if (!order || order.assignedAgentId !== admin.id || order.paymentStatus !== "paid") throw Object.assign(new Error("No paid assignment for this Agent was found."), { statusCode: 404 });
+    if (!order || order.assignedAgentId !== admin.id || order.paymentStatus !== "paid" || order.status !== "assigned") throw Object.assign(new Error("No paid assignment for this Agent was found."), { statusCode: 404 });
     const assignment = order.assignments[0];
     if (!assignment || !["assigned", "accepted"].includes(assignment.assignmentStatus)) throw Object.assign(new Error("This assignment is no longer active."), { statusCode: 409 });
     if (assignment.assignmentStatus === "assigned") await tx.shoppingAssignment.update({ where: { id: assignment.id }, data: { assignmentStatus: "accepted", acceptedAt: new Date() } });
@@ -94,8 +94,6 @@ export async function updateShoppingItem(identity, orderId, itemId, body) {
     const currentProposal = { itemName: item.itemName, availabilityStatus: item.availabilityStatus, actualUnitPriceKobo: currentPrice == null ? null : String(currentPrice), purchasedQuantity: currentQuantity, actualTotalKobo: item.actualTotal == null ? null : String(item.actualTotal) };
     const proposed = { itemName, availabilityStatus, actualUnitPriceKobo: String(actualUnitPrice), purchasedQuantity, actualTotalKobo: String(actualTotal) };
     const existingTotal = order.items.reduce((sum, row) => sum + (row.id === item.id ? actualTotal : row.actualTotal || 0n), 0n);
-    if (existingTotal > order.authorisedShoppingBudget) throw Object.assign(new Error("This update exceeds the customer's authorised shopping budget. Additional funds must be approved and paid before the Agent proceeds."), { statusCode: 409 });
-
     const hasChange = currentPrice !== actualUnitPrice || currentQuantity !== purchasedQuantity || item.availabilityStatus !== availabilityStatus || item.itemName !== itemName;
     if (hasChange) {
       const needsApproval = availabilityStatus === "unavailable" || currentPrice !== actualUnitPrice || currentQuantity !== purchasedQuantity || item.itemName !== itemName;
@@ -120,6 +118,7 @@ export async function uploadShoppingReceipt(identity, orderId, receipt) {
   const order = await prisma.shoppingOrder.findUnique({ where: { id: String(orderId) }, include: { items: true } });
   if (!order) throw Object.assign(new Error("Shopping order not found."), { statusCode: 404 });
   await assertCanProcessOrder({ admin: { ...identity, role: identity.role } }, order);
+  if (!new Set(["shopping", "awaiting_customer_approval"]).has(order.status)) throw Object.assign(new Error("Receipts can only be uploaded while shopping is in progress."), { statusCode: 409 });
   if (!receipt?.publicId || !Number.isSafeInteger(receipt.purchaseAmountKobo) || receipt.purchaseAmountKobo < 0) throw Object.assign(new Error("A secure receipt image and its amount are required."), { statusCode: 400 });
   return prisma.shoppingReceipt.create({ data: { shoppingOrderId: order.id, agentId: admin.id, receiptImage: receipt.publicId, receiptReference: String(receipt.reference || "").slice(0, 120) || null, purchaseAmount: BigInt(receipt.purchaseAmountKobo) } });
 }
@@ -128,6 +127,7 @@ export async function assertReceiptUploadAllowed(identity, orderId) {
   const order = await prisma.shoppingOrder.findUnique({ where: { id: String(orderId) } });
   if (!order) throw Object.assign(new Error("Shopping order not found."), { statusCode: 404 });
   await assertCanProcessOrder({ admin: { ...identity, role: identity.role } }, order);
+  if (!new Set(["shopping", "awaiting_customer_approval"]).has(order.status)) throw Object.assign(new Error("Receipts can only be uploaded while shopping is in progress."), { statusCode: 409 });
   return order;
 }
 
@@ -230,6 +230,7 @@ export async function completeShoppingOrder(identity, orderId) {
     const order = await tx.shoppingOrder.findUnique({ where: { id: String(orderId) }, include: { items: true, receipts: true, floats: { where: { status: "allocated" } } } });
     if (!order) throw Object.assign(new Error("Shopping order not found."), { statusCode: 404 });
     if (["shopping_complete", "rider_assigned", "picked_up", "in_transit", "delivered"].includes(order.status)) return order;
+    if (order.status !== "shopping") throw Object.assign(new Error("Only an active shopping order can be completed."), { statusCode: 409 });
     await assertCanProcessOrder({ admin: { ...identity, role: identity.role } }, order);
     if (order.paymentStatus !== "paid" || order.status === "awaiting_customer_approval") throw Object.assign(new Error("Payment and all customer approvals must be complete first."), { statusCode: 409 });
     const pendingApprovals = await tx.shoppingApproval.count({ where: { shoppingOrderId: order.id, customerDecision: "pending" } });
@@ -248,6 +249,7 @@ export async function completeShoppingOrder(identity, orderId) {
     await tx.shoppingFloat.update({ where: { id: allocation.id }, data: { amountSpent: actualPurchaseAmount, status: "reconciled", reconciledAt: new Date() } });
     const purchaseReference = `GO_PURCHASE_${order.id}`;
     await tx.shoppingTransaction.upsert({ where: { reference: purchaseReference }, create: { shoppingOrderId: order.id, agentId: admin.id, transactionType: "agent_purchase", amount: actualPurchaseAmount, direction: "debit", reference: purchaseReference, paymentMethod: "shopping_float", description: "Reconciled agent shopping expenditure.", createdBy: admin.id }, update: {} });
+    if (unused > 0n) await tx.shoppingTransaction.upsert({ where: { reference: `${purchaseReference}:float_return` }, create: { shoppingOrderId: order.id, agentId: admin.id, transactionType: "float_return", amount: unused, direction: "credit", reference: `${purchaseReference}:float_return`, paymentMethod: "shopping_float", description: "Unused company float returned after receipt reconciliation.", createdBy: admin.id }, update: {} });
 
     if (unused > 0n) {
       const refundKey = `shopping_unused_budget_refund:${order.id}`;

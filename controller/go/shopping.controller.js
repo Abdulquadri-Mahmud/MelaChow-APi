@@ -1,10 +1,12 @@
 import prisma from "../../config/prisma.js";
 import { getCustomerGoVerificationCode } from "../../services/go/verification.service.js";
+import { cancelCustomerGoOrder } from "../../services/go/cancellation.service.js";
 import {
   createShoppingOrder,
   getCustomerShoppingOrder,
   getCustomerShoppingOrders,
   initializeShoppingPayment,
+  initializeShoppingApprovalTopUp,
   listShoppingCategories,
   listShoppingProducts,
   toGoJson,
@@ -45,6 +47,20 @@ export const verifyPayment = async (req, res) => {
   } catch (error) { return respondError(res, error); }
 };
 
+export const verifyUnifiedPayment = async (req, res) => {
+  const reference = String(req.params.reference || "");
+  try {
+    const attempt = await prisma.paymentAttempt.findUnique({ where: { reference }, select: { shoppingOrderId: true, parcelOrderId: true } });
+    if (!attempt?.shoppingOrderId && !attempt?.parcelOrderId) return res.json({ success: true, isGo: false });
+    if (attempt.shoppingOrderId) {
+      const order = await verifyShoppingPayment({ tokenUserId: req.userId, reference });
+      return res.json({ success: true, isGo: true, service: "SHOP", order: toGoJson(order) });
+    }
+    const order = await verifyParcelPayment({ tokenUserId: req.userId, reference });
+    return res.json({ success: true, isGo: true, service: "SEND", order: toGoJson(order) });
+  } catch (error) { return respondError(res, error); }
+};
+
 export const listOrders = async (req, res) => {
   try { return res.json({ success: true, orders: toGoJson(await getCustomerShoppingOrders(req.userId)) }); }
   catch (error) { return respondError(res, error); }
@@ -60,12 +76,21 @@ export const issueDeliveryCode = async (req, res) => {
   catch (error) { return respondError(res, error); }
 };
 
+export const cancelOrder = async (req, res) => {
+  try { return res.json({ success: true, ...(await cancelCustomerGoOrder(req.userId, "SHOP", req.params.orderId)) }); }
+  catch (error) { return respondError(res, error); }
+};
+
 export const respondToApproval = async (req, res) => {
   const decision = String(req.body?.decision || "").toLowerCase();
   if (!new Set(["approved", "rejected"]).has(decision)) return res.status(400).json({ success: false, message: "Choose approve or reject." });
   try {
     const customer = await prisma.user.findFirst({ where: { OR: [{ id: String(req.userId) }, { legacyMongoId: String(req.userId) }] }, select: { id: true } });
     if (!customer) return res.status(401).json({ success: false, message: "Customer account not found." });
+    if (decision === "approved") {
+      const payment = await initializeShoppingApprovalTopUp({ tokenUserId: req.userId, approvalId: req.params.approvalId });
+      if (payment) return res.json({ success: true, paymentRequired: true, payment });
+    }
     const approval = await prisma.$transaction(async (tx) => {
       const approvalId = String(req.params.approvalId);
       const lockTarget = await tx.shoppingApproval.findFirst({ where: { id: approvalId }, select: { shoppingOrderId: true } });
