@@ -54,6 +54,8 @@ Core endpoints:
 | Method and path | Required permission |
 | --- | --- |
 | `GET /api/go/operations/orders` | `shopping.orders.view` |
+| `GET /api/go/operations/delivery-issues` | `shopping.delivery-issues.resolve` |
+| `POST /api/go/operations/delivery-issues/:service/:orderId/resolve` | `shopping.delivery-issues.resolve` |
 | `POST /api/go/operations/orders/:orderId/assign` | `shopping.orders.assign` |
 | `POST /api/go/operations/orders/:orderId/float` | `shopping.float.allocate` |
 | `GET/POST/PATCH /api/go/operations/branches...` | `shopping.branches.manage` |
@@ -105,4 +107,4 @@ Run the committed migration with the deployment's normal Prisma migration proces
 
 ## Current operational limitation
 
-After dispatch is claimed by Samka, customer self-cancellation is intentionally blocked. Delivery cancellation/failure and return reconciliation require an Operations/Finance support process; the current Go API does not provide a dedicated return/refund resolution screen. Do not represent an in-progress delivery failure as automatically refunded.
+After dispatch is claimed by Samka, customer self-cancellation is intentionally blocked. Samka cancellation/failure callbacks place Go orders in a failed-delivery or return-pending state and expose them in the Operations/Finance delivery-issues queue. Operations confirms physical returns for Send only after pickup is verified. Finance reviews reconciled Shop receipts and may credit an approved amount to the customer's wallet or close the issue without a refund; Send refunds are capped by the paid quote less prior refunds. Every resolution writes audit, refund, and ledger records within the database transaction. No automatic refund is issued merely because delivery failed. The added issue-resolution fields require applying the `20261204170000_go_delivery_issue_resolution` Prisma migration before deploying this API change.

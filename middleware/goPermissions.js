@@ -16,6 +16,7 @@ const OPERATIONS_PERMISSIONS = new Set([
   "shopping.receipts.view",
   "shopping.float.allocate",
   "shopping.reconciliation.manage",
+  "shopping.delivery-issues.resolve",
   "shopping.branches.manage",
   "shopping.products.manage",
   "shopping.agents.manage",
@@ -27,6 +28,7 @@ const FINANCE_PERMISSIONS = new Set([
   "shopping.float.view",
   "shopping.reconciliation.view",
   "shopping.reconciliation.manage",
+  "shopping.delivery-issues.resolve",
 ]);
 
 export const hasGoPermission = (role, permission) => {

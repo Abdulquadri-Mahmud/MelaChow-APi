@@ -97,6 +97,23 @@ export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId
       return updated;
     }, { isolationLevel: "Serializable" });
   }
+  if (status === 9 || status === 10) {
+    return prisma.$transaction(async (tx) => {
+      if (service === "SHOP") await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${orderId}::uuid FOR UPDATE`;
+      else await tx.$queryRaw`SELECT id FROM "parcel_orders" WHERE id = ${orderId}::uuid FOR UPDATE`;
+      const current = await (service === "SHOP" ? tx.shoppingOrder : tx.parcelOrder).findUnique({ where: { id: orderId } });
+      if (!current) throw Object.assign(new Error("Go order for failed delivery was not found."), { statusCode: 404 });
+      if (["delivered", "returned", "refunded"].includes(current.status)) return current;
+      const nextStatus = service === "SHOP"
+        ? "refund_pending"
+        : current.pickupVerifiedAt
+          ? status === 9 ? "return_pending" : "failed_delivery"
+          : "failed_pickup";
+      const updated = await (service === "SHOP" ? tx.shoppingOrder : tx.parcelOrder).update({ where: { id: orderId }, data: { status: nextStatus } });
+      await tx.goAuditEvent.create({ data: { actorRole: "system", action: "go.delivery.issue.opened", entityType: service === "SHOP" ? "ShoppingOrder" : "ParcelOrder", entityId: orderId, details: { service, externalDeliveryId, externalStatus: status, previousStatus: current.status, status: nextStatus } } });
+      return updated;
+    }, { isolationLevel: "Serializable" });
+  }
   const next = status === 7 ? "in_transit" : [3, 4, 5].includes(status) ? "rider_assigned" : null;
   if (!next) return null;
   return model.update({ where: { id: orderId }, data: { status: next } });

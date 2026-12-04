@@ -20,6 +20,7 @@ import {
   upsertAgentProfile,
 } from "../../services/go/operations.service.js";
 import { syncShoppingBranchPoint } from "../../services/postgres/geography.js";
+import { listGoDeliveryIssues, resolveGoDeliveryIssue } from "../../services/go/deliveryIssue.service.js";
 
 const fail = (res, error) => res.status(error.statusCode || 500).json({ success: false, message: error.message || "MelaChow Go operations request failed." });
 const slugify = (value) => String(value || "").trim().toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 160);
@@ -85,6 +86,16 @@ export const orderReceipts = async (req, res) => {
 
 export const operationsOrders = async (req, res) => {
   try { return res.json({ success: true, orders: operationsJson(await listOperationsOrders({ status: req.query.status, branchId: req.query.branchId })) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const deliveryIssues = async (req, res) => {
+  try { return res.json({ success: true, issues: operationsJson(await listGoDeliveryIssues(req.admin)) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const resolveDeliveryIssue = async (req, res) => {
+  try { return res.json({ success: true, issue: operationsJson(await resolveGoDeliveryIssue(req.admin, req.params.service, req.params.orderId, req.body || {})) }); }
   catch (error) { return fail(res, error); }
 };
 

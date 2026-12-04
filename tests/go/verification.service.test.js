@@ -90,4 +90,26 @@ describe("MelaChow Go handoff codes", () => {
     expect(tx.shoppingOrder.update).toHaveBeenCalledWith({ where: { id: orderId }, data: { pickupVerifiedAt: expect.any(Date), status: "picked_up" } });
     expect(tx.goVerificationCode.update).toHaveBeenLastCalledWith({ where: { id: "verification-id" }, data: { verifiedAt: expect.any(Date) } });
   });
+
+  it("routes a cancelled Send after pickup to the return queue", async () => {
+    db.goLogisticsDelivery.findFirst.mockResolvedValue({ shoppingOrderId: null, parcelOrderId: orderId, sourceOrderId: orderId, externalDeliveryId: deliveryId });
+    tx.parcelOrder.findUnique.mockResolvedValue({ id: orderId, status: "picked_up", paymentStatus: "paid", pickupVerifiedAt: new Date() });
+    await applyGoLogisticsStatus({ sourceOrderId: orderId, externalDeliveryId: deliveryId, status: 9 });
+    expect(tx.parcelOrder.update).toHaveBeenCalledWith({ where: { id: orderId }, data: { status: "return_pending" } });
+    expect(tx.goAuditEvent.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: "go.delivery.issue.opened" }) }));
+  });
+
+  it("routes a failed Send before pickup to failed collection", async () => {
+    db.goLogisticsDelivery.findFirst.mockResolvedValue({ shoppingOrderId: null, parcelOrderId: orderId, sourceOrderId: orderId, externalDeliveryId: deliveryId });
+    tx.parcelOrder.findUnique.mockResolvedValue({ id: orderId, status: "rider_assigned", paymentStatus: "paid", pickupVerifiedAt: null });
+    await applyGoLogisticsStatus({ sourceOrderId: orderId, externalDeliveryId: deliveryId, status: 10 });
+    expect(tx.parcelOrder.update).toHaveBeenCalledWith({ where: { id: orderId }, data: { status: "failed_pickup" } });
+  });
+
+  it("routes a failed Send after pickup to failed delivery", async () => {
+    db.goLogisticsDelivery.findFirst.mockResolvedValue({ shoppingOrderId: null, parcelOrderId: orderId, sourceOrderId: orderId, externalDeliveryId: deliveryId });
+    tx.parcelOrder.findUnique.mockResolvedValue({ id: orderId, status: "in_transit", paymentStatus: "paid", pickupVerifiedAt: new Date() });
+    await applyGoLogisticsStatus({ sourceOrderId: orderId, externalDeliveryId: deliveryId, status: 10 });
+    expect(tx.parcelOrder.update).toHaveBeenCalledWith({ where: { id: orderId }, data: { status: "failed_delivery" } });
+  });
 });

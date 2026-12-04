@@ -2484,6 +2484,7 @@ model ParcelOrder {
   quotedDistanceMeters      Int               @map("quoted_distance_meters")
   pricingBreakdown          Json              @map("pricing_breakdown")
   quotedTotal               BigInt            @map("quoted_total_kobo")
+  amountRefunded            BigInt            @default(0) @map("amount_refunded_kobo")
   serviceFee                BigInt            @map("service_fee_kobo")
   deliveryFee               BigInt            @map("delivery_fee_kobo")
   assignedRiderId           String?           @map("assigned_rider_id") @db.Uuid
@@ -2520,6 +2521,10 @@ model GoLogisticsDelivery {
   lastAttemptAt        DateTime? @map("last_attempt_at")
   lastSyncedAt         DateTime? @map("last_synced_at")
   lastError            String?   @map("last_error")
+  resolutionStatus     String    @default("open") @map("resolution_status")
+  resolutionNotes      String?   @map("resolution_notes")
+  resolvedAt           DateTime? @map("resolved_at")
+  resolvedBy           String?   @map("resolved_by") @db.Uuid
   requestPayload       Json?     @map("request_payload")
   responsePayload      Json?     @map("response_payload")
   createdAt            DateTime  @default(now()) @map("created_at")
@@ -2530,6 +2535,7 @@ model GoLogisticsDelivery {
 
   @@unique([provider, sourceOrderId])
   @@index([dispatchStatus, nextAttemptAt])
+  @@index([resolutionStatus, externalStatus])
   @@map("go_logistics_deliveries")
 }
 
