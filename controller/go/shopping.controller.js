@@ -1,4 +1,5 @@
 import prisma from "../../config/prisma.js";
+import { getCustomerGoVerificationCode } from "../../services/go/verification.service.js";
 import {
   createShoppingOrder,
   getCustomerShoppingOrder,
@@ -51,6 +52,11 @@ export const listOrders = async (req, res) => {
 
 export const getOrder = async (req, res) => {
   try { return res.json({ success: true, order: toGoJson(await getCustomerShoppingOrder(req.userId, req.params.orderId)) }); }
+  catch (error) { return respondError(res, error); }
+};
+
+export const issueDeliveryCode = async (req, res) => {
+  try { return res.json({ success: true, ...(await getCustomerGoVerificationCode(req.userId, req.params.orderId, "SHOP")) }); }
   catch (error) { return respondError(res, error); }
 };
 

@@ -2,6 +2,7 @@ import crypto from "crypto";
 import prisma from "../../config/prisma.js";
 import { syncShoppingBranchPoint } from "../postgres/geography.js";
 import { toGoJson } from "./shopping.service.js";
+import { issueGoVerificationCode } from "./verification.service.js";
 
 const activeOrderStatuses = ["confirmed", "assigned", "shopping", "awaiting_customer_approval", "shopping_complete", "rider_assigned", "picked_up", "in_transit"];
 
@@ -57,6 +58,17 @@ export async function acceptAgentAssignment(identity, orderId) {
     await tx.goAuditEvent.create({ data: { actorId: admin.id, actorRole: "agent", action: "shopping.assignment.accepted", entityType: "ShoppingOrder", entityId: order.id, details: { assignmentId: assignment.id } } });
     return updated;
   });
+}
+
+export async function issueAgentPickupCode(identity, orderId) {
+  const admin = await resolveAdminId(identity);
+  if (identity?.role !== "agent") throw Object.assign(new Error("Only the assigned Agent can view the pickup code."), { statusCode: 403 });
+  const order = await prisma.shoppingOrder.findUnique({ where: { id: String(orderId) }, include: { logistics: true, floats: { where: { status: "reconciled" } }, receipts: true } });
+  if (!order || order.paymentStatus !== "paid" || order.assignedAgentId !== admin.id) throw Object.assign(new Error("This order is not assigned to this Agent."), { statusCode: 403 });
+  if (order.status !== "rider_assigned" || !order.logistics?.externalDeliveryId || Number(order.logistics.externalStatus) < 3) throw Object.assign(new Error("Pickup code is available after shopping is complete and a rider is assigned."), { statusCode: 409 });
+  if (!order.logistics.assignedRiderId) throw Object.assign(new Error("Samka has not provided the assigned rider identity yet."), { statusCode: 409 });
+  if (!order.receipts.length || !order.floats.length || order.floats.some((float) => float.status !== "reconciled")) throw Object.assign(new Error("Receipt and financial reconciliation must be complete before viewing the pickup code."), { statusCode: 409 });
+  return issueGoVerificationCode({ sourceOrderId: order.id, service: "SHOP", codeType: "pickup", actorId: admin.id, actorRole: "agent", assignedRiderId: order.logistics.assignedRiderId });
 }
 
 export async function updateShoppingItem(identity, orderId, itemId, body) {

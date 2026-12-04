@@ -1,4 +1,6 @@
 import prisma from "../../config/prisma.js";
+import { applyGoLogisticsStatus } from "../go/verification.service.js";
+import { processGoSamkaLogistics } from "../go/samkaGoDelivery.service.js";
 import { deliveryContentsFrom } from "./deliveryContents.js";
 import { sendOrderNotification, sendVendorNotification } from "../notification.service.js";
 import { registerSamkaCallHooks, terminateActiveCallsForOrder } from "../call/callSession.service.js";
@@ -877,6 +879,27 @@ export async function backfillSamkaFleetSettlements() {
 export async function processSamkaCallback({ eventType, externalDeliveryId, sourceOrderId, data = {}, payload = {} }) {
   const normalizedExternalId = String(externalDeliveryId || "").trim();
   const normalizedSourceId = String(sourceOrderId || "").trim();
+  const goDelivery = await prisma.goLogisticsDelivery.findFirst({ where: normalizedExternalId ? { externalDeliveryId: normalizedExternalId } : { sourceOrderId: normalizedSourceId } });
+  if (goDelivery) {
+    if (normalizedSourceId && normalizedSourceId !== goDelivery.sourceOrderId) throw new Error("Samka callback source order does not match the mapped Go delivery");
+    if (normalizedExternalId && normalizedExternalId !== goDelivery.externalDeliveryId) throw new Error("Samka callback delivery does not match the mapped Go delivery");
+    if (eventType === "delivery.rider.location.updated") {
+      const latitude = numberFrom(data.latitude);
+      const longitude = numberFrom(data.longitude);
+      if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) throw new Error("Rider location callback is invalid");
+      await prisma.goLogisticsDelivery.update({ where: { id: goDelivery.id }, data: { lastSyncedAt: new Date(), responsePayload: { ...payload, riderLocation: { latitude, longitude, heading: numberFrom(data.heading), speed: numberFrom(data.speed), updatedAt: new Date().toISOString() } } } });
+      return { goDelivery, riderLocation: { latitude, longitude }, statusChanged: false };
+    }
+    const goStatusByEvent = { "delivery.rider.assigned": 4, "delivery.picked_up": 6, "delivery.in_transit": 7, "delivery.completed": 8, "delivery.cancelled": 9, "delivery.failed": 10 };
+    const rawStatus = data.status;
+    const statusFromName = typeof rawStatus === "string" ? STATUS_BY_NAME[rawStatus] : null;
+    const status = goStatusByEvent[eventType] || (eventType === "delivery.status.changed" ? statusFromName || Number(rawStatus) : null);
+    if (!Number.isInteger(status) || status < 1 || status > 10) return { goDelivery, ignored: true, statusChanged: false };
+    const assignedRiderId = data.rider?.id || data.riderId || null;
+    await prisma.goLogisticsDelivery.update({ where: { id: goDelivery.id }, data: { externalStatus: status, ...(assignedRiderId ? { assignedRiderId: String(assignedRiderId) } : {}), dispatchStatus: [8, 9, 10].includes(status) ? "terminal" : "dispatched", lastSyncedAt: new Date(), responsePayload: payload, lastError: status === 10 ? String(data.reason || "Delivery failed").slice(0, 1000) : null } });
+    const updatedOrder = await applyGoLogisticsStatus({ sourceOrderId: goDelivery.sourceOrderId, externalDeliveryId: goDelivery.externalDeliveryId, status });
+    return { goDelivery, goOrder: updatedOrder, status, statusChanged: Boolean(updatedOrder) };
+  }
   const delivery = await prisma.logisticsDelivery.findFirst({
     where: normalizedExternalId ? { externalDeliveryId: normalizedExternalId } : { sourceOrderId: normalizedSourceId },
     include: { vendorOrder: { include: { userOrder: true } } },
@@ -965,5 +988,8 @@ export async function processSamkaLogistics() {
       result.reconciled += 1;
     } catch (error) { result.failed += 1; await prisma.logisticsDelivery.update({ where: { id: delivery.id }, data: { lastError: error.message.slice(0, 1000), lastSyncedAt: new Date() } }); }
   }
+  const goResult = await processGoSamkaLogistics();
+  result.dispatched += goResult.dispatched;
+  result.failed += goResult.failed;
   return result;
 }

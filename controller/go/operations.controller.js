@@ -9,6 +9,7 @@ import {
   listAgentProfiles,
   listAgentOrders,
   listOperationsOrders,
+  issueAgentPickupCode,
   listShoppingBranches,
   operationsJson,
   acceptAgentAssignment,
@@ -41,6 +42,11 @@ export const agentOrders = async (req, res) => {
 
 export const acceptAssignment = async (req, res) => {
   try { return res.json({ success: true, order: operationsJson(await acceptAgentAssignment(req.admin, req.params.orderId)) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const pickupCode = async (req, res) => {
+  try { return res.json({ success: true, ...(await issueAgentPickupCode(req.admin, req.params.orderId)) }); }
   catch (error) { return fail(res, error); }
 };
 

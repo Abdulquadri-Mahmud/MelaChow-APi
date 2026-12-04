@@ -11,6 +11,7 @@ router.post("/shop/orders", auth, shopping.createOrder);
 router.get("/shop/orders", auth, shopping.listOrders);
 router.get("/shop/orders/:orderId", auth, shopping.getOrder);
 router.post("/shop/orders/:orderId/payment", auth, shopping.initializePayment);
+router.post("/shop/orders/:orderId/delivery-code", auth, shopping.issueDeliveryCode);
 router.post("/shop/payments/:reference/verify", auth, shopping.verifyPayment);
 router.post("/shop/approvals/:approvalId/respond", auth, shopping.respondToApproval);
 
@@ -20,6 +21,7 @@ router.post("/send/orders", auth, parcel.createOrder);
 router.get("/send/orders", auth, parcel.listOrders);
 router.get("/send/orders/:orderId", auth, parcel.getOrder);
 router.post("/send/orders/:orderId/payment", auth, parcel.initializePayment);
+router.post("/send/orders/:orderId/delivery-code", auth, parcel.issueDeliveryCode);
 router.post("/send/payments/:reference/verify", auth, parcel.verifyPayment);
 
 export default router;

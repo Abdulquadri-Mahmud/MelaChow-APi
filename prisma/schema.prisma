@@ -2512,6 +2512,7 @@ model GoLogisticsDelivery {
   shoppingOrderId      String?   @unique @map("shopping_order_id") @db.Uuid
   parcelOrderId        String?   @unique @map("parcel_order_id") @db.Uuid
   externalDeliveryId   String?   @unique @map("external_delivery_id") @db.Uuid
+  assignedRiderId      String?   @map("assigned_rider_id")
   externalStatus       Int?      @map("external_status")
   dispatchStatus       String    @default("pending") @map("dispatch_status")
   attempts             Int       @default(0)
@@ -2530,6 +2531,27 @@ model GoLogisticsDelivery {
   @@unique([provider, sourceOrderId])
   @@index([dispatchStatus, nextAttemptAt])
   @@map("go_logistics_deliveries")
+}
+
+model GoVerificationCode {
+  id              String    @id @default(uuid()) @db.Uuid
+  sourceOrderId   String    @map("source_order_id") @db.Uuid
+  service         GoServiceType
+  codeType        String    @map("code_type")
+  codeHash        String    @map("code_hash")
+  assignedRiderId String?   @map("assigned_rider_id")
+  expiresAt       DateTime  @map("expires_at")
+  attempts        Int       @default(0)
+  maxAttempts     Int       @default(5) @map("max_attempts")
+  issuedBy        String?   @map("issued_by") @db.Uuid
+  issuedAt        DateTime  @default(now()) @map("issued_at")
+  validationAt    DateTime? @map("validation_at")
+  verifiedAt      DateTime? @map("verified_at")
+  revokedAt       DateTime? @map("revoked_at")
+
+  @@index([sourceOrderId, codeType, issuedAt], map: "go_verification_order_code_issued_idx")
+  @@index([expiresAt, verifiedAt], map: "go_verification_expiry_verify_idx")
+  @@map("go_verification_codes")
 }
 
 model GoAuditEvent {

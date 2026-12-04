@@ -14,6 +14,7 @@ agent.use(agentOrOperationsAuth);
 agent.get("/me", controller.agentMe);
 agent.get("/orders", requireGoPermission("shopping.orders.view"), controller.agentOrders);
 agent.post("/orders/:orderId/accept", requireGoPermission("shopping.orders.process"), controller.acceptAssignment);
+agent.post("/orders/:orderId/pickup-code", requireGoPermission("shopping.pickup-code.view"), controller.pickupCode);
 agent.patch("/orders/:orderId/items/:itemId", requireGoPermission("shopping.items.update"), controller.updateItem);
 agent.post("/orders/:orderId/receipts", requireGoPermission("shopping.receipts.upload"), upload.single("receipt"), controller.uploadReceipt);
 agent.post("/orders/:orderId/complete", requireGoPermission("shopping.orders.process"), controller.completeOrder);

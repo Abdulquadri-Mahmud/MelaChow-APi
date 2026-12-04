@@ -5,6 +5,7 @@ import { processSamkaCallback } from "../../services/logistics/samkaLogistics.se
 import { sendDeliveryOTP, verifyDeliveryOTP } from "../../services/otp.service.js";
 import { emitDeliveryLocationUpdate, emitOrderStatusUpdate } from "../../socket/events/orderEvents.js";
 import { trackOrderStatusTransition } from "../../services/analytics/posthog.service.js";
+import { verifyGoCode } from "../../services/go/verification.service.js";
 
 const rawBody = (req) => Buffer.isBuffer(req.body) ? req.body.toString("utf8") : JSON.stringify(req.body || {});
 
@@ -121,6 +122,13 @@ export const validateSamkaDeliveryCode = async (req, res) => {
   const sourceOrderId = String(signed.body.sourceOrderId || "").trim();
   const deliveryCode = String(signed.body.deliveryCode || "").trim();
   if (!sourceOrderId || !(deliveryCode.length === 6 && /^[0-9]+$/.test(deliveryCode))) return res.status(400).json({ success: false, message: "sourceOrderId and a 6-digit deliveryCode are required" });
+  const goDelivery = await prisma.goLogisticsDelivery.findFirst({ where: { sourceOrderId }, select: { id: true, externalDeliveryId: true, shoppingOrderId: true, parcelOrderId: true } });
+  if (goDelivery) {
+    try {
+      await verifyGoCode({ sourceOrderId: goDelivery.shoppingOrderId || goDelivery.parcelOrderId, codeType: "delivery", code: deliveryCode, assignedRiderId: signed.body.riderId || null, externalDeliveryId: goDelivery.externalDeliveryId, validationOnly: true });
+      return res.status(204).end();
+    } catch (error) { return res.status(error.statusCode || 422).json({ success: false, message: error.message }); }
+  }
   const context = await loadSourceOrder(sourceOrderId);
   if (!context) return res.status(404).json({ success: false, message: "Source delivery was not found" });
   const { order, vendorOrder } = context;
@@ -144,6 +152,12 @@ export const validateSamkaPickupCode = async (req, res, next) => {
   const signed = parseSignedBody(req, res);
   if (!signed) return;
   try {
+    const sourceOrderId = String(signed.body.sourceOrderId || "").trim();
+    const goDelivery = await prisma.goLogisticsDelivery.findFirst({ where: { sourceOrderId }, select: { externalDeliveryId: true, shoppingOrderId: true, parcelOrderId: true } });
+    if (goDelivery) {
+      await verifyGoCode({ sourceOrderId: goDelivery.shoppingOrderId || goDelivery.parcelOrderId, codeType: "pickup", code: String(signed.body.pickupCode || "").trim(), assignedRiderId: signed.body.riderId || null, externalDeliveryId: signed.body.externalDeliveryId, validationOnly: true });
+      return res.status(204).end();
+    }
     await verifySourcePickupCode(
       String(signed.body.sourceOrderId || "").trim(),
       String(signed.body.pickupCode || "").trim(),
