@@ -1,0 +1,219 @@
+import { v2 as cloudinary } from "cloudinary";
+import prisma from "../../config/prisma.js";
+import {
+  allocateShoppingFloat,
+  assignShoppingOrder,
+  completeShoppingOrder,
+  createShoppingBranch,
+  getAgentIdentity,
+  listAgentProfiles,
+  listAgentOrders,
+  listOperationsOrders,
+  listShoppingBranches,
+  operationsJson,
+  acceptAgentAssignment,
+  assertReceiptUploadAllowed,
+  listShoppingReceipts,
+  updateShoppingItem,
+  uploadShoppingReceipt,
+  upsertAgentProfile,
+} from "../../services/go/operations.service.js";
+import { syncShoppingBranchPoint } from "../../services/postgres/geography.js";
+
+const fail = (res, error) => res.status(error.statusCode || 500).json({ success: false, message: error.message || "MelaChow Go operations request failed." });
+const slugify = (value) => String(value || "").trim().toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 160);
+const parseKobo = (value, label, optional = false) => {
+  if ((value === null || value === undefined || value === "") && optional) return null;
+  const text = String(value);
+  if (!/^\d+$/.test(text)) throw Object.assign(new Error(`${label} must be a whole number of kobo.`), { statusCode: 400 });
+  return BigInt(text);
+};
+
+export const agentMe = async (req, res) => {
+  try { return res.json({ success: true, ...await getAgentIdentity(req.admin) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const agentOrders = async (req, res) => {
+  try { return res.json({ success: true, orders: operationsJson(await listAgentOrders(req.admin)) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const acceptAssignment = async (req, res) => {
+  try { return res.json({ success: true, order: operationsJson(await acceptAgentAssignment(req.admin, req.params.orderId)) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const updateItem = async (req, res) => {
+  try { return res.json({ success: true, ...operationsJson(await updateShoppingItem(req.admin, req.params.orderId, req.params.itemId, req.body || {})) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const completeOrder = async (req, res) => {
+  try { return res.json({ success: true, order: operationsJson(await completeShoppingOrder(req.admin, req.params.orderId)) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const uploadReceipt = async (req, res) => {
+  try {
+    if (!req.file?.buffer) return res.status(400).json({ success: false, message: "Choose a receipt image to upload." });
+    const purchaseAmountKobo = Number(req.body.purchaseAmountKobo);
+    if (!Number.isSafeInteger(purchaseAmountKobo) || purchaseAmountKobo < 0) return res.status(400).json({ success: false, message: "Enter the receipt amount in kobo." });
+    await assertReceiptUploadAllowed(req.admin, req.params.orderId);
+    const upload = await new Promise((resolve, reject) => {
+      const stream = cloudinary.uploader.upload_stream({ folder: "melachow/go/receipts", resource_type: "image", type: "authenticated", allowed_formats: ["jpg", "jpeg", "png", "webp"], transformation: [{ width: 1800, height: 1800, crop: "limit", quality: "auto:good" }] }, (error, result) => error ? reject(error) : resolve(result));
+      stream.end(req.file.buffer);
+    });
+    const receipt = await uploadShoppingReceipt(req.admin, req.params.orderId, { publicId: upload.public_id, reference: req.body.reference || "", purchaseAmountKobo });
+    return res.status(201).json({ success: true, receipt: operationsJson({ id: receipt.id, purchaseAmount: receipt.purchaseAmount, receiptReference: receipt.receiptReference, uploadedAt: receipt.uploadedAt }) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const orderReceipts = async (req, res) => {
+  try {
+    const rows = await listShoppingReceipts(req.params.orderId);
+    const receipts = rows.map((row) => ({ id: row.id, purchaseAmount: row.purchaseAmount, receiptReference: row.receiptReference, uploadedAt: row.uploadedAt, agent: row.agent, url: cloudinary.utils.private_download_url(row.receiptImage, "jpg", { expires_at: Math.floor(Date.now() / 1000) + 300, resource_type: "image", type: "authenticated" }) }));
+    return res.json({ success: true, receipts: operationsJson(receipts) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const operationsOrders = async (req, res) => {
+  try { return res.json({ success: true, orders: operationsJson(await listOperationsOrders({ status: req.query.status, branchId: req.query.branchId })) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const assignOrder = async (req, res) => {
+  try { return res.json({ success: true, ...operationsJson(await assignShoppingOrder(req.admin, req.params.orderId, req.body || {})) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const allocateFloat = async (req, res) => {
+  try { return res.status(201).json({ success: true, allocation: operationsJson(await allocateShoppingFloat(req.admin, req.params.orderId, req.body || {})) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const branches = async (_req, res) => {
+  try { return res.json({ success: true, branches: operationsJson(await listShoppingBranches()) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const createBranch = async (req, res) => {
+  try { return res.status(201).json({ success: true, branch: operationsJson(await createShoppingBranch(req.admin, req.body || {})) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const updateBranch = async (req, res) => {
+  try {
+    const current = await prisma.shoppingBranch.findUnique({ where: { id: req.params.branchId } });
+    if (!current) return res.status(404).json({ success: false, message: "Branch not found." });
+    const body = req.body || {};
+    const latitude = Number(body.latitude ?? current.latitude);
+    const longitude = Number(body.longitude ?? current.longitude);
+    const capacity = Number(body.capacity ?? current.capacity);
+    if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180 || !Number.isFinite(latitude) || !Number.isFinite(longitude) || !Number.isInteger(capacity) || capacity < 1 || capacity > 10000) return res.status(400).json({ success: false, message: "Branch coordinates or capacity are invalid." });
+    const radiusKm = Number(body.coverage?.radiusKm ?? current.coverage?.radiusKm ?? 15);
+    if (!Number.isFinite(radiusKm) || radiusKm < 0.1 || radiusKm > 100) return res.status(400).json({ success: false, message: "Branch coverage radius must be between 0.1 and 100 km." });
+    const branch = await prisma.shoppingBranch.update({ where: { id: current.id }, data: { name: String(body.name ?? current.name).trim().slice(0, 160), address: String(body.address ?? current.address).trim().slice(0, 500), latitude, longitude, capacity, coverage: { radiusKm }, operationalStatus: body.operationalStatus === "inactive" ? "inactive" : "active" } });
+    const postgisSynced = await syncShoppingBranchPoint(branch).catch(() => false);
+    await prisma.goAuditEvent.create({ data: { actorId: req.postgresAdminId || null, actorRole: req.admin.role, action: "shopping.branch.updated", entityType: "ShoppingBranch", entityId: branch.id, details: { operationalStatus: branch.operationalStatus, postgisSynced } } });
+    return res.json({ success: true, branch: operationsJson(branch) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const categories = async (_req, res) => {
+  try { return res.json({ success: true, categories: await prisma.shoppingCategory.findMany({ orderBy: [{ sortOrder: "asc" }, { name: "asc" }] }) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const saveCategory = async (req, res) => {
+  try {
+    const body = req.body || {};
+    const name = String(body.name || "").trim();
+    const slug = slugify(body.slug || name);
+    if (name.length < 2 || name.length > 120 || !slug) return res.status(400).json({ success: false, message: "Category name is invalid." });
+    const data = { name, slug, description: String(body.description || "").slice(0, 1000), image: String(body.image || "").slice(0, 2000), parentCategoryId: body.parentCategoryId || null, isActive: body.isActive !== false, sortOrder: Number.isInteger(Number(body.sortOrder)) ? Number(body.sortOrder) : 0 };
+    const category = req.params.categoryId
+      ? await prisma.shoppingCategory.update({ where: { id: req.params.categoryId }, data })
+      : await prisma.shoppingCategory.create({ data });
+    return res.status(req.params.categoryId ? 200 : 201).json({ success: true, category });
+  } catch (error) { return fail(res, error); }
+};
+
+export const products = async (req, res) => {
+  try {
+    const rows = await prisma.shoppingProduct.findMany({ include: { category: { select: { id: true, name: true } }, branchProducts: { include: { branch: { select: { id: true, name: true } } } } }, orderBy: { createdAt: "desc" }, take: 250 });
+    return res.json({ success: true, products: operationsJson(rows) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const saveProduct = async (req, res) => {
+  try {
+    const body = req.body || {};
+    const name = String(body.name || "").trim();
+    const slug = slugify(body.slug || name);
+    if (name.length < 2 || name.length > 160 || !slug || !body.categoryId || String(body.unit || "").trim().length > 40) return res.status(400).json({ success: false, message: "Product details are invalid." });
+    const data = { name, slug, description: String(body.description || "").slice(0, 2000), image: String(body.image || "").slice(0, 2000), categoryId: String(body.categoryId), unit: String(body.unit).trim(), brand: String(body.brand || "").slice(0, 120) || null, isActive: body.isActive !== false };
+    const product = req.params.productId ? await prisma.shoppingProduct.update({ where: { id: req.params.productId }, data }) : await prisma.shoppingProduct.create({ data });
+    return res.status(req.params.productId ? 200 : 201).json({ success: true, product });
+  } catch (error) { return fail(res, error); }
+};
+
+export const saveBranchProduct = async (req, res) => {
+  try {
+    const { branchId, productId } = req.params;
+    const price = parseKobo(req.body?.priceKobo, "Product price");
+    const availabilityStatus = String(req.body?.availabilityStatus || "available");
+    if (!new Set(["available", "limited", "unavailable"]).has(availabilityStatus)) return res.status(400).json({ success: false, message: "Availability status is invalid." });
+    const row = await prisma.branchProduct.upsert({ where: { branchId_productId: { branchId, productId } }, create: { branchId, productId, price, availabilityStatus, availabilityNotes: String(req.body?.availabilityNotes || "").slice(0, 500) || null }, update: { price, availabilityStatus, availabilityNotes: String(req.body?.availabilityNotes || "").slice(0, 500) || null } });
+    await prisma.goAuditEvent.create({ data: { actorId: req.postgresAdminId || null, actorRole: req.admin.role, action: "shopping.branch_product.updated", entityType: "BranchProduct", entityId: row.id, details: { branchId, productId, priceKobo: String(price), availabilityStatus } } });
+    return res.json({ success: true, branchProduct: operationsJson(row) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const agents = async (_req, res) => {
+  try { return res.json({ success: true, agents: operationsJson(await listAgentProfiles()) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const saveAgent = async (req, res) => {
+  try { return res.json({ success: true, agent: operationsJson(await upsertAgentProfile(req.admin, req.body || {})) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const getPricingPolicies = async (_req, res) => {
+  try { return res.json({ success: true, policies: operationsJson(await prisma.goPricingPolicy.findMany({ orderBy: { service: "asc" } })) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const savePricingPolicy = async (req, res) => {
+  try {
+    const service = String(req.params.service || "").toUpperCase();
+    if (!new Set(["SHOP", "SEND"]).has(service)) return res.status(400).json({ success: false, message: "Pricing service must be SHOP or SEND." });
+    const body = req.body || {};
+    const optional = (key) => parseKobo(body[key], key, true);
+    const maximumWeightGrams = body.maximumWeightGrams == null ? null : Number(body.maximumWeightGrams);
+    if (maximumWeightGrams !== null && (!Number.isInteger(maximumWeightGrams) || maximumWeightGrams < 1 || maximumWeightGrams > 100000)) return res.status(400).json({ success: false, message: "Maximum parcel weight is invalid." });
+    const data = {
+      service,
+      isEnabled: body.isEnabled === true,
+      baseFee: optional("baseFeeKobo"),
+      includedDistanceMeters: body.includedDistanceMeters == null ? null : Number(body.includedDistanceMeters),
+      perKilometerFee: optional("perKilometerFeeKobo"),
+      minimumFee: optional("minimumFeeKobo"),
+      maximumFee: optional("maximumFeeKobo"),
+      serviceFee: optional("serviceFeeKobo"),
+      maximumWeightGrams,
+      maximumDimensions: body.maximumDimensions || null,
+      prohibitedItems: Array.isArray(body.prohibitedItems) ? body.prohibitedItems.slice(0, 100).map(String) : [],
+      restrictedItems: Array.isArray(body.restrictedItems) ? body.restrictedItems.slice(0, 100).map(String) : [],
+      restrictionsPolicyVersion: String(body.restrictionsPolicyVersion || "1").slice(0, 40),
+      updatedBy: req.postgresAdminId || null,
+    };
+    if (data.includedDistanceMeters !== null && (!Number.isInteger(data.includedDistanceMeters) || data.includedDistanceMeters < 0 || data.includedDistanceMeters > 1000000)) return res.status(400).json({ success: false, message: "Included distance is invalid." });
+    if (data.maximumFee !== null && data.minimumFee !== null && data.maximumFee < data.minimumFee) return res.status(400).json({ success: false, message: "Maximum fee cannot be lower than minimum fee." });
+    if (data.isEnabled && [data.baseFee, data.includedDistanceMeters, data.perKilometerFee, data.minimumFee, data.maximumFee, data.serviceFee].some((value) => value === null)) return res.status(400).json({ success: false, message: "Complete every required fee before enabling this pricing policy." });
+    const policy = await prisma.goPricingPolicy.upsert({ where: { service }, create: data, update: data });
+    await prisma.goAuditEvent.create({ data: { actorId: req.postgresAdminId || null, actorRole: req.admin.role, action: "go.pricing_policy.updated", entityType: "GoPricingPolicy", entityId: policy.id, details: { service, isEnabled: policy.isEnabled, restrictionsPolicyVersion: policy.restrictionsPolicyVersion } } });
+    return res.json({ success: true, policy: operationsJson(policy) });
+  } catch (error) { return fail(res, error); }
+};

@@ -45,6 +45,9 @@ import {
   upsertDiscrepancy,
 } from "../../services/reconciliation/paymentReconciliation.service.js";
 import prisma from "../../config/prisma.js";
+import { verifyShoppingPayment, processShoppingPaymentWebhook } from "../../services/go/shopping.service.js";
+import { processParcelPaymentWebhook } from "../../services/go/parcel.service.js";
+import { verifyParcelPayment } from "../../services/go/parcel.service.js";
 import { applyTransferOutcome } from "../../services/transferReconciliation.service.js";
 import { cancelQueuedSamkaDeliveryForVendorOrder, dispatchSamkaDelivery, queueSamkaDelivery, usesSamkaLogistics } from "../../services/logistics/samkaLogistics.service.js";
 import {
@@ -1033,6 +1036,10 @@ export const verifyPayment = async (req, res) => {
     return res.status(400).json({ message: "Reference is required" });
 
   try {
+    const goShoppingOrder = await verifyShoppingPayment({ tokenUserId: req.userId, reference });
+    if (goShoppingOrder) return res.status(200).json({ success: true, message: "MelaChow Go Shop payment confirmed", order: goShoppingOrder });
+    const goParcelOrder = await verifyParcelPayment({ tokenUserId: req.userId, reference });
+    if (goParcelOrder) return res.status(200).json({ success: true, message: "MelaChow Go Send payment confirmed", order: goParcelOrder });
     if (usePostgresPaymentWrites()) {
       const postgresResult = await handlePostgresPaymentVerification({ reference, userId: req.userId, postgresUserId: req.postgresUserId });
       if (postgresResult) {
@@ -1247,6 +1254,19 @@ export const verifyPaymentV2 = async (req, res) => {
 
   if (!reference)
     return res.status(400).json({ message: "Reference is required" });
+
+  if (String(reference).startsWith("GO_")) {
+    try {
+      const order = String(reference).startsWith("GO_SEND_")
+        ? await verifyParcelPayment({ tokenUserId: req.userId, reference })
+        : await verifyShoppingPayment({ tokenUserId: req.userId, reference });
+      if (!order) return res.status(404).json({ success: false, message: "Go payment reference was not found." });
+      const safeOrder = JSON.parse(JSON.stringify(order, (_key, value) => typeof value === "bigint" ? String(value) : value));
+      return res.json({ success: true, message: "MelaChow Go payment verified.", order: { ...safeOrder, paymentStatus: "paid", orderId: order.orderReference, total: Number(order.totalPaid || order.quotedTotal || 0) / 100 } });
+    } catch (error) {
+      return res.status(error.statusCode || 500).json({ success: false, message: error.message || "MelaChow Go payment verification failed." });
+    }
+  }
 
   try {
     if (usePostgresPaymentWrites()) {
@@ -2620,6 +2640,20 @@ export const paystackWebhook = async (req, res) => {
   }
 
   try {
+    try {
+      const shoppingProcessed = await processShoppingPaymentWebhook(event.data || {});
+      const parcelProcessed = shoppingProcessed ? false : await processParcelPaymentWebhook(event.data || {});
+      if (shoppingProcessed || parcelProcessed) {
+        if (usePostgresPaymentWrites()) await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "processed" });
+        return res.status(200).send(shoppingProcessed ? "MelaChow Go Shop payment processed" : "MelaChow Go Send payment processed");
+      }
+    } catch (goPaymentError) {
+      if (goPaymentError.statusCode === 409) {
+        if (usePostgresPaymentWrites()) await postgresPaymentRepository.completeWebhookEvent({ eventKey: webhookEventKey, processingStatus: "review", lastError: goPaymentError.message });
+        return res.status(200).send("MelaChow Go payment requires review");
+      }
+      throw goPaymentError;
+    }
     if (usePostgresPaymentWrites()) {
       // A. Handle Customer Wallet Funding top-ups (W_FUND_* or metadata.type === 'wallet_funding')
       const isWalletFunding = String(reference).startsWith("W_FUND_") || event.data?.metadata?.type === "wallet_funding";

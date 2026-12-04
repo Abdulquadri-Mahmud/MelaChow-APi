@@ -10,7 +10,7 @@ import { usePostgresAdminWrites } from "../../services/postgres/compat.js";
 import { adminAccountRepository } from "../../services/postgres/adminAccount.repository.js";
 
 const apiAdmin = (row) => ({ ...row, _id: row.id, role: row.role === "super_admin" ? "super-admin" : row.role === "finance_admin" ? "finance-admin" : row.role });
-const ALL_ADMIN_ROLES = new Set(['admin', 'super-admin', 'finance-admin']);
+const ALL_ADMIN_ROLES = new Set(['admin', 'super-admin', 'finance-admin', 'agent']);
 
 const hashLoginOtp = (otp) => crypto.createHash("sha256").update(String(otp)).digest("hex");
 const signMfaChallenge = (admin) => jwt.sign(
@@ -487,7 +487,7 @@ export const refreshAdminToken = async (req, res) => {
         const decoded = verifyToken(token);
 
         // Ensure it's an admin token
-        if (!['admin', 'super-admin', 'finance-admin'].includes(decoded.role)) {
+        if (!['admin', 'super-admin', 'finance-admin', 'agent'].includes(decoded.role)) {
             return res.status(401).json({ message: 'Invalid role for admin refresh' });
         }
 
