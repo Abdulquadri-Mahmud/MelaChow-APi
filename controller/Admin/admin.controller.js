@@ -45,10 +45,10 @@ export const registerAdmin = async (req, res) => {
     if (!password || String(password).length < 8) {
       return res.status(400).json({ success: false, message: "Password must be at least 8 characters." });
     }
-    if (!role || !["admin", "super-admin", "finance-admin"].includes(role)) {
+    if (!role || !["admin", "super-admin", "finance-admin", "agent"].includes(role)) {
       return res.status(400).json({
         success: false,
-        message: "A valid role is required. Allowed roles: admin, super-admin, finance-admin.",
+        message: "A valid role is required. Allowed roles: admin, super-admin, finance-admin, agent.",
       });
     }
     if(usePostgresAdminWrites()){const result=await adminAccountRepository.register({name,email,password,role});if(result.error)return res.status(400).json({success:false,message:"Email already exists"});return res.status(201).json({success:true,message:"Admin registered successfully",admin:{...result.admin,wallet:result.wallet}});}
@@ -252,8 +252,8 @@ export const updateAdminRole = async (req, res) => {
   try {
     const { id } = req.params;
     const { role } = req.body;
-    if (!["admin", "super-admin", "finance-admin"].includes(role)) {
-      return res.status(400).json({ success: false, message: "Allowed roles: admin, super-admin, finance-admin." });
+    if (!["admin", "super-admin", "finance-admin", "agent"].includes(role)) {
+      return res.status(400).json({ success: false, message: "Allowed roles: admin, super-admin, finance-admin, agent." });
     }
     if (usePostgresAdminWrites()) {
       const result = await adminAccountRepository.updateRole(id, role, req.admin?._id);

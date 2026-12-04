@@ -19,6 +19,78 @@ enum AdminRole {
   admin
   super_admin   @map("super-admin")
   finance_admin @map("finance-admin")
+  agent
+}
+
+enum GoAvailabilityStatus {
+  available
+  limited
+  unavailable
+}
+
+enum ShoppingItemType {
+  CATALOGUE
+  CUSTOM_REQUEST
+}
+
+enum ShoppingOrderStatus {
+  pending_payment
+  manual_review
+  confirmed
+  assigned
+  shopping
+  awaiting_customer_approval
+  shopping_complete
+  rider_assigned
+  picked_up
+  in_transit
+  delivered
+  cancelled
+  refund_pending
+  refunded
+}
+
+enum ShoppingAssignmentStatus {
+  assigned
+  accepted
+  rejected
+  completed
+  reassigned
+}
+
+enum ShoppingApprovalDecision {
+  pending
+  approved
+  rejected
+  expired
+}
+
+enum GoPaymentStatus {
+  pending
+  paid
+  partially_refunded
+  refunded
+  failed
+}
+
+enum ParcelOrderStatus {
+  pending_payment
+  confirmed
+  rider_assigned
+  picked_up
+  in_transit
+  delivered
+  failed_pickup
+  failed_delivery
+  return_pending
+  returned
+  cancelled
+  refunded
+}
+
+enum GoServiceType {
+  SHOP
+  SEND
 }
 
 enum LocationStatus {
@@ -376,6 +448,8 @@ model User {
   freeDeliveryClaims       FreeDeliveryClaim[]
   vendorDeliveryClaims     VendorDeliveryClaim[]
   searchTrends             SearchTrend[]
+  shoppingOrders           ShoppingOrder[]
+  parcelOrders             ParcelOrder[]
 
   @@index([email])
   @@index([phone])
@@ -439,9 +513,15 @@ model Admin {
   createdAt            DateTime  @default(now()) @map("created_at")
   updatedAt            DateTime  @updatedAt @map("updated_at")
 
-  notifications   Notification[]
-  platformConfigs PlatformConfig[]
-  banners         Banner[]
+  notifications           Notification[]
+  platformConfigs         PlatformConfig[]
+  banners                 Banner[]
+  agentProfile            AgentProfile?
+  shoppingAssignments     ShoppingAssignment[]  @relation("ShoppingAssignedBy")
+  shoppingOrdersAssigned  ShoppingOrder[]       @relation("ShoppingOrderAssignedAgent")
+  shoppingReceipts        ShoppingReceipt[]
+  shoppingTransactions    ShoppingTransaction[]
+  shoppingFloatsAllocated ShoppingFloat[]       @relation("ShoppingFloatAllocator")
 
   @@index([email])
   @@index([role])
@@ -1299,6 +1379,8 @@ model PaymentAttempt {
   transactionType         String               @default("order_payment") @map("transaction_type")
   paymentMethod           String               @default("paystack") @map("payment_method")
   orderId                 String?              @map("order_id") @db.Uuid
+  shoppingOrderId         String?              @map("shopping_order_id") @db.Uuid
+  parcelOrderId           String?              @map("parcel_order_id") @db.Uuid
   orderCode               String               @default("") @map("order_code")
   userId                  String?              @map("user_id") @db.Uuid
   status                  PaymentAttemptStatus @default(initialized)
@@ -1332,11 +1414,15 @@ model PaymentAttempt {
   createdAt               DateTime             @default(now()) @map("created_at")
   updatedAt               DateTime             @updatedAt @map("updated_at")
 
-  order Order? @relation(fields: [orderId], references: [id], onDelete: SetNull)
-  user  User?  @relation(fields: [userId], references: [id], onDelete: SetNull)
+  order         Order?         @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  user          User?          @relation(fields: [userId], references: [id], onDelete: SetNull)
+  shoppingOrder ShoppingOrder? @relation(fields: [shoppingOrderId], references: [id], onDelete: SetNull)
+  parcelOrder   ParcelOrder?   @relation(fields: [parcelOrderId], references: [id], onDelete: SetNull)
 
   @@index([provider])
   @@index([orderId])
+  @@index([shoppingOrderId])
+  @@index([parcelOrderId])
   @@index([orderCode])
   @@index([userId, createdAt])
   @@index([status])
@@ -1487,27 +1573,33 @@ model ReconciliationDiscrepancy {
 }
 
 model Transaction {
-  id            String   @id @default(uuid()) @db.Uuid
-  legacyMongoId String?  @unique @map("legacy_mongo_id")
-  userId        String?  @map("user_id") @db.Uuid
-  vendorId      String?  @map("vendor_id") @db.Uuid
-  orderId       String?  @map("order_id") @db.Uuid
-  reference     String?  @unique
-  amount        BigInt   @map("amount_kobo")
-  type          String?
-  status        String?
-  provider      String?
-  metadata      Json     @default("{}")
-  createdAt     DateTime @default(now()) @map("created_at")
-  updatedAt     DateTime @updatedAt @map("updated_at")
+  id              String   @id @default(uuid()) @db.Uuid
+  legacyMongoId   String?  @unique @map("legacy_mongo_id")
+  userId          String?  @map("user_id") @db.Uuid
+  vendorId        String?  @map("vendor_id") @db.Uuid
+  orderId         String?  @map("order_id") @db.Uuid
+  shoppingOrderId String?  @map("shopping_order_id") @db.Uuid
+  parcelOrderId   String?  @map("parcel_order_id") @db.Uuid
+  reference       String?  @unique
+  amount          BigInt   @map("amount_kobo")
+  type            String?
+  status          String?
+  provider        String?
+  metadata        Json     @default("{}")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
 
-  user   User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
-  vendor Vendor? @relation(fields: [vendorId], references: [id], onDelete: SetNull)
-  order  Order?  @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  user          User?          @relation(fields: [userId], references: [id], onDelete: SetNull)
+  vendor        Vendor?        @relation(fields: [vendorId], references: [id], onDelete: SetNull)
+  order         Order?         @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  shoppingOrder ShoppingOrder? @relation(fields: [shoppingOrderId], references: [id], onDelete: SetNull)
+  parcelOrder   ParcelOrder?   @relation(fields: [parcelOrderId], references: [id], onDelete: SetNull)
 
   @@index([userId])
   @@index([vendorId])
   @@index([orderId])
+  @@index([shoppingOrderId])
+  @@index([parcelOrderId])
   @@map("transactions")
 }
 
@@ -2095,6 +2187,415 @@ model DeliveryOtpSession {
   @@map("delivery_otp_sessions")
 }
 
+model ShoppingCategory {
+  id               String   @id @default(uuid()) @db.Uuid
+  name             String
+  slug             String   @unique
+  description      String   @default("")
+  image            String   @default("")
+  parentCategoryId String?  @map("parent_category_id") @db.Uuid
+  isActive         Boolean  @default(true) @map("is_active")
+  sortOrder        Int      @default(0) @map("sort_order")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  parent   ShoppingCategory?  @relation("ShoppingCategoryTree", fields: [parentCategoryId], references: [id], onDelete: Restrict)
+  children ShoppingCategory[] @relation("ShoppingCategoryTree")
+  products ShoppingProduct[]
+
+  @@index([parentCategoryId, sortOrder])
+  @@map("shopping_categories")
+}
+
+model ShoppingProduct {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String
+  slug        String   @unique
+  description String   @default("")
+  image       String   @default("")
+  categoryId  String   @map("category_id") @db.Uuid
+  unit        String
+  brand       String?
+  isActive    Boolean  @default(true) @map("is_active")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  category       ShoppingCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  branchProducts BranchProduct[]
+
+  @@index([categoryId, isActive])
+  @@index([name])
+  @@map("shopping_products")
+}
+
+model ShoppingBranch {
+  id                String                                @id @default(uuid()) @db.Uuid
+  name              String
+  address           String
+  latitude          Float
+  longitude         Float
+  location          Unsupported("geography(Point,4326)")?
+  coverage          Json                                  @default("{}")
+  operationalStatus String                                @default("active") @map("operational_status")
+  capacity          Int                                   @default(20)
+  createdAt         DateTime                              @default(now()) @map("created_at")
+  updatedAt         DateTime                              @updatedAt @map("updated_at")
+
+  products    BranchProduct[]
+  agents      AgentProfile[]
+  orders      ShoppingOrder[]
+  assignments ShoppingAssignment[]
+
+  @@index([operationalStatus])
+  @@map("shopping_branches")
+}
+
+model BranchProduct {
+  id                 String               @id @default(uuid()) @db.Uuid
+  branchId           String               @map("branch_id") @db.Uuid
+  productId          String               @map("product_id") @db.Uuid
+  price              BigInt               @map("price_kobo")
+  availabilityStatus GoAvailabilityStatus @default(available) @map("availability_status")
+  availabilityNotes  String?              @map("availability_notes")
+  updatedAt          DateTime             @updatedAt @map("updated_at")
+
+  branch  ShoppingBranch  @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  product ShoppingProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([branchId, productId])
+  @@index([branchId, availabilityStatus])
+  @@map("branch_products")
+}
+
+model AgentProfile {
+  id            String   @id @default(uuid()) @db.Uuid
+  adminId       String   @unique @map("admin_id") @db.Uuid
+  branchId      String?  @map("branch_id") @db.Uuid
+  phone         String?
+  profileImage  String?  @map("profile_image")
+  accountStatus String   @default("active") @map("account_status")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  admin       Admin                @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  branch      ShoppingBranch?      @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  assignments ShoppingAssignment[]
+  floats      ShoppingFloat[]
+
+  @@index([branchId, accountStatus])
+  @@map("agent_profiles")
+}
+
+model ShoppingOrder {
+  id                       String              @id @default(uuid()) @db.Uuid
+  customerId               String              @map("customer_id") @db.Uuid
+  branchId                 String?             @map("branch_id") @db.Uuid
+  orderReference           String              @unique @map("order_reference")
+  idempotencyKey           String?             @unique @map("idempotency_key")
+  status                   ShoppingOrderStatus @default(pending_payment)
+  paymentStatus            GoPaymentStatus     @default(pending) @map("payment_status")
+  subtotalEstimate         BigInt              @default(0) @map("subtotal_estimate_kobo")
+  authorisedShoppingBudget BigInt              @default(0) @map("authorised_shopping_budget_kobo")
+  actualPurchaseAmount     BigInt              @default(0) @map("actual_purchase_amount_kobo")
+  serviceFee               BigInt              @default(0) @map("service_fee_kobo")
+  deliveryFee              BigInt              @default(0) @map("delivery_fee_kobo")
+  totalPaid                BigInt              @default(0) @map("total_paid_kobo")
+  amountRefunded           BigInt              @default(0) @map("amount_refunded_kobo")
+  deliveryAddress          Json                @map("delivery_address")
+  customerInstructions     String              @default("") @map("customer_instructions")
+  assignedAgentId          String?             @map("assigned_agent_id") @db.Uuid
+  logisticsDeliveryId      String?             @map("logistics_delivery_id") @db.Uuid
+  pickupVerifiedAt         DateTime?           @map("pickup_verified_at")
+  deliveryVerifiedAt       DateTime?           @map("delivery_verified_at")
+  createdAt                DateTime            @default(now()) @map("created_at")
+  updatedAt                DateTime            @updatedAt @map("updated_at")
+
+  customer         User                  @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  branch           ShoppingBranch?       @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  assignedAgent    Admin?                @relation("ShoppingOrderAssignedAgent", fields: [assignedAgentId], references: [id], onDelete: SetNull)
+  items            ShoppingOrderItem[]
+  assignments      ShoppingAssignment[]
+  approvals        ShoppingApproval[]
+  receipts         ShoppingReceipt[]
+  transactions     ShoppingTransaction[]
+  paymentAttempts  PaymentAttempt[]
+  financialEntries Transaction[]
+  logistics        GoLogisticsDelivery?
+  floats           ShoppingFloat[]
+
+  @@index([customerId, createdAt])
+  @@index([branchId, status])
+  @@index([assignedAgentId, status])
+  @@map("shopping_orders")
+}
+
+model ShoppingOrderItem {
+  id                   String               @id @default(uuid()) @db.Uuid
+  shoppingOrderId      String               @map("shopping_order_id") @db.Uuid
+  productId            String?              @map("product_id") @db.Uuid
+  itemName             String               @map("item_name")
+  description          String               @default("")
+  preferredBrand       String?              @map("preferred_brand")
+  requestedQuantity    Decimal              @map("requested_quantity") @db.Decimal(10, 3)
+  approvedQuantity     Decimal?             @map("approved_quantity") @db.Decimal(10, 3)
+  purchasedQuantity    Decimal?             @map("purchased_quantity") @db.Decimal(10, 3)
+  estimatedUnitPrice   BigInt?              @map("estimated_unit_price_kobo")
+  actualUnitPrice      BigInt?              @map("actual_unit_price_kobo")
+  actualTotal          BigInt?              @map("actual_total_kobo")
+  availabilityStatus   GoAvailabilityStatus @default(available) @map("availability_status")
+  itemType             ShoppingItemType     @map("item_type")
+  image                String?
+  customerInstructions String               @default("") @map("customer_instructions")
+  productSnapshot      Json                 @default("{}") @map("product_snapshot")
+  createdAt            DateTime             @default(now()) @map("created_at")
+  updatedAt            DateTime             @updatedAt @map("updated_at")
+
+  shoppingOrder ShoppingOrder      @relation(fields: [shoppingOrderId], references: [id], onDelete: Cascade)
+  approvals     ShoppingApproval[]
+
+  @@index([shoppingOrderId])
+  @@index([productId])
+  @@map("shopping_order_items")
+}
+
+model ShoppingAssignment {
+  id               String                   @id @default(uuid()) @db.Uuid
+  shoppingOrderId  String                   @map("shopping_order_id") @db.Uuid
+  branchId         String                   @map("branch_id") @db.Uuid
+  agentId          String                   @map("agent_id") @db.Uuid
+  assignedBy       String?                  @map("assigned_by") @db.Uuid
+  assignmentStatus ShoppingAssignmentStatus @default(assigned) @map("assignment_status")
+  assignedAt       DateTime                 @default(now()) @map("assigned_at")
+  acceptedAt       DateTime?                @map("accepted_at")
+  completedAt      DateTime?                @map("completed_at")
+
+  shoppingOrder ShoppingOrder  @relation(fields: [shoppingOrderId], references: [id], onDelete: Cascade)
+  branch        ShoppingBranch @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  agent         AgentProfile   @relation(fields: [agentId], references: [id], onDelete: Restrict)
+  assigner      Admin?         @relation("ShoppingAssignedBy", fields: [assignedBy], references: [id], onDelete: SetNull)
+
+  @@index([agentId, assignmentStatus])
+  @@index([shoppingOrderId, assignedAt])
+  @@map("shopping_assignments")
+}
+
+model ShoppingApproval {
+  id                  String                   @id @default(uuid()) @db.Uuid
+  shoppingOrderId     String                   @map("shopping_order_id") @db.Uuid
+  shoppingOrderItemId String?                  @map("shopping_order_item_id") @db.Uuid
+  approvalType        String                   @map("approval_type")
+  previousValue       Json                     @map("previous_value")
+  proposedValue       Json                     @map("proposed_value")
+  customerDecision    ShoppingApprovalDecision @default(pending) @map("customer_decision")
+  customerId          String                   @map("customer_id") @db.Uuid
+  requestedAt         DateTime                 @default(now()) @map("requested_at")
+  respondedAt         DateTime?                @map("responded_at")
+  expiryAt            DateTime                 @map("expiry_at")
+
+  shoppingOrder ShoppingOrder      @relation(fields: [shoppingOrderId], references: [id], onDelete: Cascade)
+  item          ShoppingOrderItem? @relation(fields: [shoppingOrderItemId], references: [id], onDelete: SetNull)
+
+  @@index([shoppingOrderId, customerDecision])
+  @@index([customerId, customerDecision])
+  @@map("shopping_approvals")
+}
+
+model ShoppingReceipt {
+  id               String   @id @default(uuid()) @db.Uuid
+  shoppingOrderId  String   @map("shopping_order_id") @db.Uuid
+  agentId          String   @map("agent_id") @db.Uuid
+  receiptImage     String   @map("receipt_image")
+  receiptReference String?  @map("receipt_reference")
+  purchaseAmount   BigInt   @map("purchase_amount_kobo")
+  uploadedAt       DateTime @default(now()) @map("uploaded_at")
+
+  shoppingOrder ShoppingOrder @relation(fields: [shoppingOrderId], references: [id], onDelete: Restrict)
+  agent         Admin         @relation(fields: [agentId], references: [id], onDelete: Restrict)
+
+  @@index([shoppingOrderId, uploadedAt])
+  @@map("shopping_receipts")
+}
+
+model ShoppingTransaction {
+  id              String   @id @default(uuid()) @db.Uuid
+  shoppingOrderId String   @map("shopping_order_id") @db.Uuid
+  agentId         String?  @map("agent_id") @db.Uuid
+  transactionType String   @map("transaction_type")
+  amount          BigInt   @map("amount_kobo")
+  direction       String
+  reference       String   @unique
+  paymentMethod   String   @map("payment_method")
+  description     String   @default("")
+  createdBy       String?  @map("created_by") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  shoppingOrder ShoppingOrder @relation(fields: [shoppingOrderId], references: [id], onDelete: Restrict)
+  agent         Admin?        @relation(fields: [agentId], references: [id], onDelete: SetNull)
+
+  @@index([shoppingOrderId, createdAt])
+  @@index([agentId, createdAt])
+  @@map("shopping_transactions")
+}
+
+model ShoppingFloat {
+  id              String    @id @default(uuid()) @db.Uuid
+  shoppingOrderId String    @map("shopping_order_id") @db.Uuid
+  agentProfileId  String    @map("agent_profile_id") @db.Uuid
+  amountAllocated BigInt    @map("amount_allocated_kobo")
+  amountSpent     BigInt    @default(0) @map("amount_spent_kobo")
+  status          String    @default("allocated")
+  reference       String    @unique
+  allocatedBy     String?   @map("allocated_by") @db.Uuid
+  allocatedAt     DateTime  @default(now()) @map("allocated_at")
+  reconciledAt    DateTime? @map("reconciled_at")
+  notes           String    @default("")
+
+  shoppingOrder ShoppingOrder @relation(fields: [shoppingOrderId], references: [id], onDelete: Restrict)
+  agent         AgentProfile  @relation(fields: [agentProfileId], references: [id], onDelete: Restrict)
+  allocator     Admin?        @relation("ShoppingFloatAllocator", fields: [allocatedBy], references: [id], onDelete: SetNull)
+
+  @@index([agentProfileId, status, allocatedAt])
+  @@index([shoppingOrderId, allocatedAt])
+  @@map("shopping_floats")
+}
+
+model ParcelOrder {
+  id                        String            @id @default(uuid()) @db.Uuid
+  customerId                String            @map("customer_id") @db.Uuid
+  orderReference            String            @unique @map("order_reference")
+  status                    ParcelOrderStatus @default(pending_payment)
+  paymentStatus             GoPaymentStatus   @default(pending) @map("payment_status")
+  senderName                String            @map("sender_name")
+  senderPhone               String            @map("sender_phone")
+  pickupAddress             Json              @map("pickup_address")
+  pickupInstructions        String            @default("") @map("pickup_instructions")
+  recipientName             String            @map("recipient_name")
+  recipientPhone            String            @map("recipient_phone")
+  destinationAddress        Json              @map("destination_address")
+  deliveryInstructions      String            @default("") @map("delivery_instructions")
+  parcelDescription         String            @map("parcel_description")
+  image                     String?
+  parcelSize                String            @map("parcel_size")
+  weightGrams               Int               @map("weight_grams")
+  dimensions                Json              @default("{}")
+  specialHandling           String            @default("") @map("special_handling")
+  restrictionsAcceptedAt    DateTime          @map("restrictions_accepted_at")
+  restrictionsPolicyVersion String            @map("restrictions_policy_version")
+  quotedDistanceMeters      Int               @map("quoted_distance_meters")
+  pricingBreakdown          Json              @map("pricing_breakdown")
+  quotedTotal               BigInt            @map("quoted_total_kobo")
+  amountRefunded            BigInt            @default(0) @map("amount_refunded_kobo")
+  serviceFee                BigInt            @map("service_fee_kobo")
+  deliveryFee               BigInt            @map("delivery_fee_kobo")
+  assignedRiderId           String?           @map("assigned_rider_id") @db.Uuid
+  logisticsDeliveryId       String?           @map("logistics_delivery_id") @db.Uuid
+  pickupVerifiedAt          DateTime?         @map("pickup_verified_at")
+  deliveryVerifiedAt        DateTime?         @map("delivery_verified_at")
+  createdAt                 DateTime          @default(now()) @map("created_at")
+  updatedAt                 DateTime          @updatedAt @map("updated_at")
+
+  customer         User                 @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  paymentAttempts  PaymentAttempt[]
+  financialEntries Transaction[]
+  logistics        GoLogisticsDelivery?
+
+  @@index([customerId, createdAt])
+  @@index([status, createdAt])
+  @@map("parcel_orders")
+}
+
+model GoLogisticsDelivery {
+  id                   String    @id @default(uuid()) @db.Uuid
+  provider             String    @default("samka")
+  source               String    @default("MelaChow")
+  sourceOrderId        String    @unique @map("source_order_id")
+  sourceOrderReference String    @map("source_order_reference")
+  shoppingOrderId      String?   @unique @map("shopping_order_id") @db.Uuid
+  parcelOrderId        String?   @unique @map("parcel_order_id") @db.Uuid
+  externalDeliveryId   String?   @unique @map("external_delivery_id") @db.Uuid
+  assignedRiderId      String?   @map("assigned_rider_id")
+  externalStatus       Int?      @map("external_status")
+  dispatchStatus       String    @default("pending") @map("dispatch_status")
+  attempts             Int       @default(0)
+  nextAttemptAt        DateTime  @default(now()) @map("next_attempt_at")
+  lastAttemptAt        DateTime? @map("last_attempt_at")
+  lastSyncedAt         DateTime? @map("last_synced_at")
+  lastError            String?   @map("last_error")
+  resolutionStatus     String    @default("open") @map("resolution_status")
+  resolutionNotes      String?   @map("resolution_notes")
+  resolvedAt           DateTime? @map("resolved_at")
+  resolvedBy           String?   @map("resolved_by") @db.Uuid
+  requestPayload       Json?     @map("request_payload")
+  responsePayload      Json?     @map("response_payload")
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
+
+  shoppingOrder ShoppingOrder? @relation(fields: [shoppingOrderId], references: [id], onDelete: Cascade)
+  parcelOrder   ParcelOrder?   @relation(fields: [parcelOrderId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, sourceOrderId])
+  @@index([dispatchStatus, nextAttemptAt])
+  @@index([resolutionStatus, externalStatus])
+  @@map("go_logistics_deliveries")
+}
+
+model GoVerificationCode {
+  id              String    @id @default(uuid()) @db.Uuid
+  sourceOrderId   String    @map("source_order_id") @db.Uuid
+  service         GoServiceType
+  codeType        String    @map("code_type")
+  codeHash        String    @map("code_hash")
+  assignedRiderId String?   @map("assigned_rider_id")
+  expiresAt       DateTime  @map("expires_at")
+  attempts        Int       @default(0)
+  maxAttempts     Int       @default(5) @map("max_attempts")
+  issuedBy        String?   @map("issued_by") @db.Uuid
+  issuedAt        DateTime  @default(now()) @map("issued_at")
+  validationAt    DateTime? @map("validation_at")
+  verifiedAt      DateTime? @map("verified_at")
+  revokedAt       DateTime? @map("revoked_at")
+
+  @@index([sourceOrderId, codeType, issuedAt], map: "go_verification_order_code_issued_idx")
+  @@index([expiresAt, verifiedAt], map: "go_verification_expiry_verify_idx")
+  @@map("go_verification_codes")
+}
+
+model GoAuditEvent {
+  id         String   @id @default(uuid()) @db.Uuid
+  actorId    String?  @map("actor_id") @db.Uuid
+  actorRole  String   @map("actor_role")
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String   @map("entity_id")
+  details    Json     @default("{}")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([entityType, entityId, createdAt])
+  @@index([actorId, createdAt])
+  @@map("go_audit_events")
+}
+
+model GoPricingPolicy {
+  id                        String        @id @default(uuid()) @db.Uuid
+  service                   GoServiceType @unique
+  isEnabled                 Boolean       @default(false) @map("is_enabled")
+  baseFee                   BigInt?       @map("base_fee_kobo")
+  includedDistanceMeters    Int?          @map("included_distance_meters")
+  perKilometerFee           BigInt?       @map("per_kilometer_fee_kobo")
+  minimumFee                BigInt?       @map("minimum_fee_kobo")
+  maximumFee                BigInt?       @map("maximum_fee_kobo")
+  serviceFee                BigInt?       @map("service_fee_kobo")
+  maximumWeightGrams        Int?          @map("maximum_weight_grams")
+  maximumDimensions         Json?         @map("maximum_dimensions")
+  prohibitedItems           Json          @default("[]") @map("prohibited_items")
+  restrictedItems           Json          @default("[]") @map("restricted_items")
+  restrictionsPolicyVersion String        @default("1") @map("restrictions_policy_version")
+  updatedBy                 String?       @map("updated_by") @db.Uuid
+  createdAt                 DateTime      @default(now()) @map("created_at")
+  updatedAt                 DateTime      @updatedAt @map("updated_at")
+
+  @@map("go_pricing_policies")
+}
 
 model CallSession {
   id                  String    @id @default(uuid()) @db.Uuid
@@ -2186,21 +2687,21 @@ model ReferralAttribution {
 }
 
 model RewardCreditLedger {
-  id                 String    @id @default(uuid()) @db.Uuid
-  userId             String    @map("user_id") @db.Uuid
-  source             String    @default("referral_referrer") // referral_referrer | referral_referee | admin_grant
-  sourceRefId        String    @unique @map("source_ref_id")
-  attributionId      String?   @map("attribution_id") @db.Uuid
-  originalAmountKobo Int       @map("original_amount_kobo")
-  remainingAmountKobo Int      @map("remaining_amount_kobo")
-  status             String    @default("active") // active | used | expired | revoked
-  expiresAt          DateTime  @map("expires_at")
-  expiringNotifiedAt DateTime? @map("expiring_notified_at")
-  revokedByAdminId   String?   @map("revoked_by_admin_id")
-  revokedReason      String    @default("") @map("revoked_reason")
-  redemptions        Json      @default("[]")
-  createdAt          DateTime  @default(now()) @map("created_at")
-  updatedAt          DateTime  @updatedAt @map("updated_at")
+  id                  String    @id @default(uuid()) @db.Uuid
+  userId              String    @map("user_id") @db.Uuid
+  source              String    @default("referral_referrer") // referral_referrer | referral_referee | admin_grant
+  sourceRefId         String    @unique @map("source_ref_id")
+  attributionId       String?   @map("attribution_id") @db.Uuid
+  originalAmountKobo  Int       @map("original_amount_kobo")
+  remainingAmountKobo Int       @map("remaining_amount_kobo")
+  status              String    @default("active") // active | used | expired | revoked
+  expiresAt           DateTime  @map("expires_at")
+  expiringNotifiedAt  DateTime? @map("expiring_notified_at")
+  revokedByAdminId    String?   @map("revoked_by_admin_id")
+  revokedReason       String    @default("") @map("revoked_reason")
+  redemptions         Json      @default("[]")
+  createdAt           DateTime  @default(now()) @map("created_at")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
 
   @@index([userId, status, expiresAt])
   @@index([status, expiresAt])
