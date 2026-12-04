@@ -29,7 +29,7 @@ router.get("/autocomplete", optionalAuth, autocompleteFoods);
  * @desc  Get trending searches
  * @access Public
  */
-router.get("/trending", getTrendingSearches);
+router.get("/trending", optionalAuth, getTrendingSearches);
 
 /**
  * @route GET /api/foods/search-analytics

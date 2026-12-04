@@ -9,14 +9,14 @@ import {
     getCommissionLedger,
     assignRiderToOrder
 } from "../../controller/Admin/order_management/adminOrder.controller.js";
-import { adminAuth } from "../../middleware/adminAuth.js";
+import { adminAuth, financeAdminOnly } from "../../middleware/adminAuth.js";
 
 const router = express.Router();
 
 // Specific routes first to avoid parameter collision
 router.get("/stats", adminAuth, getOrderStats);
 router.get("/platform-managed", adminAuth, getPlatformManagedOrders);
-router.get("/commission-ledger", adminAuth, getCommissionLedger);
+router.get("/commission-ledger", financeAdminOnly, getCommissionLedger);
 
 // List and single item routes
 router.get("/", adminAuth, getAllOrders);

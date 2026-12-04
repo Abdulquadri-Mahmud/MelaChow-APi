@@ -402,7 +402,15 @@ export const postgresOrderCreationRepository = {
             vendorDeliveryFees: { include: { restaurant: { select: { legacyMongoId: true } } } },
           },
         });
-        if (existing) return { order: orderShape(existing), idempotent: true };
+        if (existing) {
+          if (existing.userId !== customerId) {
+            const err = new Error("Idempotency key belongs to another user.");
+            err.code = "IDEMPOTENCY_KEY_CONFLICT";
+            err.statusCode = 409;
+            throw err;
+          }
+          return { order: orderShape(existing), idempotent: true };
+        }
       }
 
       const { normalizedItems, vendorItemsMap } = await normalizeOrderItems(tx, items);
@@ -447,24 +455,48 @@ export const postgresOrderCreationRepository = {
 
       const subtotal = normalizedItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
       const originalDeliveryFee = totalDeliveryFee;
+      const priorPaidOrderCount = await tx.order.count({
+        where: { userId: customerId, paymentStatus: "paid" },
+      });
+      const isNewCustomer = priorPaidOrderCount === 0;
       let freeDeliveryPromo = { eligible: false, reason: "no_active_promo" };
       let vendorDeliveryPromo = { applied: false, reason: "no_active_promo" };
       let selectedPromo = null;
       if (originalDeliveryFee > 0 && vendorIds.length === 1) {
         const vendorId = vendorIds[0], now = new Date(), staleBefore = new Date(Date.now() - 45 * 60 * 1000);
         const vendorPromo = await tx.vendorDeliveryPromo.findFirst({ where: { vendorId, isActive: true, OR: [{ startsAt: null }, { startsAt: { lte: now } }], AND: [{ OR: [{ endsAt: null }, { endsAt: { gte: now } }] }] }, orderBy: { createdAt: "desc" } });
-        if (vendorPromo && (vendorPromo.maxOrders == null || vendorPromo.usedOrders < vendorPromo.maxOrders)) {
+        const vendorWithinBudget = !vendorPromo || vendorPromo.totalBudget == null || Number(vendorPromo.spentAmount || 0) + originalDeliveryFee <= Number(vendorPromo.totalBudget);
+        if (vendorPromo && vendorWithinBudget && (vendorPromo.maxOrders == null || vendorPromo.usedOrders < vendorPromo.maxOrders)) {
           const identities=[{userId:customerId},promoIdentity.hashedDeviceId?{hashedDeviceId:promoIdentity.hashedDeviceId}:null,promoIdentity.phoneHash?{phoneHash:promoIdentity.phoneHash}:null].filter(Boolean);
           let prior=await tx.vendorDeliveryClaim.findFirst({where:{promoId:vendorPromo.id,OR:identities},include:{order:true}});
-          if(prior&&(!prior.order||["failed","refunded"].includes(prior.order.paymentStatus)||prior.order.orderStatus==="cancelled"||(prior.order.paymentStatus==="pending"&&prior.order.createdAt<staleBefore))){await tx.vendorDeliveryClaim.delete({where:{id:prior.id}});await tx.vendorDeliveryPromo.updateMany({where:{id:vendorPromo.id,usedOrders:{gt:0}},data:{usedOrders:{decrement:1}}});prior=null;}
+          if(prior&&(!prior.order||["failed","refunded"].includes(prior.order.paymentStatus)||prior.order.orderStatus==="cancelled"||(prior.order.paymentStatus==="pending"&&prior.order.createdAt<staleBefore))){
+            const priorWaived = Number(prior.waivedAmount || 0);
+            await tx.vendorDeliveryClaim.delete({where:{id:prior.id}});
+            await tx.vendorDeliveryPromo.updateMany({where:{id:vendorPromo.id,usedOrders:{gt:0}},data:{usedOrders:{decrement:1}}});
+            if (priorWaived > 0) {
+              const nextSpent = Math.max(0, Number(vendorPromo.spentAmount || 0) - priorWaived);
+              await tx.vendorDeliveryPromo.update({ where: { id: vendorPromo.id }, data: { spentAmount: BigInt(nextSpent) } });
+            }
+            prior=null;
+          }
           if(!prior){selectedPromo={type:"vendor",row:vendorPromo};vendorDeliveryPromo={applied:true,promoId:vendorPromo.legacyMongoId||vendorPromo.id,vendorId,hashedDeviceId:promoIdentity.hashedDeviceId||null,phoneHash:promoIdentity.phoneHash||null,originalDeliveryFee:originalDeliveryFee/100,claimed:false};}
         }
         if(!selectedPromo){
           const platformPromo=await tx.freeDeliveryPromo.findFirst({where:{isActive:true,OR:[{startsAt:null},{startsAt:{lte:now}}],AND:[{OR:[{endsAt:null},{endsAt:{gte:now}}]}]},orderBy:{createdAt:"desc"}});
-          if(platformPromo&&(platformPromo.maxOrders==null||platformPromo.usedOrders<platformPromo.maxOrders)){
+          const platformWithinBudget = !platformPromo || platformPromo.totalBudget == null || Number(platformPromo.spentAmount || 0) + originalDeliveryFee <= Number(platformPromo.totalBudget);
+          if(platformPromo && platformWithinBudget && (platformPromo.maxOrders==null||platformPromo.usedOrders<platformPromo.maxOrders)){
             const identities=[{userId:customerId},promoIdentity.hashedDeviceId?{hashedDeviceId:promoIdentity.hashedDeviceId}:null,promoIdentity.phoneHash?{phoneHash:promoIdentity.phoneHash}:null].filter(Boolean);
             let prior=await tx.freeDeliveryClaim.findFirst({where:{promoId:platformPromo.id,OR:identities},include:{order:true}});
-            if(prior&&(!prior.order||["failed","refunded"].includes(prior.order.paymentStatus)||prior.order.orderStatus==="cancelled"||(prior.order.paymentStatus==="pending"&&prior.order.createdAt<staleBefore))){await tx.freeDeliveryClaim.delete({where:{id:prior.id}});await tx.freeDeliveryPromo.updateMany({where:{id:platformPromo.id,usedOrders:{gt:0}},data:{usedOrders:{decrement:1}}});prior=null;}
+            if(prior&&(!prior.order||["failed","refunded"].includes(prior.order.paymentStatus)||prior.order.orderStatus==="cancelled"||(prior.order.paymentStatus==="pending"&&prior.order.createdAt<staleBefore))){
+              const priorWaived = Number(prior.waivedAmount || 0);
+              await tx.freeDeliveryClaim.delete({where:{id:prior.id}});
+              await tx.freeDeliveryPromo.updateMany({where:{id:platformPromo.id,usedOrders:{gt:0}},data:{usedOrders:{decrement:1}}});
+              if (priorWaived > 0) {
+                const nextSpent = Math.max(0, Number(platformPromo.spentAmount || 0) - priorWaived);
+                await tx.freeDeliveryPromo.update({ where: { id: platformPromo.id }, data: { spentAmount: BigInt(nextSpent) } });
+              }
+              prior=null;
+            }
             if(!prior){const hashedIp=crypto.createHash("sha256").update(rawIp||"unknown").digest("hex");const ipCount=await tx.freeDeliveryClaim.count({where:{hashedIp}});if(ipCount<5){selectedPromo={type:"platform",row:platformPromo,hashedIp};freeDeliveryPromo={eligible:true,promoId:platformPromo.legacyMongoId||platformPromo.id,hashedIp,hashedDeviceId:promoIdentity.hashedDeviceId||null,phoneHash:promoIdentity.phoneHash||null,originalDeliveryFee:originalDeliveryFee/100,claimed:false};}}
           }
         }
@@ -474,6 +506,7 @@ export const postgresOrderCreationRepository = {
       let total = subtotal + totalDeliveryFee + serviceFee;
       let appliedDiscount = null;
       let reservedDiscount = null;
+      let reservedDiscountAmountKobo = 0;
       if (discountCode) {
         const discount = await tx.discount.findUnique({ where: { code: String(discountCode).trim().toUpperCase() } });
         const now = new Date();
@@ -498,9 +531,13 @@ export const postgresOrderCreationRepository = {
         }
         if (discount.maxDiscountAmount != null) discountAmount = Math.min(discountAmount, discount.maxDiscountAmount);
         discountAmount = Math.min(discountAmount, discount.scope === "DELIVERY_FEE" ? totalDeliveryFee : subtotal);
+        if (discount.totalBudget != null && Number(discount.spentAmount || 0) + discountAmount > Number(discount.totalBudget)) {
+          throw new Error("Discount Error: Promo budget has been exhausted");
+        }
         total -= discountAmount;
-        appliedDiscount = { code: discount.code, type: discount.type, amount: discountAmount / 100, scope: discount.scope, label: discount.description || discount.code, fundedBy: discount.fundedBy };
+        appliedDiscount = { code: discount.code, type: discount.type, campaignType: discount.campaignType || "COUPON", amount: discountAmount / 100, scope: discount.scope, label: discount.description || discount.code, fundedBy: discount.fundedBy };
         reservedDiscount = discount;
+        reservedDiscountAmountKobo = discountAmount;
       }
       const finalOrderCode = orderCode || generateOrderCode();
       const orderUuid = crypto.randomUUID();
@@ -613,20 +650,136 @@ export const postgresOrderCreationRepository = {
         },
       });
 
-      if(selectedPromo?.type==="vendor"){
-        const claimed=await tx.vendorDeliveryPromo.updateMany({where:{id:selectedPromo.row.id,isActive:true,...(selectedPromo.row.maxOrders!=null?{usedOrders:{lt:selectedPromo.row.maxOrders}}:{})},data:{usedOrders:{increment:1}}});if(claimed.count!==1)throw new Error("Vendor delivery promo is no longer available");
-        await tx.vendorDeliveryClaim.create({data:{promoId:selectedPromo.row.id,vendorId:vendorIds[0],userId:customerId,orderId:order.id,hashedDeviceId:promoIdentity.hashedDeviceId||null,phoneHash:promoIdentity.phoneHash||null,metadata:{deliveryFeeWaived:originalDeliveryFee/100}}});vendorDeliveryPromo.claimed=true;
-        if(selectedPromo.row.maxOrders!=null&&selectedPromo.row.usedOrders+1>=selectedPromo.row.maxOrders){await tx.vendorDeliveryPromo.update({where:{id:selectedPromo.row.id},data:{isActive:false}});await tx.vendor.update({where:{id:vendorIds[0]},data:{hasActiveDeliveryPromo:false}});}
-      }else if(selectedPromo?.type==="platform"){
-        const claimed=await tx.freeDeliveryPromo.updateMany({where:{id:selectedPromo.row.id,isActive:true,...(selectedPromo.row.maxOrders!=null?{usedOrders:{lt:selectedPromo.row.maxOrders}}:{})},data:{usedOrders:{increment:1}}});if(claimed.count!==1)throw new Error("Free delivery promo is no longer available");
-        await tx.freeDeliveryClaim.create({data:{promoId:selectedPromo.row.id,userId:customerId,orderId:order.id,hashedIp:selectedPromo.hashedIp,hashedDeviceId:promoIdentity.hashedDeviceId||null,phoneHash:promoIdentity.phoneHash||null,metadata:{deliveryFeeWaived:originalDeliveryFee/100}}});freeDeliveryPromo.claimed=true;
+      if (selectedPromo?.type === "vendor") {
+        const promoBudget = selectedPromo.row.totalBudget == null ? null : Number(selectedPromo.row.totalBudget);
+        const claimed = await tx.vendorDeliveryPromo.updateMany({
+          where: {
+            id: selectedPromo.row.id,
+            isActive: true,
+            ...(selectedPromo.row.maxOrders != null ? { usedOrders: { lt: selectedPromo.row.maxOrders } } : {}),
+            ...(promoBudget != null ? { spentAmount: { lte: BigInt(Math.max(0, promoBudget - originalDeliveryFee)) } } : {}),
+          },
+          data: {
+            usedOrders: { increment: 1 },
+            spentAmount: { increment: BigInt(originalDeliveryFee) },
+          },
+        });
+        if (claimed.count !== 1) throw new Error("Vendor delivery promo is no longer available");
+        await tx.vendorDeliveryClaim.create({
+          data: {
+            promoId: selectedPromo.row.id,
+            vendorId: vendorIds[0],
+            userId: customerId,
+            orderId: order.id,
+            hashedDeviceId: promoIdentity.hashedDeviceId || null,
+            phoneHash: promoIdentity.phoneHash || null,
+            waivedAmount: originalDeliveryFee,
+            orderTotal: total,
+            isNewCustomer,
+            metadata: { deliveryFeeWaived: originalDeliveryFee / 100 },
+          },
+        });
+        vendorDeliveryPromo.claimed = true;
+        const nextUsed = selectedPromo.row.usedOrders + 1;
+        const nextSpent = Number(selectedPromo.row.spentAmount || 0) + originalDeliveryFee;
+        const hitOrderLimit = selectedPromo.row.maxOrders != null && nextUsed >= selectedPromo.row.maxOrders;
+        const hitBudgetLimit = promoBudget != null && nextSpent >= promoBudget;
+        if (hitOrderLimit || hitBudgetLimit) {
+          await tx.vendorDeliveryPromo.update({
+            where: { id: selectedPromo.row.id },
+            data: { isActive: false, exhaustedAt: new Date() },
+          });
+          await tx.vendor.update({ where: { id: vendorIds[0] }, data: { hasActiveDeliveryPromo: false } });
+        }
+      } else if (selectedPromo?.type === "platform") {
+        const promoBudget = selectedPromo.row.totalBudget == null ? null : Number(selectedPromo.row.totalBudget);
+        const claimed = await tx.freeDeliveryPromo.updateMany({
+          where: {
+            id: selectedPromo.row.id,
+            isActive: true,
+            ...(selectedPromo.row.maxOrders != null ? { usedOrders: { lt: selectedPromo.row.maxOrders } } : {}),
+            ...(promoBudget != null ? { spentAmount: { lte: BigInt(Math.max(0, promoBudget - originalDeliveryFee)) } } : {}),
+          },
+          data: {
+            usedOrders: { increment: 1 },
+            spentAmount: { increment: BigInt(originalDeliveryFee) },
+          },
+        });
+        if (claimed.count !== 1) throw new Error("Free delivery promo is no longer available");
+        await tx.freeDeliveryClaim.create({
+          data: {
+            promoId: selectedPromo.row.id,
+            userId: customerId,
+            orderId: order.id,
+            hashedIp: selectedPromo.hashedIp,
+            hashedDeviceId: promoIdentity.hashedDeviceId || null,
+            phoneHash: promoIdentity.phoneHash || null,
+            waivedAmount: originalDeliveryFee,
+            orderTotal: total,
+            isNewCustomer,
+            metadata: { deliveryFeeWaived: originalDeliveryFee / 100 },
+          },
+        });
+        freeDeliveryPromo.claimed = true;
+        const nextUsed = selectedPromo.row.usedOrders + 1;
+        const nextSpent = Number(selectedPromo.row.spentAmount || 0) + originalDeliveryFee;
+        const hitOrderLimit = selectedPromo.row.maxOrders != null && nextUsed >= selectedPromo.row.maxOrders;
+        const hitBudgetLimit = promoBudget != null && nextSpent >= promoBudget;
+        if (hitOrderLimit || hitBudgetLimit) {
+          await tx.freeDeliveryPromo.update({
+            where: { id: selectedPromo.row.id },
+            data: { isActive: false, exhaustedAt: new Date() },
+          });
+        }
       }
-      if(selectedPromo){await tx.order.update({where:{id:order.id},data:{freeDeliveryPromo,vendorDeliveryPromo}});order.freeDeliveryPromo=freeDeliveryPromo;order.vendorDeliveryPromo=vendorDeliveryPromo;}
+      if (selectedPromo) {
+        await tx.order.update({ where: { id: order.id }, data: { freeDeliveryPromo, vendorDeliveryPromo } });
+        order.freeDeliveryPromo = freeDeliveryPromo;
+        order.vendorDeliveryPromo = vendorDeliveryPromo;
+      }
 
       if (reservedDiscount) {
-        const claimed = await tx.discount.updateMany({ where: { id: reservedDiscount.id, ...(reservedDiscount.usageLimit != null ? { usageCount: { lt: reservedDiscount.usageLimit } } : {}) }, data: { usageCount: { increment: 1 } } });
-        if (claimed.count !== 1) throw new Error("Discount Error: Discount usage limit reached");
-        await tx.discountUsage.create({ data: { discountId: reservedDiscount.id, userId: customerId, orderId: order.id, hashedDeviceId: promoIdentity.hashedDeviceId || null, phoneHash: promoIdentity.phoneHash || null } });
+        const discountBudget = reservedDiscount.totalBudget == null ? null : Number(reservedDiscount.totalBudget);
+        const claimed = await tx.discount.updateMany({
+          where: {
+            id: reservedDiscount.id,
+            isActive: true,
+            ...(reservedDiscount.usageLimit != null ? { usageCount: { lt: reservedDiscount.usageLimit } } : {}),
+            ...(discountBudget != null ? { spentAmount: { lte: BigInt(Math.max(0, discountBudget - reservedDiscountAmountKobo)) } } : {}),
+          },
+          data: {
+            usageCount: { increment: 1 },
+            spentAmount: { increment: BigInt(reservedDiscountAmountKobo) },
+          },
+        });
+        if (claimed.count !== 1) throw new Error("Discount Error: Promo budget or usage limit reached");
+        await tx.discountUsage.create({
+          data: {
+            discountId: reservedDiscount.id,
+            userId: customerId,
+            orderId: order.id,
+            hashedDeviceId: promoIdentity.hashedDeviceId || null,
+            phoneHash: promoIdentity.phoneHash || null,
+            discountAmount: reservedDiscountAmountKobo,
+            orderTotal: total,
+            isNewCustomer,
+          },
+        });
+        const nextUsage = reservedDiscount.usageCount + 1;
+        const nextSpent = Number(reservedDiscount.spentAmount || 0) + reservedDiscountAmountKobo;
+        const perUseKobo = reservedDiscount.perUseAmount != null
+          ? Number(reservedDiscount.perUseAmount)
+          : reservedDiscount.type === "FIXED"
+            ? Number(reservedDiscount.value || 0)
+            : 0;
+        const hitUsageLimit = reservedDiscount.usageLimit != null && nextUsage >= reservedDiscount.usageLimit;
+        const hitBudgetLimit = discountBudget != null && (nextSpent >= discountBudget || (perUseKobo > 0 && discountBudget - nextSpent < perUseKobo));
+        if (hitUsageLimit || hitBudgetLimit) {
+          await tx.discount.update({
+            where: { id: reservedDiscount.id },
+            data: { isActive: false, exhaustedAt: new Date() },
+          });
+        }
       }
 
       for (const vendorId of vendorIds) {

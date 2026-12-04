@@ -1,5 +1,5 @@
 import express from "express";
-import { superAdminOnly } from "../../middleware/adminAuth.js";
+import { financeAdminOnly } from "../../middleware/adminAuth.js";
 import {
   getAdminReferralsAttributions,
   getAdminReferralsConfig,
@@ -12,12 +12,13 @@ import {
 
 const router = express.Router();
 
-router.get("/config", superAdminOnly, getAdminReferralsConfig);
-router.patch("/config", superAdminOnly, patchAdminReferralsConfig);
-router.get("/overview", superAdminOnly, getAdminReferralsOverview);
-router.get("/attributions", superAdminOnly, getAdminReferralsAttributions);
-router.patch("/attributions/:id/review", superAdminOnly, reviewAdminReferral);
-router.post("/credits/:id/revoke", superAdminOnly, revokeAdminCredit);
-router.patch("/codes/:userId", superAdminOnly, patchAdminUserReferralCode);
+// Locked strictly to super-admin & finance-admin
+router.get("/config", financeAdminOnly, getAdminReferralsConfig);
+router.patch("/config", financeAdminOnly, patchAdminReferralsConfig);
+router.get("/overview", financeAdminOnly, getAdminReferralsOverview);
+router.get("/attributions", financeAdminOnly, getAdminReferralsAttributions);
+router.patch("/attributions/:id/review", financeAdminOnly, reviewAdminReferral);
+router.post("/credits/:id/revoke", financeAdminOnly, revokeAdminCredit);
+router.patch("/codes/:userId", financeAdminOnly, patchAdminUserReferralCode);
 
 export default router;

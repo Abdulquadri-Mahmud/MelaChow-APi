@@ -19,13 +19,19 @@ export const listPlatformDeliveryPromos = async (req, res) => {
 // Create a new platform delivery promo (or reactivate existing one)
 export const createPlatformDeliveryPromo = async (req, res) => {
   try {
-    const { name, totalSlots, startsAt, endsAt } = req.body;
+    const { name, totalSlots, totalBudget, estimatedFeePerOrder, startsAt, endsAt } = req.body;
     const now = new Date();
     const parsedStartsAt = startsAt ? new Date(startsAt) : now;
     const parsedEndsAt = endsAt ? new Date(endsAt) : null;
 
-    if (Number(totalSlots) < 1) {
+    if ((totalSlots == null || totalSlots === "") && (totalBudget == null || totalBudget === "")) {
+      return res.status(400).json({ success: false, message: "Provide totalSlots or totalBudget" });
+    }
+    if (totalSlots != null && totalSlots !== "" && Number(totalSlots) < 1) {
       return res.status(400).json({ success: false, message: "totalSlots must be a positive number" });
+    }
+    if (totalBudget != null && totalBudget !== "" && Number(totalBudget) <= 0) {
+      return res.status(400).json({ success: false, message: "totalBudget must be greater than zero" });
     }
 
     if (isNaN(parsedStartsAt.getTime())) {
@@ -36,7 +42,15 @@ export const createPlatformDeliveryPromo = async (req, res) => {
       return res.status(400).json({ success: false, message: "endsAt must be after startsAt" });
     }
     if (usePostgresPromoWrites()) {
-      const result = await promoRepository.createPlatform({ name, totalSlots, startsAt: parsedStartsAt, endsAt: parsedEndsAt });
+      const result = await promoRepository.createPlatform({
+        name,
+        totalSlots,
+        totalBudget,
+        estimatedFeePerOrder,
+        startsAt: parsedStartsAt,
+        endsAt: parsedEndsAt,
+        createdByAdminId: req.postgresAdminId || null,
+      });
       if (result.error === "active_exists") return res.status(400).json({ success: false, message: "A platform delivery promo is already active. Deactivate it first." });
       return res.status(201).json({ success: true, promo: result.promo });
     }
@@ -158,12 +172,14 @@ export const getPlatformPromoStats = async (req, res) => {
 export const updatePlatformDeliveryPromo = async (req, res) => {
   try {
     const { promoId } = req.params;
-    const { totalSlots, startsAt, endsAt, name } = req.body;
+    const { totalSlots, totalBudget, estimatedFeePerOrder, startsAt, endsAt, name } = req.body;
     if (usePostgresPromoWrites()) {
-      if (totalSlots !== undefined && (!Number.isFinite(Number(totalSlots)) || Number(totalSlots) < 1)) return res.status(400).json({ success: false, message: "totalSlots must be a positive number" });
+      if (totalSlots !== undefined && totalSlots !== null && totalSlots !== "" && (!Number.isFinite(Number(totalSlots)) || Number(totalSlots) < 1)) return res.status(400).json({ success: false, message: "totalSlots must be a positive number" });
+      if (totalBudget !== undefined && totalBudget !== null && totalBudget !== "" && (!Number.isFinite(Number(totalBudget)) || Number(totalBudget) <= 0)) return res.status(400).json({ success: false, message: "totalBudget must be greater than 0" });
+      if (estimatedFeePerOrder !== undefined && estimatedFeePerOrder !== null && estimatedFeePerOrder !== "" && (!Number.isFinite(Number(estimatedFeePerOrder)) || Number(estimatedFeePerOrder) <= 0)) return res.status(400).json({ success: false, message: "estimatedFeePerOrder must be greater than 0" });
       if (endsAt !== undefined && (Number.isNaN(new Date(endsAt).getTime()) || new Date(endsAt) <= new Date())) return res.status(400).json({ success: false, message: "endsAt must be a future date" });
       if (startsAt !== undefined && Number.isNaN(new Date(startsAt).getTime())) return res.status(400).json({ success: false, message: "Invalid startsAt date" });
-      const result = await promoRepository.updatePlatform(promoId, { totalSlots, startsAt, endsAt, name });
+      const result = await promoRepository.updatePlatform(promoId, { totalSlots, totalBudget, estimatedFeePerOrder, startsAt, endsAt, name });
       if (result.error === "not_found") return res.status(404).json({ success: false, message: "Promo not found" });
       if (result.error === "inactive") return res.status(400).json({ success: false, message: "Cannot update a deactivated promo. Reactivate it first." });
       if (result.error === "below_used") return res.status(400).json({ success: false, message: `Cannot reduce totalSlots below ${result.usedSlots} claimed slots` });

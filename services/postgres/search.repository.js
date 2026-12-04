@@ -1,7 +1,16 @@
 import prisma from "../../config/prisma.js";
 import { getGlobalDeliveryConfig } from "../deliveryPricing.service.js";
+import { nearbyVendorsRepository } from "./nearbyVendors.repository.js";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const hasCoord = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value));
+const isValidLatLng = (lat, lng) =>
+  hasCoord(lat) &&
+  hasCoord(lng) &&
+  Number(lat) >= -90 &&
+  Number(lat) <= 90 &&
+  Number(lng) >= -180 &&
+  Number(lng) <= 180;
 
 const legacyId = (record) => record?.legacyMongoId || record?.id || null;
 
@@ -50,17 +59,19 @@ const resolveDeliveryFee = (vendor, config) => {
   return feeKobo / 100;
 };
 
-const restaurantShape = (vendor) => ({
+const restaurantShape = (vendor, nearbyMeta = null) => ({
   _id: legacyId(vendor),
   storeName: vendor?.storeName,
   logo: vendor?.logo,
   storeSlug: vendor?.storeSlug,
-  city: vendor?.address?.city,
-  state: vendor?.address?.state,
+  city: vendor?.address?.city || nearbyMeta?.address?.city,
+  state: vendor?.address?.state || nearbyMeta?.address?.state,
   rating: vendor?.rating,
   openingHours: vendor?.openingHours,
-  hasActiveDeliveryPromo: false,
-  activeDeliveryPromo: null,
+  distanceKm: nearbyMeta?.distanceKm ?? null,
+  estimatedDeliveryMinutes: nearbyMeta?.estimatedDeliveryMinutes ?? null,
+  hasActiveDeliveryPromo: Boolean(nearbyMeta?.hasActiveDeliveryPromo),
+  activeDeliveryPromo: nearbyMeta?.activeDeliveryPromo || null,
 });
 
 const portionSummaryShape = (portion) => ({
@@ -70,16 +81,28 @@ const portionSummaryShape = (portion) => ({
   is_default: portion.isDefault,
 });
 
-const searchItemShape = (item, { includePortions = true, deliveryConfig } = {}) => {
+const lookupNearbyMeta = (vendorMetaById, vendor) => {
+  if (!vendorMetaById || !vendor) return null;
+  return (
+    vendorMetaById.get(String(vendor.id || "")) ||
+    vendorMetaById.get(String(vendor.legacyMongoId || "")) ||
+    null
+  );
+};
+
+const searchItemShape = (item, { includePortions = true, deliveryConfig, vendorMetaById } = {}) => {
   const cheapest = (item.portions || [])[0];
+  const nearbyMeta = lookupNearbyMeta(vendorMetaById, item.vendor);
 
   return {
     _id: legacyId(item),
     name: item.name,
+    description: item.description || "",
     image: item.imageUrl || "",
     price: cheapest ? cheapest.price / 100 : null,
     portionLabel: cheapest?.label ?? null,
-    deliveryFee: resolveDeliveryFee(item.vendor, deliveryConfig),
+    deliveryFee: nearbyMeta?.deliveryFee ?? resolveDeliveryFee(item.vendor, deliveryConfig),
+    distanceKm: nearbyMeta?.distanceKm ?? null,
     item_type: item.itemType,
     dietary_type: item.dietaryType === "non_veg" ? "non-veg" : item.dietaryType,
     is_available: item.isAvailable ?? true,
@@ -90,31 +113,36 @@ const searchItemShape = (item, { includePortions = true, deliveryConfig } = {}) 
     portions: includePortions ? (item.portions || []).map(portionSummaryShape) : [],
     choiceGroups: [],
     platform_category: categoryPublicShape(item.platformCategory),
-    restaurant: restaurantShape(item.vendor),
+    restaurant: restaurantShape(item.vendor, nearbyMeta),
   };
 };
 
-const searchComboShape = (combo, deliveryConfig) => ({
-  _id: legacyId(combo),
-  name: combo.name,
-  image: combo.imageUrl || "",
-  price: combo.price / 100,
-  portionLabel: "Combo",
-  deliveryFee: resolveDeliveryFee(combo.vendor, deliveryConfig),
-  item_type: "combo",
-  dietary_type: combo.dietaryType === "non_veg" ? "non-veg" : combo.dietaryType,
-  is_available: combo.isAvailable ?? true,
-  is_in_stock: combo.isInStock ?? true,
-  rating: combo.rating || 0,
-  ratingCount: combo.ratingCount || 0,
-  tags: combo.tags || [],
-  portions: [],
-  choiceGroups: combo.choiceGroups || [],
-  platform_category: categoryPublicShape(combo.platformCategory),
-  restaurant: restaurantShape(combo.vendor),
-});
+const searchComboShape = (combo, deliveryConfig, vendorMetaById = null) => {
+  const nearbyMeta = lookupNearbyMeta(vendorMetaById, combo.vendor);
+  return {
+    _id: legacyId(combo),
+    name: combo.name,
+    description: combo.description || "",
+    image: combo.imageUrl || "",
+    price: combo.price / 100,
+    portionLabel: "Combo",
+    deliveryFee: nearbyMeta?.deliveryFee ?? resolveDeliveryFee(combo.vendor, deliveryConfig),
+    distanceKm: nearbyMeta?.distanceKm ?? null,
+    item_type: "combo",
+    dietary_type: combo.dietaryType === "non_veg" ? "non-veg" : combo.dietaryType,
+    is_available: combo.isAvailable ?? true,
+    is_in_stock: combo.isInStock ?? true,
+    rating: combo.rating || 0,
+    ratingCount: combo.ratingCount || 0,
+    tags: combo.tags || [],
+    portions: [],
+    choiceGroups: combo.choiceGroups || [],
+    platform_category: categoryPublicShape(combo.platformCategory),
+    restaurant: restaurantShape(combo.vendor, nearbyMeta),
+  };
+};
 
-const vendorSearchShape = (vendor) => ({
+const vendorSearchShape = (vendor, nearbyMeta = null) => ({
   _id: legacyId(vendor),
   storeName: vendor.storeName,
   logo: vendor.logo,
@@ -124,8 +152,11 @@ const vendorSearchShape = (vendor) => ({
   address: vendor.address,
   rating: vendor.rating,
   openingHours: vendor.openingHours,
+  distanceKm: nearbyMeta?.distanceKm ?? null,
+  estimatedDeliveryMinutes: nearbyMeta?.estimatedDeliveryMinutes ?? null,
+  deliveryFee: nearbyMeta?.deliveryFee ?? null,
   platformDeliveryFeeOverride: vendor.platformDeliveryFeeOverride,
-  hasActiveDeliveryPromo: vendor.hasActiveDeliveryPromo,
+  hasActiveDeliveryPromo: Boolean(nearbyMeta?.hasActiveDeliveryPromo ?? vendor.hasActiveDeliveryPromo),
 });
 
 const itemInclude = {
@@ -202,54 +233,106 @@ const orderByFor = (sort) => {
 };
 
 export const searchRepository = {
-  async resolveLocationVendors({ req, city: cityOverride, state: stateOverride } = {}) {
+  async resolveLocationVendors({
+    req,
+    city: cityOverride,
+    state: stateOverride,
+    addressId: addressIdOverride,
+    lat: latOverride,
+    lng: lngOverride,
+  } = {}) {
     let cityName = cityOverride || null;
     let stateName = stateOverride || null;
+    const addressId = addressIdOverride || req?.query?.addressId || null;
+    const lat = latOverride ?? req?.query?.lat ?? null;
+    const lng = lngOverride ?? req?.query?.lng ?? null;
 
-    if ((!cityName || !stateName) && req?.user?._id) {
+    let userId = null;
+    let savedAddress = null;
+    if (req?.user?._id) {
       const tokenId = String(req.user._id);
       const user = await prisma.user.findFirst({
         where: uuidPattern.test(tokenId) ? { id: tokenId } : { legacyMongoId: tokenId },
         include: { addresses: { orderBy: { createdAt: "asc" }, include: { city: true, state: true } } },
       });
-      const address = user?.addresses?.find((item) => item.isDefault) || user?.addresses?.[0];
-      cityName ||= address?.cityText || address?.city?.name || address?.cityName || null;
-      stateName ||= address?.stateText || address?.state?.name || address?.stateName || null;
+      userId = user?.id || null;
+      savedAddress = user?.addresses?.find((item) => item.isDefault) || user?.addresses?.[0] || null;
+      cityName ||= savedAddress?.cityText || savedAddress?.city?.name || savedAddress?.cityName || null;
+      stateName ||= savedAddress?.stateText || savedAddress?.state?.name || savedAddress?.stateName || null;
     }
 
-    if (!cityName && !stateName) return { vendorIds: null, userCity: null, userState: null };
+    const queryHasCoords = isValidLatLng(lat, lng);
+    const savedHasCoords = isValidLatLng(savedAddress?.latitude, savedAddress?.longitude);
+    const hasAnyLocationSignal = Boolean(
+      queryHasCoords || savedHasCoords || addressId || (cityName && stateName)
+    );
 
-    const state = stateName
-      ? await prisma.state.findFirst({ where: { name: { equals: stateName.trim(), mode: "insensitive" }, isActive: true } })
-      : null;
-    const city = cityName && state
-      ? await prisma.city.findFirst({ where: { name: { equals: cityName.trim(), mode: "insensitive" }, stateId: state.id, isActive: true } })
-      : null;
+    // Truly anonymous user with zero location context
+    if (!hasAnyLocationSignal && !cityName && !stateName) {
+      return {
+        vendorIds: null,
+        vendorMetaById: new Map(),
+        userCity: null,
+        userState: null,
+        radiusKm: null,
+      };
+    }
 
-    if (state && city) {
-      const vendors = await prisma.vendor.findMany({
-        where: { active: true, suspended: false, deletedAt: null, stateId: state.id, cityId: city.id },
-        select: { id: true },
-      });
-      if (vendors.length) {
-        return { vendorIds: vendors.map((vendor) => vendor.id), userCity: cityName, userState: stateName };
+    // Use the exact same admin-configured km radius + PostGIS/Haversine nearby vendor filter
+    // that powers Home ("Nearby Restaurants" / "Top Rated").
+    const globalConfig = await getGlobalDeliveryConfig();
+    const radiusKm = Number(globalConfig.discoveryDistanceKm || 15);
+    const nearbyVendors = await nearbyVendorsRepository.list({
+      city: cityName,
+      state: stateName,
+      addressId,
+      userId,
+      lat,
+      lng,
+    });
+
+    const vendorTokens = nearbyVendors.map((v) => String(v._id)).filter(Boolean);
+    const vendorMetaById = new Map();
+    if (!vendorTokens.length) {
+      return {
+        vendorIds: [],
+        vendorMetaById,
+        userCity: cityName,
+        userState: stateName,
+        radiusKm,
+      };
+    }
+
+    const uuidTokens = vendorTokens.filter((id) => uuidPattern.test(id));
+    const legacyTokens = vendorTokens.filter((id) => !uuidPattern.test(id));
+    const vendorRows = await prisma.vendor.findMany({
+      where: {
+        OR: [
+          ...(uuidTokens.length ? [{ id: { in: uuidTokens } }] : []),
+          ...(legacyTokens.length ? [{ legacyMongoId: { in: legacyTokens } }] : []),
+        ],
+      },
+      select: { id: true, legacyMongoId: true },
+    });
+
+    const nearbyByToken = new Map(nearbyVendors.map((v) => [String(v._id), v]));
+    const resolvedIds = [];
+    for (const row of vendorRows) {
+      const nearby = nearbyByToken.get(String(row.legacyMongoId || "")) || nearbyByToken.get(String(row.id));
+      if (nearby) {
+        vendorMetaById.set(String(row.id), nearby);
+        if (row.legacyMongoId) vendorMetaById.set(String(row.legacyMongoId), nearby);
       }
+      resolvedIds.push(row.id);
     }
 
-    // Some migrated vendors only have the legacy address JSON populated.
-    // Resolve that compatibility shape from PostgreSQL itself.
-    const vendors = await prisma.vendor.findMany({
-      where: { active: true, suspended: false, deletedAt: null },
-      select: { id: true, address: true },
-    });
-    const normalize = (value) => String(value || "").trim().toLowerCase();
-    const matches = vendors.filter((vendor) => {
-      const addressCity = vendor.address?.city || vendor.address?.cityName;
-      const addressState = vendor.address?.state || vendor.address?.stateName;
-      return (!cityName || normalize(addressCity) === normalize(cityName)) &&
-        (!stateName || normalize(addressState) === normalize(stateName));
-    });
-    return { vendorIds: matches.map((vendor) => vendor.id), userCity: cityName, userState: stateName };
+    return {
+      vendorIds: resolvedIds,
+      vendorMetaById,
+      userCity: cityName,
+      userState: stateName,
+      radiusKm,
+    };
   },
 
   async recordTrend(keyword, { city = null, state = null } = {}) {
@@ -275,17 +358,112 @@ export const searchRepository = {
     }
   },
 
-  async trending({ limit = 10, state = null } = {}) {
-    const rows = await prisma.searchTrend.findMany({
+  async trending({ limit = 10, state = null, vendorIds = null } = {}) {
+    const limitNum = Math.max(1, Math.min(20, Number(limit) || 10));
+    const resolvedVendorIds = vendorIds !== null ? await this.resolveVendorIds(vendorIds) : null;
+
+    // Customer location resolved but no deliverable restaurants within admin km radius
+    if (resolvedVendorIds !== null && resolvedVendorIds.length === 0) {
+      return [];
+    }
+
+    const trendRows = await prisma.searchTrend.findMany({
       where: {
         keyword: { not: "" },
-        ...(state ? { city: { state: { name: { equals: String(state).trim(), mode: "insensitive" } } } } : {}),
+        ...(state && resolvedVendorIds === null
+          ? { city: { state: { name: { equals: String(state).trim(), mode: "insensitive" } } } }
+          : {}),
       },
       orderBy: [{ count: "desc" }, { updatedAt: "desc" }],
-      take: Number(limit),
+      take: resolvedVendorIds !== null ? Math.max(50, limitNum * 6) : limitNum,
       select: { id: true, legacyMongoId: true, keyword: true, count: true, updatedAt: true },
     });
-    return rows.map((row) => ({ _id: legacyId(row), keyword: row.keyword, count: row.count, lastSearchedAt: row.updatedAt }));
+
+    if (resolvedVendorIds === null) {
+      return trendRows.map((row) => ({
+        _id: legacyId(row),
+        keyword: row.keyword,
+        count: row.count,
+        lastSearchedAt: row.updatedAt,
+      }));
+    }
+
+    // Scope popular searches strictly to foods/combos/restaurants available within admin's km range
+    const [nearbyMenus, nearbyCombos, nearbyVendors] = await Promise.all([
+      prisma.menuItem.findMany({
+        where: {
+          vendorId: { in: resolvedVendorIds },
+          isAvailable: true,
+          isInStock: true,
+          isArchived: false,
+        },
+        select: { id: true, name: true, description: true, tags: true, ratingCount: true, rating: true, updatedAt: true },
+        orderBy: [{ ratingCount: "desc" }, { rating: "desc" }, { createdAt: "desc" }],
+        take: 150,
+      }),
+      prisma.comboItem.findMany({
+        where: {
+          vendorId: { in: resolvedVendorIds },
+          isAvailable: true,
+          isInStock: true,
+          isArchived: false,
+        },
+        select: { id: true, name: true, description: true, tags: true, ratingCount: true, rating: true, updatedAt: true },
+        orderBy: [{ ratingCount: "desc" }, { rating: "desc" }, { createdAt: "desc" }],
+        take: 60,
+      }),
+      prisma.vendor.findMany({
+        where: { id: { in: resolvedVendorIds } },
+        select: { id: true, storeName: true, storeDescription: true },
+      }),
+    ]);
+
+    const searchableHaystacks = [
+      ...nearbyMenus.map((m) => `${m.name || ""} ${m.description || ""} ${(m.tags || []).join(" ")}`.toLowerCase()),
+      ...nearbyCombos.map((c) => `${c.name || ""} ${c.description || ""} ${(c.tags || []).join(" ")}`.toLowerCase()),
+      ...nearbyVendors.map((v) => `${v.storeName || ""} ${v.storeDescription || ""}`.toLowerCase()),
+    ];
+
+    const results = [];
+    const seen = new Set();
+
+    for (const row of trendRows) {
+      const kw = String(row.keyword || "").trim();
+      const lower = kw.toLowerCase();
+      if (lower.length < 2 || seen.has(lower)) continue;
+      if (searchableHaystacks.some((hay) => hay.includes(lower))) {
+        seen.add(lower);
+        results.push({
+          _id: legacyId(row),
+          keyword: kw,
+          count: row.count,
+          lastSearchedAt: row.updatedAt,
+        });
+        if (results.length >= limitNum) break;
+      }
+    }
+
+    // Top up with actual popular items from nearby restaurants so popular searches are never empty when restaurants exist nearby
+    if (results.length < limitNum) {
+      const nearbyCandidates = [...nearbyMenus, ...nearbyCombos].sort(
+        (a, b) => (b.ratingCount || 0) - (a.ratingCount || 0) || (b.rating || 0) - (a.rating || 0)
+      );
+      for (const item of nearbyCandidates) {
+        const label = String(item.name || "").trim();
+        const lower = label.toLowerCase();
+        if (lower.length < 2 || seen.has(lower)) continue;
+        seen.add(lower);
+        results.push({
+          _id: `nearby-${item.id}`,
+          keyword: label,
+          count: item.ratingCount || 1,
+          lastSearchedAt: item.updatedAt || new Date(),
+        });
+        if (results.length >= limitNum) break;
+      }
+    }
+
+    return results;
   },
 
   async analytics(period = "month") {
@@ -401,7 +579,15 @@ export const searchRepository = {
     });
   },
 
-  async autocomplete({ q, limit = 8, vendorIds = null, userCity = null, userState = null }) {
+  async autocomplete({
+    q,
+    limit = 8,
+    vendorIds = null,
+    vendorMetaById = null,
+    userCity = null,
+    userState = null,
+    radiusKm = null,
+  }) {
     const limitNum = Number(limit);
     const resolvedVendorIds = await this.resolveVendorIds(vendorIds);
     if (resolvedVendorIds !== null && resolvedVendorIds.length === 0) {
@@ -409,8 +595,8 @@ export const searchRepository = {
         success: true,
         count: 0,
         suggestions: [],
-        location: { city: userCity, state: userState },
-        message: `No results found in ${userCity || ""} ${userState || ""}`.trim(),
+        location: { city: userCity, state: userState, radiusKm },
+        message: "No matching foods or restaurants within your delivery radius",
       };
     }
 
@@ -441,22 +627,55 @@ export const searchRepository = {
     ]);
 
     const deliveryConfig = await getGlobalDeliveryConfig();
-    const suggestions = [
-      ...menus.map((item) => searchItemShape(item, { deliveryConfig })),
-      ...combos.map((combo) => searchComboShape(combo, deliveryConfig)),
-    ]
-      .sort((a, b) => (b.ratingCount || 0) - (a.ratingCount || 0))
-      .slice(0, limitNum);
+    const vendorSuggestions = vendorMatches
+      .map((vendor) => {
+        const meta = lookupNearbyMeta(vendorMetaById, vendor);
+        return {
+          _id: legacyId(vendor),
+          name: vendor.storeName,
+          type: "restaurant",
+          logo: vendor.logo || "",
+          rating: vendor.rating || 0,
+          ratingCount: vendor.ratingCount || 0,
+          distanceKm: meta?.distanceKm ?? null,
+        };
+      })
+      .sort((a, b) => (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity))
+      .slice(0, 3);
+
+    const foodSuggestions = [
+      ...menus.map((item) => searchItemShape(item, { deliveryConfig, vendorMetaById })),
+      ...combos.map((combo) => searchComboShape(combo, deliveryConfig, vendorMetaById)),
+    ].sort((a, b) => {
+      const distA = a.distanceKm ?? Infinity;
+      const distB = b.distanceKm ?? Infinity;
+      if (distA !== distB) return distA - distB;
+      return (b.ratingCount || 0) - (a.ratingCount || 0);
+    });
+
+    const suggestions = [...vendorSuggestions, ...foodSuggestions].slice(0, limitNum);
 
     return {
       success: true,
       count: suggestions.length,
       suggestions,
-      location: { city: userCity, state: userState },
+      location: { city: userCity, state: userState, radiusKm },
     };
   },
 
-  async search({ q, category, available, sort, page = 1, limit = 10, vendorIds = null, userCity = null, userState = null }) {
+  async search({
+    q,
+    category,
+    available,
+    sort,
+    page = 1,
+    limit = 10,
+    vendorIds = null,
+    vendorMetaById = null,
+    userCity = null,
+    userState = null,
+    radiusKm = null,
+  }) {
     const pageNum = Number(page);
     const limitNum = Number(limit);
     const skip = (pageNum - 1) * limitNum;
@@ -465,13 +684,14 @@ export const searchRepository = {
     if (resolvedVendorIds !== null && resolvedVendorIds.length === 0) {
       return {
         success: true,
-        message: `No vendors found in ${userCity || ""} ${userState || ""}`.trim(),
+        message: "No restaurants found within your delivery radius",
         count: 0,
         total: 0,
         data: [],
         vendors: [],
         city: userCity || "Unknown",
         state: userState || "Unknown",
+        radiusKm,
       };
     }
 
@@ -485,6 +705,7 @@ export const searchRepository = {
         vendors: [],
         city: userCity || "Unknown",
         state: userState || "Unknown",
+        radiusKm,
       };
     }
 
@@ -523,25 +744,35 @@ export const searchRepository = {
     const total = menusTotal + combosTotal;
     const deliveryConfig = await getGlobalDeliveryConfig();
     const data = [
-      ...menus.map((item) => searchItemShape(item, { deliveryConfig })),
-      ...combos.map((combo) => searchComboShape(combo, deliveryConfig)),
+      ...menus.map((item) => searchItemShape(item, { deliveryConfig, vendorMetaById })),
+      ...combos.map((combo) => searchComboShape(combo, deliveryConfig, vendorMetaById)),
     ]
       .sort((a, b) => {
-        if (sort === "rating_desc") return (b.ratingCount || 0) - (a.ratingCount || 0);
+        if (sort === "rating_desc") return (b.rating || 0) - (a.rating || 0) || (b.ratingCount || 0) - (a.ratingCount || 0);
+        if (sort !== "newest") {
+          const distA = a.distanceKm ?? Infinity;
+          const distB = b.distanceKm ?? Infinity;
+          if (distA !== distB) return distA - distB;
+        }
         return 0;
       })
       .slice(0, limitNum);
+
+    const shapedVendors = vendorMatches
+      .map((vendor) => vendorSearchShape(vendor, lookupNearbyMeta(vendorMetaById, vendor)))
+      .sort((a, b) => (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity) || (b.rating || 0) - (a.rating || 0));
 
     return {
       success: true,
       city: userCity || "Unknown",
       state: userState || "Unknown",
+      radiusKm,
       count: data.length,
       total,
       currentPage: pageNum,
       totalPages: Math.ceil(total / limitNum),
       data,
-      vendors: vendorMatches.map(vendorSearchShape),
+      vendors: shapedVendors,
     };
   },
 };

@@ -1,4 +1,7 @@
+import cloudinary from "../../config/cloudinary.js";
 import { samkaLogisticsAdmin } from "../../services/logistics/samkaLogisticsAdmin.service.js";
+import { syncAllVendorsToSamka } from "../../services/logistics/samkaBusinessSync.service.js";
+import { backfillSamkaFleetSettlements } from "../../services/logistics/samkaLogistics.service.js";
 
 const adminId = (req) => req.postgresAdminId || req.admin?.id || req.admin?._id;
 const sourceAdminId = (req) => {
@@ -18,7 +21,7 @@ const respond = (handler) => async (req, res) => {
     // An upstream Samka 401 is an integration credential/identity failure, not
     // a rejected MelaChow session. Never forward it as a browser-facing 401.
     const upstreamUnauthorized = error.status === 401;
-    const status = upstreamUnauthorized ? 502 : (error.status || 502);
+    const status = upstreamUnauthorized ? 502 : (error.status || error.statusCode || 502);
     return res.status(status).json({
       success: false,
       ...(upstreamUnauthorized ? { code: "SAMKA_UPSTREAM_UNAUTHORIZED", upstreamStatus: 401 } : {}),
@@ -29,7 +32,62 @@ const respond = (handler) => async (req, res) => {
   }
 };
 
+export const getBanks = respond(() => samkaLogisticsAdmin.getBanks());
+export const resolveBankAccount = respond((req) => samkaLogisticsAdmin.resolveBankAccount(req.body));
+export const verifyRiderEmail = respond((req) => samkaLogisticsAdmin.verifyRiderEmail(req.body));
+export const resendRiderVerification = respond((req) => samkaLogisticsAdmin.resendRiderVerification(req.body));
+export const uploadFleetDocument = async (req, res) => {
+  try {
+    if (!req.file || !req.file.buffer) {
+      return res.status(400).json({ success: false, message: "Please attach an image (JPEG, PNG, WebP) or PDF file." });
+    }
+    const cfg = cloudinary.config();
+    if (!cfg?.cloud_name || !cfg?.api_key || !cfg?.api_secret) {
+      return res.status(503).json({
+        success: false,
+        message: "Cloudinary is not configured on the API server (missing CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, or CLOUDINARY_API_SECRET).",
+      });
+    }
+    const result = await new Promise((resolve, reject) => {
+      const stream = cloudinary.uploader.upload_stream(
+        {
+          folder: "melachow/fleet/rider-documents",
+          resource_type: "auto",
+        },
+        (error, uploaded) => {
+          if (error) return reject(error);
+          return resolve(uploaded);
+        }
+      );
+      stream.end(req.file.buffer);
+    });
+    return res.status(200).json({
+      success: true,
+      data: {
+        url: result.secure_url,
+        publicId: result.public_id,
+        format: result.format,
+        bytes: result.bytes,
+      },
+    });
+  } catch (error) {
+    const detail =
+      error?.message ||
+      error?.error?.message ||
+      (typeof error === "string" ? error : "") ||
+      "Document upload failed.";
+    console.error("[samka-fleet-upload] Cloudinary upload failed:", error);
+    return res.status(500).json({ success: false, message: detail });
+  }
+};
 export const listRiders = respond((req) => samkaLogisticsAdmin.listRiders(adminId(req), req.query));
+export const createRider = respond((req) => samkaLogisticsAdmin.createRider(sourceAdminId(req), req.body));
+export const getFleetRevenue = respond((req) => samkaLogisticsAdmin.getFleetRevenue(adminId(req), req.query));
+export const syncBusinesses = respond((req) => {
+  sourceAdminId(req);
+  return syncAllVendorsToSamka();
+});
+export const backfillSettlements = respond(() => backfillSamkaFleetSettlements());
 export const getRider = respond((req) => samkaLogisticsAdmin.getRider(adminId(req), req.params.riderId));
 export const getRiderDeliveries = respond((req) => samkaLogisticsAdmin.getRiderDeliveries(adminId(req), req.params.riderId, req.query));
 export const getRiderWallet = respond((req) => samkaLogisticsAdmin.getRiderWallet(adminId(req), req.params.riderId));

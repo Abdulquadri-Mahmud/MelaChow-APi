@@ -114,7 +114,7 @@ export const scheduledPayoutQueue = new Queue(QUEUE_NAME, {
         //   so ops can inspect, replay, or alert on them.
         attempts: 3,
         backoff: { type: "exponential", delay: 30000 },
-        removeOnComplete: true,
+        removeOnComplete: { age: 86400 },
         removeOnFail: false,
     },
 });
@@ -302,8 +302,9 @@ const enqueueVendorPayouts = async (today) => {
     let vendorCount = 0;
 
     if (usePostgresPayoutWrites()) {
+        const minKobo = Math.round(VENDOR_PAYOUT_THRESHOLD * 100);
         const wallets = await prisma.wallet.findMany({
-            where: { ownerModel: "Vendor", balance: { gte: Math.round(VENDOR_PAYOUT_THRESHOLD * 100) } },
+            where: { ownerModel: "Vendor", balance: minKobo > 0 ? { gte: minKobo } : { gt: 0 } },
             select: { ownerId: true },
         });
         for (const wallet of wallets) {
@@ -318,7 +319,7 @@ const enqueueVendorPayouts = async (today) => {
 
     const vendorWallets = await Wallet.find({
         ownerModel: "Vendor",
-        balance: { $gte: VENDOR_PAYOUT_THRESHOLD },
+        balance: VENDOR_PAYOUT_THRESHOLD > 0 ? { $gte: VENDOR_PAYOUT_THRESHOLD } : { $gt: 0 },
     }).select("_id ownerId balance");
 
     for (const wallet of vendorWallets) {
@@ -366,8 +367,9 @@ const enqueueRiderPayouts = async (today) => {
     let riderCount = 0;
 
     if (usePostgresPayoutWrites()) {
+        const minKobo = Math.round(RIDER_PAYOUT_THRESHOLD * 100);
         const wallets = await prisma.wallet.findMany({
-            where: { ownerModel: "Rider", balance: { gte: Math.round(RIDER_PAYOUT_THRESHOLD * 100) } },
+            where: { ownerModel: "Rider", balance: minKobo > 0 ? { gte: minKobo } : { gt: 0 } },
             select: { ownerId: true },
         });
         for (const wallet of wallets) {

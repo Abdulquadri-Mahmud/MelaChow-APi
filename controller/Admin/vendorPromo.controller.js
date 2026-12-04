@@ -46,12 +46,22 @@ export const listVendorDeliveryPromos = async (req, res) => {
 export const createVendorDeliveryPromo = async (req, res) => {
   if (usePostgresPromoWrites()) {
     try {
-      const { vendorId, startsAt, endsAt, maxOrders, adminNote } = req.body;
+      const { vendorId, startsAt, endsAt, maxOrders, totalBudget, estimatedFeePerOrder, adminNote } = req.body;
       if (!vendorId || !startsAt || !endsAt) return res.status(400).json({ success: false, message: "vendorId, startsAt, and endsAt are required" });
       const parsedStartsAt = parseAdminLocalDate(startsAt), parsedEndsAt = parseAdminLocalDate(endsAt);
       if (!parsedStartsAt || !parsedEndsAt || Number.isNaN(parsedStartsAt.getTime()) || Number.isNaN(parsedEndsAt.getTime())) return res.status(400).json({ success: false, message: "startsAt and endsAt must be valid dates" });
       if (parsedEndsAt <= parsedStartsAt) return res.status(400).json({ success: false, message: "endsAt must be after startsAt" });
-      const result = await promoRepository.createVendor({ vendorId, startsAt: parsedStartsAt, endsAt: parsedEndsAt, maxOrders, adminNote });
+      if (totalBudget != null && totalBudget !== "" && Number(totalBudget) <= 0) return res.status(400).json({ success: false, message: "totalBudget must be greater than zero" });
+      const result = await promoRepository.createVendor({
+        vendorId,
+        startsAt: parsedStartsAt,
+        endsAt: parsedEndsAt,
+        maxOrders,
+        totalBudget,
+        estimatedFeePerOrder,
+        adminNote,
+        createdByAdminId: req.postgresAdminId || null,
+      });
       if (result.error === "vendor_not_found") return res.status(404).json({ success: false, message: "Vendor not found" });
       if (result.error === "active_exists") return res.status(409).json({ success: false, message: "This vendor already has an active delivery promo. Deactivate it before creating a new one." });
       return res.status(201).json({ success: true, message: "Vendor delivery promo created and activated", promo: result.promo });

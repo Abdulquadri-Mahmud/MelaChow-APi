@@ -5,15 +5,247 @@ import { calculatePaystackTransferFee } from "../../utils/paystackFees.js";
 import { moneyResponseToNaira } from "../../utils/moneyContract.js";
 
 const defaultPlatformConfig = {
+  riderSplitMode: "ownership_tiers",
+  companyFleetUsageSharePct: 20,
+  companyFleetRiderCommissionPct: 10,
+  independentRiderCommissionPct: 10,
   riderFixedPayout: 600,
   riderAssignmentMode: "manual",
   riderPayoutHour: 10,
   commissionEnabled: false,
-  commissionRate: 0,
-  serviceFeeEnabled: false,
+  commissionRate: 5,
+  serviceFeeEnabled: true,
   serviceFeeType: "fixed",
-  serviceFeeValue: 0,
+  serviceFeeValue: 150,
   serviceFeeCap: 500,
+  paystackFeeBearer: "customer",
+  vendorTransferFeeBearer: "vendor",
+  riderTransferFeeBearer: "rider",
+  monthlyFixedOpExBudget: 265000,
+  targetContributionPerOrder: 530,
+};
+
+const dateOnlyPattern = /^\d{4}-\d{2}-\d{2}$/;
+
+const parseFinanceBoundaryDate = (value, isEnd = false) => {
+  if (!value) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  if (dateOnlyPattern.test(raw)) {
+    return new Date(`${raw}T${isEnd ? "23:59:59.999" : "00:00:00.000"}+01:00`);
+  }
+  const parsed = new Date(raw);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+};
+
+const getLagosDayBounds = (daysOffset = 0) => {
+  const ref = new Date();
+  ref.setDate(ref.getDate() + daysOffset);
+  const ymd = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Lagos" }).format(ref);
+  const start = new Date(`${ymd}T00:00:00.000+01:00`);
+  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+  return { ymd, start, end };
+};
+
+const getLagosMonthBounds = () => {
+  const ymd = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Lagos" }).format(new Date());
+  const [yearStr, monthStr, dayStr] = ymd.split("-");
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  const elapsedDays = Math.max(1, Number(dayStr));
+  const daysInMonth = new Date(year, month, 0).getDate();
+  const start = new Date(`${yearStr}-${monthStr}-01T00:00:00.000+01:00`);
+  const nextYear = month === 12 ? year + 1 : year;
+  const nextMonth = month === 12 ? 1 : month + 1;
+  const nextStart = new Date(`${nextYear}-${String(nextMonth).padStart(2, "0")}-01T00:00:00.000+01:00`);
+  return { start, nextStart, elapsedDays, daysInMonth };
+};
+
+const calcOrderPromoBreakdownKobo = (order) => {
+  const discount = order?.appliedDiscount && typeof order.appliedDiscount === "object" ? order.appliedDiscount : null;
+  const discountKobo = discount && Number(discount.amount) > 0 ? Math.round(Number(discount.amount) * 100) : 0;
+  const isVendorCoupon = String(discount?.fundedBy || "PLATFORM").toUpperCase() === "VENDOR";
+  const platformCouponKobo = isVendorCoupon ? 0 : discountKobo;
+  const vendorCouponKobo = isVendorCoupon ? discountKobo : 0;
+
+  const freeDelivery = order?.freeDeliveryPromo && typeof order.freeDeliveryPromo === "object" ? order.freeDeliveryPromo : null;
+  const platformFreeDeliveryKobo =
+    freeDelivery && (freeDelivery.claimed || freeDelivery.eligible) && Number(freeDelivery.originalDeliveryFee) > 0
+      ? Math.round(Number(freeDelivery.originalDeliveryFee) * 100)
+      : 0;
+
+  const vendorDelivery = order?.vendorDeliveryPromo && typeof order.vendorDeliveryPromo === "object" ? order.vendorDeliveryPromo : null;
+  const vendorFreeDeliveryKobo =
+    vendorDelivery && (vendorDelivery.applied || vendorDelivery.claimed) && Number(vendorDelivery.originalDeliveryFee) > 0
+      ? Math.round(Number(vendorDelivery.originalDeliveryFee) * 100)
+      : 0;
+
+  const referralCreditKobo = Math.max(0, numberValue(order?.rewardCreditKobo));
+
+  return {
+    platformCouponKobo,
+    platformFreeDeliveryKobo,
+    referralCreditKobo,
+    platformTotalKobo: platformCouponKobo + platformFreeDeliveryKobo + referralCreditKobo,
+    vendorTotalKobo: vendorCouponKobo + vendorFreeDeliveryKobo,
+  };
+};
+
+const calcPlatformPromoSubsidyKobo = (order) => calcOrderPromoBreakdownKobo(order).platformTotalKobo;
+
+const calcPlatformAbsorbedTransferFeeKobo = (withdrawal) => {
+  // When transferFee > 0, the vendor or rider absorbed their own Paystack fee (₦0 platform cost).
+  // When transferFee === 0, platform silently absorbed the Paystack transfer fee.
+  if (numberValue(withdrawal?.transferFee) > 0) return 0;
+  const grossNaira = numberValue(withdrawal?.requestedAmount) / 100;
+  if (grossNaira <= 0) return 0;
+  return Math.round(calculatePaystackTransferFee(grossNaira) * 100);
+};
+
+const extractDeliverySplitTotals = (adminTransactions = []) => {
+  let totalDeliverySpread = 0;
+  let totalFleetUsageShare = 0;
+  let totalRiderCommission = 0;
+
+  for (const tx of adminTransactions) {
+    if (tx.transactionType !== "delivery_spread") continue;
+    const spread = numberValue(tx.reportingAmount);
+    totalDeliverySpread += spread;
+    const meta = tx.metadata && typeof tx.metadata === "object" ? tx.metadata : null;
+    if (meta && (meta.fleetUsageShareKobo != null || meta.riderCommissionKobo != null)) {
+      totalFleetUsageShare += numberValue(meta.fleetUsageShareKobo);
+      totalRiderCommission += numberValue(meta.riderCommissionKobo);
+    } else {
+      // Legacy deliveries recorded before ownership-tier breakdown
+      totalRiderCommission += spread;
+    }
+  }
+
+  return { totalDeliverySpread, totalFleetUsageShare, totalRiderCommission };
+};
+
+const calcRefundedPlatformRevenueReversalKobo = (adminTransactions = [], refundedOrderIds = new Set()) => {
+  if (!refundedOrderIds.size) return 0;
+  let reversedKobo = 0;
+  for (const tx of adminTransactions) {
+    const orderKey = tx.order?.id || tx.orderId;
+    if (!orderKey || !refundedOrderIds.has(String(orderKey))) continue;
+    if (tx.type === "credit" && (tx.transactionType === "commission" || tx.transactionType === "service_fee")) {
+      reversedKobo += numberValue(tx.amount);
+    } else if (tx.transactionType === "delivery_spread") {
+      reversedKobo += numberValue(tx.reportingAmount);
+    }
+  }
+  return reversedKobo;
+};
+
+const buildBreakEvenMetrics = async (platformConfig) => {
+  const { start: startOfToday, end: endOfToday } = getLagosDayBounds(0);
+  const { start: startOfMonth, nextStart: startOfNextMonth, elapsedDays, daysInMonth } = getLagosMonthBounds();
+
+  const [todayOrders, monthOrders, monthAdminTx, monthVendorWithdrawals, monthRiderWithdrawals] = await Promise.all([
+    prisma.order.count({
+      where: {
+        paymentStatus: "paid",
+        orderStatus: { in: ["delivered", "completed"] },
+        createdAt: { gte: startOfToday, lt: endOfToday },
+      },
+    }),
+    prisma.order.findMany({
+      where: {
+        paymentStatus: { in: ["paid", "refunded"] },
+        createdAt: { gte: startOfMonth, lt: startOfNextMonth },
+      },
+      select: {
+        id: true,
+        paymentStatus: true,
+        orderStatus: true,
+        appliedDiscount: true,
+        freeDeliveryPromo: true,
+        vendorDeliveryPromo: true,
+        rewardCreditKobo: true,
+      },
+    }),
+    prisma.walletTransaction.findMany({
+      where: { wallet: { ownerModel: "Admin" }, date: { gte: startOfMonth, lt: startOfNextMonth } },
+      select: { type: true, amount: true, reportingAmount: true, transactionType: true, orderId: true, metadata: true },
+    }),
+    prisma.withdrawal.findMany({
+      where: { status: "completed", settledAt: { gte: startOfMonth, lt: startOfNextMonth } },
+      select: { requestedAmount: true, transferFee: true },
+    }),
+    prisma.riderWithdrawal.findMany({
+      where: { status: "completed", settledAt: { gte: startOfMonth, lt: startOfNextMonth } },
+      select: { requestedAmount: true, transferFee: true },
+    }),
+  ]);
+
+  const monthCompletedOrders = monthOrders.filter(
+    (o) => o.paymentStatus === "paid" && ["delivered", "completed"].includes(o.orderStatus)
+  ).length;
+  const paidMonthOrders = monthOrders.filter((o) => o.paymentStatus === "paid");
+  const refundedMonthIds = new Set(
+    monthOrders
+      .filter((o) => o.paymentStatus === "refunded" || o.orderStatus === "refunded")
+      .map((o) => String(o.id))
+  );
+
+  const monthCommission = monthAdminTx
+    .filter((tx) => tx.type === "credit" && tx.transactionType === "commission")
+    .reduce((sum, tx) => sum + numberValue(tx.amount), 0);
+  const monthServiceFees = monthAdminTx
+    .filter((tx) => tx.type === "credit" && tx.transactionType === "service_fee")
+    .reduce((sum, tx) => sum + numberValue(tx.amount), 0);
+  const monthDelivery = extractDeliverySplitTotals(monthAdminTx).totalDeliverySpread;
+  const monthGrossRevenue = monthCommission + monthServiceFees + monthDelivery;
+  const monthPromoSubsidies = paidMonthOrders.reduce((sum, order) => sum + calcPlatformPromoSubsidyKobo(order), 0);
+  const monthAbsorbedFees =
+    monthVendorWithdrawals.reduce((sum, w) => sum + calcPlatformAbsorbedTransferFeeKobo(w), 0) +
+    monthRiderWithdrawals.reduce((sum, w) => sum + calcPlatformAbsorbedTransferFeeKobo(w), 0);
+  const monthRefundReversals = calcRefundedPlatformRevenueReversalKobo(monthAdminTx, refundedMonthIds);
+  const monthNetRevenue = monthGrossRevenue - monthPromoSubsidies - monthAbsorbedFees - monthRefundReversals;
+
+  const monthlyFixedOpExKobo = Math.round(numberValue(platformConfig.monthlyFixedOpExBudget ?? 265000) * 100);
+  const targetContributionKobo = Math.max(100, Math.round(numberValue(platformConfig.targetContributionPerOrder ?? 530) * 100));
+  const usingLiveContribution = monthCompletedOrders >= 5 && monthNetRevenue > 0;
+  const liveContributionKobo = usingLiveContribution
+    ? Math.round(monthNetRevenue / monthCompletedOrders)
+    : targetContributionKobo;
+  const effectiveContributionKobo = Math.max(100, liveContributionKobo);
+
+  const monthlyBreakEvenOrders = monthlyFixedOpExKobo > 0
+    ? Math.ceil(monthlyFixedOpExKobo / effectiveContributionKobo)
+    : 0;
+  const dailyBreakEvenOrders = monthlyBreakEvenOrders > 0 ? Math.ceil(monthlyBreakEvenOrders / daysInMonth) : 0;
+  const currentOrdersPerDay = Number((monthCompletedOrders / elapsedDays).toFixed(1));
+  const projectedMonthlyOrders = Math.round(currentOrdersPerDay * daysInMonth);
+  const projectedMonthlyNetRevenue = projectedMonthlyOrders * effectiveContributionKobo;
+  const monthRevenueCoveragePercent =
+    monthlyFixedOpExKobo > 0
+      ? Math.max(0, Math.min(100, Math.round((monthNetRevenue / monthlyFixedOpExKobo) * 100)))
+      : 100;
+
+  return {
+    monthlyFixedOpExAmount: monthlyFixedOpExKobo,
+    targetContributionPerOrderAmount: targetContributionKobo,
+    effectiveContributionPerOrderAmount: effectiveContributionKobo,
+    usingLiveContribution,
+    monthlyBreakEvenOrders,
+    dailyBreakEvenOrders,
+    currentOrdersPerDay,
+    elapsedDaysInMonth: elapsedDays,
+    daysInMonth,
+    projectedMonthlyOrders,
+    projectedMonthlyNetRevenue,
+    todayCompletedOrders: todayOrders,
+    todayProgressPercent: dailyBreakEvenOrders > 0 ? Math.min(100, Math.round((todayOrders / dailyBreakEvenOrders) * 100)) : 100,
+    monthCompletedOrders,
+    monthOrdersProgressPercent: monthlyBreakEvenOrders > 0 ? Math.min(100, Math.round((monthCompletedOrders / monthlyBreakEvenOrders) * 100)) : 100,
+    monthNetRevenueAmount: monthNetRevenue,
+    monthRevenueCoveragePercent,
+    isProfitable: monthlyFixedOpExKobo > 0 ? monthNetRevenue >= monthlyFixedOpExKobo : monthNetRevenue > 0,
+    remainingMonthlyGapAmount: Math.max(0, monthlyFixedOpExKobo - monthNetRevenue),
+  };
 };
 
 const legacyId = (record) => record?.legacyMongoId || record?.id || null;
@@ -22,8 +254,10 @@ const parsePage = (value, fallback) => parseInt(value || fallback, 10);
 const dateInRange = (date, startDate, endDate) => {
   const value = date ? new Date(date) : null;
   if (!value) return false;
-  if (startDate && value < new Date(startDate)) return false;
-  if (endDate && value > new Date(endDate)) return false;
+  const start = parseFinanceBoundaryDate(startDate, false);
+  const end = parseFinanceBoundaryDate(endDate, true);
+  if (start && value < start) return false;
+  if (end && value > end) return false;
   return true;
 };
 
@@ -64,6 +298,8 @@ const transactionShape = (transaction) => ({
   description: transaction.description,
   reportingAmount: transaction.reportingAmount,
   orderId: transaction.order?.legacyMongoId || transaction.metadata?.legacyOrderId || transaction.orderId,
+  orderUuid: transaction.order?.id || transaction.orderId || null,
+  metadata: transaction.metadata || null,
   date: transaction.date,
 });
 
@@ -88,27 +324,33 @@ const userMiniShape = (user) =>
       }
     : null;
 
-const vendorOrderWithParentWhere = (startDate, endDate) => ({
-  userOrder: {
-    paymentStatus: "paid",
-    ...(startDate || endDate
-      ? {
-          createdAt: {
-            ...(startDate ? { gte: new Date(startDate) } : {}),
-            ...(endDate ? { lte: new Date(endDate) } : {}),
-          },
-        }
-      : {}),
-  },
-});
+const vendorOrderWithParentWhere = (startDate, endDate) => {
+  const gte = parseFinanceBoundaryDate(startDate, false);
+  const lte = parseFinanceBoundaryDate(endDate, true);
+  return {
+    userOrder: {
+      paymentStatus: "paid",
+      ...(gte || lte
+        ? {
+            createdAt: {
+              ...(gte ? { gte } : {}),
+              ...(lte ? { lte } : {}),
+            },
+          }
+        : {}),
+    },
+  };
+};
 
 const orderWhere = ({ startDate, endDate, paymentStatus, search } = {}) => {
   const where = {};
   if (paymentStatus) where.paymentStatus = paymentStatus;
-  if (startDate || endDate) {
+  const gte = parseFinanceBoundaryDate(startDate, false);
+  const lte = parseFinanceBoundaryDate(endDate, true);
+  if (gte || lte) {
     where.createdAt = {
-      ...(startDate ? { gte: new Date(startDate) } : {}),
-      ...(endDate ? { lte: new Date(endDate) } : {}),
+      ...(gte ? { gte } : {}),
+      ...(lte ? { lte } : {}),
     };
   }
   if (search) {
@@ -222,7 +464,16 @@ const orderPaymentShape = (order, vendorOrderCount, paymentAttempt) => ({
 const adminFinanceRepositoryKobo = {
   async getRevenueSummary({ startDate, endDate } = {}) {
     const platformConfig = await getPlatformConfig();
-    const [vendorOrders, paidOrders, adminWallet] = await Promise.all([
+    const settledGte = parseFinanceBoundaryDate(startDate, false);
+    const settledLte = parseFinanceBoundaryDate(endDate, true);
+    const settledWindow = settledGte || settledLte
+      ? {
+          ...(settledGte ? { gte: settledGte } : {}),
+          ...(settledLte ? { lte: settledLte } : {}),
+        }
+      : undefined;
+
+    const [vendorOrders, paidOrders, refundedOrders, adminWallet, completedVendorWithdrawals, completedRiderWithdrawals, breakEven] = await Promise.all([
       prisma.vendorOrder.findMany({
         where: vendorOrderWithParentWhere(startDate, endDate),
         include: { userOrder: true },
@@ -230,7 +481,20 @@ const adminFinanceRepositoryKobo = {
       prisma.order.findMany({
         where: orderWhere({ startDate, endDate, paymentStatus: "paid" }),
       }),
+      prisma.order.findMany({
+        where: orderWhere({ startDate, endDate, paymentStatus: "refunded" }),
+        select: { id: true, total: true },
+      }),
       getAdminWallet(),
+      prisma.withdrawal.findMany({
+        where: { status: "completed", ...(settledWindow ? { settledAt: settledWindow } : {}) },
+        select: { requestedAmount: true, transferFee: true },
+      }),
+      prisma.riderWithdrawal.findMany({
+        where: { status: "completed", ...(settledWindow ? { settledAt: settledWindow } : {}) },
+        select: { requestedAmount: true, transferFee: true },
+      }),
+      buildBreakEvenMetrics(platformConfig),
     ]);
 
     const adminTransactions = (adminWallet?.transactions || []).map(transactionShape).filter((tx) => dateInRange(tx.date, startDate, endDate));
@@ -238,8 +502,52 @@ const adminFinanceRepositoryKobo = {
     // Financial history must come from the immutable ledger. Recalculating old
     // orders with today's commission/rider rules silently rewrites past revenue.
     const totalCommissionEarned = adminTransactions.filter((tx) => tx.type === "credit" && tx.transactionType === "commission").reduce((sum, tx) => sum + numberValue(tx.amount), 0);
-    const totalPlatformDeliveryRevenue = adminTransactions.filter((tx) => tx.transactionType === "delivery_spread").reduce((sum, tx) => sum + numberValue(tx.reportingAmount), 0);
+    const {
+      totalDeliverySpread: totalPlatformDeliveryRevenue,
+      totalFleetUsageShare: totalFleetUsageShareRevenue,
+      totalRiderCommission: totalRiderCommissionRevenue,
+    } = extractDeliverySplitTotals(adminTransactions);
     const totalServiceFeeRevenue = adminTransactions.filter((tx) => tx.type === "credit" && tx.transactionType === "service_fee").reduce((sum, tx) => sum + numberValue(tx.amount), 0);
+
+    const grossPlatformRevenue = totalCommissionEarned + totalPlatformDeliveryRevenue + totalServiceFeeRevenue;
+    const promoTotals = paidOrders.reduce(
+      (acc, order) => {
+        const b = calcOrderPromoBreakdownKobo(order);
+        acc.platformCouponsAmount += b.platformCouponKobo;
+        acc.platformFreeDeliveryAmount += b.platformFreeDeliveryKobo;
+        acc.referralCreditsAmount += b.referralCreditKobo;
+        acc.platformTotal += b.platformTotalKobo;
+        acc.vendorFundedPromosAmount += b.vendorTotalKobo;
+        return acc;
+      },
+      {
+        platformCouponsAmount: 0,
+        platformFreeDeliveryAmount: 0,
+        referralCreditsAmount: 0,
+        platformTotal: 0,
+        vendorFundedPromosAmount: 0,
+      }
+    );
+    const totalPlatformPromoSubsidiesAmount = promoTotals.platformTotal;
+    const vendorTransferFeesAbsorbed = completedVendorWithdrawals.reduce((sum, w) => sum + calcPlatformAbsorbedTransferFeeKobo(w), 0);
+    const riderTransferFeesAbsorbed = completedRiderWithdrawals.reduce((sum, w) => sum + calcPlatformAbsorbedTransferFeeKobo(w), 0);
+    const totalPlatformAbsorbedTransferFeesAmount = vendorTransferFeesAbsorbed + riderTransferFeesAbsorbed;
+
+    const refundedOrderIds = new Set(refundedOrders.map((o) => String(o.id)));
+    const totalRefundReversalsAmount = calcRefundedPlatformRevenueReversalKobo(
+      adminTransactions.map((tx) => ({ ...tx, orderId: tx.orderUuid || tx.orderId })),
+      refundedOrderIds
+    );
+    const totalCustomerRefundsAmount = refundedOrders.reduce((sum, order) => sum + numberValue(order.total), 0);
+
+    // Exact Net Platform Order Revenue Formula:
+    // Gross Platform Revenue - Platform-Funded Promos/Referrals - Platform-Absorbed Transfer Fees - Refund Reversals
+    const netPlatformOrderRevenue =
+      grossPlatformRevenue -
+      totalPlatformPromoSubsidiesAmount -
+      totalPlatformAbsorbedTransferFeesAmount -
+      totalRefundReversalsAmount;
+
     const totalCredits = adminTransactions.filter((tx) => tx.type === "credit").reduce((sum, tx) => sum + numberValue(tx.amount), 0);
     const totalDebits = adminTransactions.filter((tx) => tx.type === "debit").reduce((sum, tx) => sum + numberValue(tx.amount), 0);
     const currentPlatformBalance = adminWallet?.balance || 0;
@@ -248,6 +556,8 @@ const adminFinanceRepositoryKobo = {
     const totalFoodSubtotalKobo = paidOrders.reduce((sum, order) => sum + numberValue(order.subtotal), 0);
     const totalDeliveryFeesCollected = paidOrders.reduce((sum, order) => sum + numberValue(order.deliveryFee), 0);
     const totalServiceFeesCollected = paidOrders.reduce((sum, order) => sum + numberValue(order.serviceFee), 0);
+    const coreTakeRatePct = totalOrderRevenue > 0 ? Number(((grossPlatformRevenue / totalOrderRevenue) * 100).toFixed(1)) : 0;
+    const netMarginPct = totalOrderRevenue > 0 ? Number(((netPlatformOrderRevenue / totalOrderRevenue) * 100).toFixed(1)) : 0;
 
     return {
       success: true,
@@ -258,8 +568,24 @@ const adminFinanceRepositoryKobo = {
         availableBalance: Math.max(0, currentPlatformBalance - totalEscrowHeld),
         totalCommissionEarned,
         totalDeliverySpreadEarned: totalPlatformDeliveryRevenue,
+        totalFleetUsageShareRevenue,
+        totalRiderCommissionRevenue,
         totalServiceFeeRevenue,
-        combinedPlatformRevenue: totalCommissionEarned + totalPlatformDeliveryRevenue + totalServiceFeeRevenue,
+        grossPlatformRevenue,
+        platformCouponsAmount: promoTotals.platformCouponsAmount,
+        platformFreeDeliveryAmount: promoTotals.platformFreeDeliveryAmount,
+        referralCreditsAmount: promoTotals.referralCreditsAmount,
+        vendorFundedPromosAmount: promoTotals.vendorFundedPromosAmount,
+        totalPlatformPromoSubsidiesAmount,
+        totalPlatformAbsorbedTransferFeesAmount,
+        vendorTransferFeesAbsorbedAmount: vendorTransferFeesAbsorbed,
+        riderTransferFeesAbsorbedAmount: riderTransferFeesAbsorbed,
+        totalRefundReversalsAmount,
+        totalCustomerRefundsAmount,
+        netPlatformOrderRevenue,
+        combinedPlatformRevenue: netPlatformOrderRevenue,
+        coreTakeRatePct,
+        netMarginPct,
         totalOrderRevenue,
         totalDeliveryFeesCollected,
         totalServiceFeesCollected,
@@ -273,14 +599,18 @@ const adminFinanceRepositoryKobo = {
         },
         totalCredits,
         totalDebits,
+        breakEven,
         period: { startDate, endDate },
         revenueModel: {
-          commissionRate: platformConfig.commissionEnabled ? `${platformConfig.commissionRate}% (enabled)` : "0% (disabled)",
-          spreadPerOrder: "Delivery fee minus the configured rider payout",
+          commissionRate: platformConfig.commissionEnabled ? `${platformConfig.commissionRate}% (enabled)` : `0% (paused, configured ${platformConfig.commissionRate}%)`,
+          spreadPerOrder: "Ownership-tier split (Company Fleet 30% vs Independent 10%)",
           riderPayout: describeRiderPayout(platformConfig),
           serviceFee: platformConfig.serviceFeeEnabled
-            ? `${platformConfig.serviceFeeType === "fixed" ? "?" + platformConfig.serviceFeeValue : platformConfig.serviceFeeValue + "%"} (max ?${platformConfig.serviceFeeCap})`
+            ? `${platformConfig.serviceFeeType === "fixed" ? "₦" + platformConfig.serviceFeeValue : platformConfig.serviceFeeValue + "%"} (max ₦${platformConfig.serviceFeeCap})`
             : "Disabled",
+          vendorTransferFeeBearer: platformConfig.vendorTransferFeeBearer || "vendor",
+          riderTransferFeeBearer: platformConfig.riderTransferFeeBearer || "rider",
+          paystackFeeBearer: platformConfig.paystackFeeBearer || "customer",
         },
       },
     };
@@ -540,6 +870,12 @@ const adminFinanceRepositoryKobo = {
           orderId: refund.order ? { _id: legacyId(refund.order), orderId: refund.order.orderCode, total: refund.order.total, paymentStatus: refund.order.paymentStatus } : refund.metadata?.legacyOrderId || null,
           userId: refund.user ? { _id: legacyId(refund.user), email: refund.user.email, firstname: refund.user.firstname, lastname: refund.user.lastname } : refund.metadata?.legacyUserId || null,
           amount: Number(refund.amount || 0),
+          walletAmount: Number(refund.walletAmountKobo || 0),
+          externalAmount: Number(refund.externalAmountKobo || 0),
+          refundChannel: refund.refundChannel || "wallet",
+          externalRefundId: refund.externalRefundId || null,
+          reconciliationStatus: refund.reconciliationStatus || "unreconciled",
+          externalSettlement: refund.metadata?.externalSettlement || null,
           reason: refund.reason,
           status: refund.metadata?.legacyStatus || refund.status,
           originalTotal: refund.metadata?.originalTotal,
@@ -551,6 +887,59 @@ const adminFinanceRepositoryKobo = {
           __v: 0,
         })),
         pagination: { total, page: pageNumber, limit: limitNumber, totalPages: Math.ceil(total / limitNumber) },
+      },
+    };
+  },
+
+  async updateRefundReimbursementStatus({ refundId, reimbursementStatus = "reimbursed", note = "", adminId = null, adminName = "" }) {
+    const cleanId = String(refundId || "").trim();
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    const refund = await prisma.refund.findFirst({
+      where: {
+        OR: [
+          ...(uuidRe.test(cleanId) ? [{ id: cleanId }] : []),
+          { legacyMongoId: cleanId },
+        ],
+      },
+    });
+    if (!refund) return { success: false, status: 404, message: "Refund record not found" };
+
+    const normalized = ["reimbursed", "pending", "company_bank"].includes(String(reimbursementStatus))
+      ? String(reimbursementStatus)
+      : "reimbursed";
+    const meta = refund.metadata && typeof refund.metadata === "object" && !Array.isArray(refund.metadata)
+      ? refund.metadata
+      : {};
+    const existingSettlement =
+      meta.externalSettlement && typeof meta.externalSettlement === "object" ? meta.externalSettlement : {};
+    const nowIso = new Date().toISOString();
+
+    const updated = await prisma.refund.update({
+      where: { id: refund.id },
+      data: {
+        reconciliationStatus: "reconciled",
+        reconciledAt: new Date(),
+        metadata: {
+          ...meta,
+          externalSettlement: {
+            ...existingSettlement,
+            reimbursementStatus: normalized,
+            reimbursedAt: normalized === "reimbursed" ? nowIso : existingSettlement.reimbursedAt || null,
+            reimbursementNote: String(note || "").trim() || existingSettlement.reimbursementNote || null,
+            updatedBy: adminName || String(adminId || "Admin"),
+            updatedAt: nowIso,
+          },
+        },
+      },
+    });
+
+    return {
+      success: true,
+      message: `Reimbursement status updated to ${normalized}`,
+      data: {
+        _id: legacyId(updated),
+        refundChannel: updated.refundChannel,
+        externalSettlement: updated.metadata?.externalSettlement || null,
       },
     };
   },
@@ -629,63 +1018,139 @@ const adminFinanceRepositoryKobo = {
   },
 
   async getDailyFinancialSnapshot() {
-    const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const endOfToday = new Date(startOfToday); endOfToday.setDate(endOfToday.getDate() + 1);
-    const startOfYesterday = new Date(startOfToday); startOfYesterday.setDate(startOfYesterday.getDate() - 1);
+    const platformConfig = await getPlatformConfig();
+    const { start: startOfToday, end: endOfToday } = getLagosDayBounds(0);
+    const { start: startOfYesterday } = getLagosDayBounds(-1);
 
     const buildDayStats = async (dayStart, dayEnd) => {
       const date = { gte: dayStart, lt: dayEnd };
-      const [orders, released, adminTransactions, vendorWithdrawals, riderWithdrawals] = await Promise.all([
-        prisma.order.findMany({ where: { paymentStatus: "paid", createdAt: date }, select: { id: true, total: true } }),
+      const [orders, refundedOrders, released, adminTransactions, vendorWithdrawals, riderWithdrawals] = await Promise.all([
+        prisma.order.findMany({
+          where: { paymentStatus: "paid", createdAt: date },
+          select: { id: true, total: true, appliedDiscount: true, freeDeliveryPromo: true, vendorDeliveryPromo: true, rewardCreditKobo: true },
+        }),
+        prisma.order.findMany({ where: { paymentStatus: "refunded", updatedAt: date }, select: { id: true, total: true } }),
         prisma.vendorOrder.findMany({ where: { escrowReleased: true, updatedAt: date }, select: { escrowAmount: true, userOrder: { select: { paymentStatus: true } } } }),
-        prisma.walletTransaction.findMany({ where: { wallet: { ownerModel: "Admin" }, date }, select: { type: true, amount: true, reportingAmount: true, transactionType: true } }),
-        prisma.withdrawal.findMany({ where: { status: "completed", settledAt: date }, select: { netAmount: true, transferFee: true } }),
-        prisma.riderWithdrawal.findMany({ where: { status: "completed", settledAt: date }, select: { requestedAmount: true } }),
+        prisma.walletTransaction.findMany({ where: { wallet: { ownerModel: "Admin" }, date }, select: { type: true, amount: true, reportingAmount: true, transactionType: true, orderId: true, metadata: true } }),
+        prisma.withdrawal.findMany({ where: { status: "completed", settledAt: date }, select: { requestedAmount: true, netAmount: true, transferFee: true } }),
+        prisma.riderWithdrawal.findMany({ where: { status: "completed", settledAt: date }, select: { requestedAmount: true, netAmount: true, transferFee: true } }),
       ]);
       const credits = (type) => adminTransactions.filter((tx) => tx.type === "credit" && tx.transactionType === type).reduce((sum, tx) => sum + numberValue(tx.amount), 0);
       const grossDeliveryFeesCollected = credits("delivery_fee");
       const serviceFees = credits("service_fee");
       const commission = credits("commission");
-      const netDeliveryMargin = adminTransactions.filter((tx) => tx.transactionType === "delivery_spread").reduce((sum, tx) => sum + numberValue(tx.reportingAmount), 0);
+      const {
+        totalDeliverySpread: netDeliveryMargin,
+        totalFleetUsageShare: fleetUsageShareRevenue,
+        totalRiderCommission: riderCommissionRevenue,
+      } = extractDeliverySplitTotals(adminTransactions);
       const vendorPayoutsTotal = vendorWithdrawals.reduce((sum, row) => sum + numberValue(row.netAmount), 0);
       const vendorTransferFees = vendorWithdrawals.reduce((sum, row) => sum + numberValue(row.transferFee), 0);
-      const riderPayoutsTotal = riderWithdrawals.reduce((sum, row) => sum + numberValue(row.requestedAmount), 0);
-      const riderTransferFeeCost = riderWithdrawals.reduce((sum, row) => sum + calculatePaystackTransferFee(numberValue(row.requestedAmount)), 0);
+      const vendorTransferFeesAbsorbed = vendorWithdrawals.reduce((sum, row) => sum + calcPlatformAbsorbedTransferFeeKobo(row), 0);
+      const riderPayoutsTotal = riderWithdrawals.reduce((sum, row) => sum + numberValue(row.netAmount || row.requestedAmount), 0);
+      const riderTransferFeesDeducted = riderWithdrawals.reduce((sum, row) => sum + numberValue(row.transferFee), 0);
+      const riderTransferFeeCost = riderWithdrawals.reduce((sum, row) => sum + calcPlatformAbsorbedTransferFeeKobo(row), 0);
+      const totalPlatformAbsorbedTransferFees = vendorTransferFeesAbsorbed + riderTransferFeeCost;
+
+      const grossPlatformRevenue = netDeliveryMargin + serviceFees + commission;
+      const dayPromoTotals = orders.reduce(
+        (acc, row) => {
+          const b = calcOrderPromoBreakdownKobo(row);
+          acc.platformCouponsAmount += b.platformCouponKobo;
+          acc.platformFreeDeliveryAmount += b.platformFreeDeliveryKobo;
+          acc.referralCreditsAmount += b.referralCreditKobo;
+          acc.platformTotal += b.platformTotalKobo;
+          acc.vendorFundedPromosAmount += b.vendorTotalKobo;
+          return acc;
+        },
+        {
+          platformCouponsAmount: 0,
+          platformFreeDeliveryAmount: 0,
+          referralCreditsAmount: 0,
+          platformTotal: 0,
+          vendorFundedPromosAmount: 0,
+        }
+      );
+      const platformPromoSubsidiesAmount = dayPromoTotals.platformTotal;
+      const refundedOrderIds = new Set(refundedOrders.map((row) => String(row.id)));
+      const refundReversalsAmount = calcRefundedPlatformRevenueReversalKobo(adminTransactions, refundedOrderIds);
+      const netPlatformOrderRevenue =
+        grossPlatformRevenue - platformPromoSubsidiesAmount - totalPlatformAbsorbedTransferFees - refundReversalsAmount;
       const invalidReleased = released.filter((row) => row.userOrder.paymentStatus !== "paid");
       return {
         moneyIn: orders.reduce((sum, row) => sum + row.total, 0), moneyInOrderCount: orders.length,
         escrowReleased: released.reduce((sum, row) => sum + row.escrowAmount, 0), escrowReleasedCount: released.length,
         releasedWithoutPaidParentCount: invalidReleased.length, releasedWithoutPaidParentTotal: invalidReleased.reduce((sum, row) => sum + row.escrowAmount, 0),
-        grossDeliveryFeesCollected, netDeliveryMargin, serviceFees, commission,
-        vendorPayoutsTotal, vendorPayoutTransferFees: vendorTransferFees, vendorPayoutCount: vendorWithdrawals.length,
-        riderPayoutsTotal, riderPayoutTransferFeesAbsorbed: riderTransferFeeCost, riderPayoutCount: riderWithdrawals.length,
+        grossDeliveryFeesCollected, netDeliveryMargin, fleetUsageShareRevenue, riderCommissionRevenue, serviceFees, commission,
+        grossPlatformRevenue,
+        platformCouponsAmount: dayPromoTotals.platformCouponsAmount,
+        platformFreeDeliveryAmount: dayPromoTotals.platformFreeDeliveryAmount,
+        referralCreditsAmount: dayPromoTotals.referralCreditsAmount,
+        vendorFundedPromosAmount: dayPromoTotals.vendorFundedPromosAmount,
+        platformPromoSubsidiesAmount, refundReversalsAmount,
+        vendorPayoutsTotal, vendorPayoutTransferFees: vendorTransferFees, vendorPayoutTransferFeesAbsorbed: vendorTransferFeesAbsorbed, vendorPayoutCount: vendorWithdrawals.length,
+        riderPayoutsTotal, riderPayoutTransferFees: riderTransferFeesDeducted, riderPayoutTransferFeesAbsorbed: riderTransferFeeCost, riderPayoutCount: riderWithdrawals.length,
+        totalPlatformAbsorbedTransferFeesAmount: totalPlatformAbsorbedTransferFees,
         totalMoneyOut: vendorPayoutsTotal + riderPayoutsTotal,
-        platformKept: netDeliveryMargin + serviceFees + commission - riderTransferFeeCost,
+        platformKept: netPlatformOrderRevenue,
+        netPlatformOrderRevenue,
       };
     };
-    const [today, yesterday, escrow] = await Promise.all([
+    const [today, yesterday, escrow, breakEven] = await Promise.all([
       buildDayStats(startOfToday, endOfToday), buildDayStats(startOfYesterday, startOfToday),
       prisma.vendorOrder.aggregate({ where: { escrowReleased: false, userOrder: { paymentStatus: "paid" } }, _sum: { escrowAmount: true }, _count: { _all: true } }),
+      buildBreakEvenMetrics(platformConfig),
     ]);
-    return { success: true, data: { moneyUnit: "kobo", today, yesterday, currentEscrowHeld: escrow._sum.escrowAmount || 0, currentEscrowOrderCount: escrow._count._all, generatedAt: new Date() } };
+    return { success: true, data: { moneyUnit: "kobo", today, yesterday, breakEven, currentEscrowHeld: escrow._sum.escrowAmount || 0, currentEscrowOrderCount: escrow._count._all, generatedAt: new Date() } };
   },
 
   async getReconciliationSnapshot() {
-    const [admin, escrow, vendor, rider, pendingVendor, pendingRider] = await Promise.all([
+    const [admin, escrow, vendor, rider, customerWallets, pendingVendor, pendingRider, pendingRefunds] = await Promise.all([
       prisma.wallet.aggregate({ where: { ownerModel: "Admin" }, _sum: { balance: true } }),
-      prisma.vendorOrder.aggregate({ where: { escrowReleased: false, userOrder: { paymentStatus: "paid" } }, _sum: { escrowAmount: true } }),
+      prisma.vendorOrder.aggregate({
+        where: {
+          escrowReleased: false,
+          orderStatus: { notIn: ["cancelled", "failed", "refunded"] },
+          userOrder: { paymentStatus: "paid" },
+        },
+        _sum: { escrowAmount: true },
+      }),
       prisma.wallet.aggregate({ where: { ownerModel: "Vendor" }, _sum: { balance: true } }),
       prisma.wallet.aggregate({ where: { ownerModel: "Rider" }, _sum: { balance: true } }),
+      prisma.wallet.aggregate({ where: { ownerModel: "User" }, _sum: { balance: true } }),
       prisma.withdrawal.aggregate({ where: { status: { in: ["pending", "processing"] } }, _sum: { requestedAmount: true } }),
       prisma.riderWithdrawal.aggregate({ where: { status: { in: ["pending", "processing"] } }, _sum: { requestedAmount: true } }),
+      prisma.refund.aggregate({ where: { status: { in: ["pending", "processing"] } }, _sum: { amount: true } }),
     ]);
-    const internalLedgerBalance = admin._sum.balance || 0, escrowHeld = escrow._sum.escrowAmount || 0;
-    const vendorPayables = vendor._sum.balance || 0, riderPayables = rider._sum.balance || 0;
-    const pendingVendorPayouts = pendingVendor._sum.requestedAmount || 0, pendingRiderPayouts = pendingRider._sum.requestedAmount || 0;
-    const totalOwed = vendorPayables + riderPayables;
+    const internalLedgerBalance = admin._sum.balance || 0;
+    const escrowHeld = escrow._sum.escrowAmount || 0;
+    const vendorPayables = vendor._sum.balance || 0;
+    const riderPayables = rider._sum.balance || 0;
+    const customerWalletLiabilities = customerWallets._sum.balance || 0;
+    const pendingRefundLiabilities = Number(pendingRefunds._sum.amount || 0n);
+    const pendingVendorPayouts = pendingVendor._sum.requestedAmount || 0;
+    const pendingRiderPayouts = pendingRider._sum.requestedAmount || 0;
+    const totalOwed = vendorPayables + riderPayables + customerWalletLiabilities + pendingRefundLiabilities;
     const availableAfterObligations = internalLedgerBalance - escrowHeld - totalOwed;
-    return { success: true, data: { moneyUnit: "kobo", internalLedgerBalance, escrowHeld, vendorPayables, riderPayables, totalOwed, pendingVendorPayouts, pendingRiderPayouts, totalPendingPayouts: pendingVendorPayouts + pendingRiderPayouts, availableAfterObligations, flagged: availableAfterObligations < 0, generatedAt: new Date() } };
+    return {
+      success: true,
+      data: {
+        moneyUnit: "kobo",
+        internalLedgerBalance,
+        escrowHeld,
+        vendorPayables,
+        riderPayables,
+        customerWalletLiabilities,
+        pendingRefundLiabilities,
+        totalOwed,
+        pendingVendorPayouts,
+        pendingRiderPayouts,
+        totalPendingPayouts: pendingVendorPayouts + pendingRiderPayouts,
+        availableAfterObligations,
+        flagged: availableAfterObligations < 0,
+        generatedAt: new Date(),
+      },
+    };
   },
 
   async getOrderProfitBreakdown({ startDate, endDate, page = 1, limit = 25 } = {}) {

@@ -15,6 +15,11 @@ let meteredCache = {
   expiresAt: 0,
 };
 
+let cloudflareCache = {
+  iceServers: null,
+  expiresAt: 0,
+};
+
 let warnedNoTurnInProd = false;
 
 function parseCsvUrls(raw, fallback = []) {
@@ -142,6 +147,64 @@ async function fetchMeteredTurnCredentials() {
   }
 }
 
+async function fetchCloudflareTurnCredentials(ttlSeconds) {
+  const tokenId = String(process.env.CLOUDFLARE_TURN_TOKEN_ID || "").trim();
+  const apiToken = String(process.env.CLOUDFLARE_TURN_API_TOKEN || "").trim();
+  if (!tokenId || !apiToken) return null;
+
+  const now = Date.now();
+  if (cloudflareCache.iceServers && cloudflareCache.expiresAt > now) {
+    return cloudflareCache.iceServers;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
+  try {
+    const response = await fetch(
+      `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(tokenId)}/credentials/generate-ice-servers`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ttl: ttlSeconds }),
+        signal: controller.signal,
+      }
+    );
+    if (!response.ok) {
+      throw new Error(`Cloudflare TURN API returned HTTP ${response.status}`);
+    }
+    const payload = await response.json();
+    const rawList = Array.isArray(payload?.iceServers)
+      ? payload.iceServers
+      : payload?.iceServers && typeof payload.iceServers === "object"
+        ? [payload.iceServers]
+        : [];
+    const sanitized = rawList.filter(
+      (entry) =>
+        entry &&
+        (typeof entry.urls === "string" ||
+          (Array.isArray(entry.urls) && entry.urls.length > 0))
+    );
+    if (sanitized.length === 0) return null;
+
+    cloudflareCache = {
+      iceServers: sanitized,
+      expiresAt: now + Math.min(5 * 60 * 1000, Math.max(60_000, (ttlSeconds - 60) * 1000)),
+    };
+    return sanitized;
+  } catch (err) {
+    turnLogger.warn(
+      { err: err?.message },
+      "Failed to fetch Cloudflare TURN credentials"
+    );
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 function getStaticTurnCredentials() {
   const urls = filterValidIceUrls(parseCsvUrls(process.env.TURN_URLS), [
     "turn:",
@@ -180,17 +243,24 @@ export async function getIceServersForActor(actorId) {
     iceServers.push(...coturn);
     provider = "coturn";
   } else {
-    // Priority 2: Metered.ca managed TURN API
-    const metered = await fetchMeteredTurnCredentials();
-    if (metered) {
-      iceServers.push(...metered);
-      provider = "metered";
+    // Priority 2: Cloudflare Realtime TURN (1 TB/month free tier, global anycast)
+    const cloudflare = await fetchCloudflareTurnCredentials(ttlSeconds);
+    if (cloudflare) {
+      iceServers.push(...cloudflare);
+      provider = "cloudflare";
     } else {
-      // Priority 3: Static TURN credentials via server env vars
-      const staticTurn = getStaticTurnCredentials();
-      if (staticTurn) {
-        iceServers.push(...staticTurn);
-        provider = "static";
+      // Priority 3: Metered.ca managed TURN API
+      const metered = await fetchMeteredTurnCredentials();
+      if (metered) {
+        iceServers.push(...metered);
+        provider = "metered";
+      } else {
+        // Priority 4: Static TURN credentials via server env vars
+        const staticTurn = getStaticTurnCredentials();
+        if (staticTurn) {
+          iceServers.push(...staticTurn);
+          provider = "static";
+        }
       }
     }
   }

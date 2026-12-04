@@ -163,3 +163,89 @@ export async function sendIncomingCallFirebasePush(token, payload = {}) {
   });
   return true;
 }
+
+const INVALID_FCM_ERROR_CODES = new Set([
+  "messaging/registration-token-not-registered",
+  "messaging/invalid-registration-token",
+  "messaging/invalid-argument",
+  "messaging/mismatched-credential",
+]);
+
+/**
+ * Send an announcement / broadcast push notification to many FCM tokens in batches of 500.
+ * Returns { successCount, failureCount, invalidTokens, skipped }.
+ */
+export async function sendFirebaseMulticastPush(tokens = [], payload = {}) {
+  const uniqueTokens = [...new Set((tokens || []).map((t) => String(t || "").trim()).filter(Boolean))];
+  if (uniqueTokens.length === 0) {
+    return { successCount: 0, failureCount: 0, invalidTokens: [], skipped: false };
+  }
+
+  const messaging = getMessagingClient();
+  if (!messaging) {
+    return { successCount: 0, failureCount: 0, invalidTokens: [], skipped: true };
+  }
+
+  const data = Object.fromEntries(
+    Object.entries(payload.data || {})
+      .filter(([, value]) => value !== undefined && value !== null)
+      .map(([key, value]) => [key, typeof value === "string" ? value : JSON.stringify(value)])
+  );
+
+  const notification = {
+    title: payload.title || "MelaChow",
+    body: payload.body || "",
+    ...(payload.image ? { imageUrl: payload.image } : {}),
+  };
+
+  let successCount = 0;
+  let failureCount = 0;
+  const invalidTokens = [];
+  const BATCH_SIZE = 500;
+
+  for (let i = 0; i < uniqueTokens.length; i += BATCH_SIZE) {
+    const batch = uniqueTokens.slice(i, i + BATCH_SIZE);
+    try {
+      const response = await messaging.sendEachForMulticast({
+        tokens: batch,
+        notification,
+        data,
+        android: {
+          priority: "high",
+          notification: {
+            channelId: "melachow_order_updates_v1",
+            ...(payload.tag ? { tag: payload.tag } : {}),
+            ...(payload.image ? { imageUrl: payload.image } : {}),
+          },
+        },
+        apns: {
+          headers: { "apns-priority": "10" },
+          payload: {
+            aps: {
+              sound: "default",
+              "mutable-content": 1,
+            },
+          },
+          ...(payload.image ? { fcmOptions: { imageUrl: payload.image } } : {}),
+        },
+      });
+
+      successCount += response.successCount || 0;
+      failureCount += response.failureCount || 0;
+
+      (response.responses || []).forEach((res, idx) => {
+        if (!res.success) {
+          const code = res.error?.code || "";
+          if (INVALID_FCM_ERROR_CODES.has(code)) {
+            invalidTokens.push(batch[idx]);
+          }
+        }
+      });
+    } catch (err) {
+      console.error("[FCM] sendEachForMulticast batch failed:", err?.message || err);
+      failureCount += batch.length;
+    }
+  }
+
+  return { successCount, failureCount, invalidTokens, skipped: false };
+}

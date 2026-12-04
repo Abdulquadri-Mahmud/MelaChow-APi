@@ -13,14 +13,16 @@ export const cancelStalePostgresOrders = async () => {
   const failed = results.filter((result) => !result.success);
 
   for (const item of cancelled) {
-    const targetOrderId = item?.orderId || item?.id;
+    const targetOrderId = item?.id || item?.orderId;
+    const orderCode = item?.orderCode || item?.order?.orderCode || targetOrderId;
     if (targetOrderId) {
       await restoreRewardCreditsForOrder(targetOrderId).catch(() => {});
     }
     if (item?.userId || item?.order?.userId) {
+      const userId = item.userId || item.order?.userId;
       trackOrderStatusTransition({
-        userId: item.userId || item.order?.userId,
-        order: item.order || { orderId: item.orderCode || targetOrderId, total: item.refundAmount || item.total },
+        userId,
+        order: item.order || { orderId: orderCode, total: item.refundAmount || item.total },
         newStatus: "cancelled",
         previousStatus: "pending",
         actor: "system",
@@ -29,18 +31,37 @@ export const cancelStalePostgresOrders = async () => {
       });
       if (item.refund || Number(item.refundAmount || 0) > 0) {
         trackOrderRefunded({
-          userId: item.userId || item.order?.userId,
-          order: item.order || { orderId: item.orderCode || targetOrderId },
+          userId,
+          order: item.order || { orderId: orderCode },
           refundAmount: item.refund?.amount ?? item.refundAmount,
           reason: "vendor_timeout",
           refundStatus: item.refund?.status || "completed",
           inKobo: Boolean(item.refund?.amount != null),
         });
       }
+      try {
+        const { sendOrderNotification, sendVendorNotification } = await import("../services/notification.service.js");
+        const vendorOrders = Array.isArray(item.vendorOrders) ? item.vendorOrders : [];
+        await Promise.allSettled([
+          sendOrderNotification(userId, orderCode, "cancelled", {
+            orderDatabaseId: item.orderDatabaseId || targetOrderId,
+            cancellationReason: "vendor_timeout",
+            message: "The restaurant did not confirm this order in time. Your payment has been returned to your MelaChow wallet.",
+          }),
+          ...vendorOrders.map((vo) =>
+            sendVendorNotification(vo.restaurant?.legacyMongoId || vo.restaurantId, orderCode, "vendor_order_timeout", {
+              orderDatabaseId: vo.legacyMongoId || vo.id,
+              totalAmount: Number(item.refundAmount || 0) / 100,
+            })
+          ),
+        ]);
+      } catch (notifErr) {
+        logger.warn({ orderCode, err: notifErr.message }, "PostgreSQL order timeout notifications failed");
+      }
     }
   }
 
-  if (cancelled.length) logger.info({ orders: cancelled }, "Stale PostgreSQL orders auto-cancelled and refunded");
+  if (cancelled.length) logger.info({ orders: cancelled.map((c) => c.orderCode || c.orderId) }, "Stale PostgreSQL orders auto-cancelled and refunded");
   if (failed.length) logger.error({ orders: failed }, "Some PostgreSQL order timeout cancellations failed");
   return results;
 };

@@ -3,6 +3,8 @@ export const DEFAULT_REFERRAL_CONFIG = Object.freeze({
   rewardMode: "one_sided", // "one_sided" | "two_sided"
   referrerRewardNaira: 100,
   refereeRewardNaira: 0,
+  totalBudgetNaira: 0, // 0 = unlimited; > 0 = hard program budget cap in Naira
+  autoPauseOnBudgetExhausted: true,
   minOrderSubtotalNaira: 2500,
   creditSpendScope: "food_subtotal_only", // "food_subtotal_only"
   creditExpiryDays: 2,
@@ -43,6 +45,8 @@ export function normalizeReferralConfig(raw = {}, existing = {}) {
       rewardMode === "two_sided"
         ? Math.round(clampNumber(merged.refereeRewardNaira, 0, 100000, 0))
         : 0,
+    totalBudgetNaira: Math.round(clampNumber(merged.totalBudgetNaira, 0, 100000000, 0)),
+    autoPauseOnBudgetExhausted: merged.autoPauseOnBudgetExhausted !== false,
     minOrderSubtotalNaira: Math.round(clampNumber(merged.minOrderSubtotalNaira, 0, 500000, DEFAULT_REFERRAL_CONFIG.minOrderSubtotalNaira)),
     creditSpendScope: "food_subtotal_only",
     creditExpiryDays: Math.round(clampNumber(merged.creditExpiryDays, 1, 365, DEFAULT_REFERRAL_CONFIG.creditExpiryDays)),
@@ -54,6 +58,54 @@ export function normalizeReferralConfig(raw = {}, existing = {}) {
     maxRewardsPerUserPerMonth: Math.round(clampNumber(merged.maxRewardsPerUserPerMonth, 1, 1000, DEFAULT_REFERRAL_CONFIG.maxRewardsPerUserPerMonth)),
     maxReferralsPerIp24h: Math.round(clampNumber(merged.maxReferralsPerIp24h, 1, 100, DEFAULT_REFERRAL_CONFIG.maxReferralsPerIp24h)),
     maxReferralsPerAddress: Math.round(clampNumber(merged.maxReferralsPerAddress, 1, 100, DEFAULT_REFERRAL_CONFIG.maxReferralsPerAddress)),
+  };
+}
+
+/**
+ * Pure Refer & Earn global budget rollup & exhaustion math.
+ * Committed spend counts all non-revoked reward credits issued by the program.
+ */
+export function computeReferralBudgetStatus(config = {}, committedKobo = 0) {
+  const normalized = normalizeReferralConfig(config);
+  const perReferralRewardNaira =
+    normalized.referrerRewardNaira +
+    (normalized.rewardMode === "two_sided" ? normalized.refereeRewardNaira : 0);
+  const totalBudgetNaira = normalized.totalBudgetNaira;
+  const hasBudget = totalBudgetNaira > 0;
+  const spentNaira = Math.max(0, Number(committedKobo || 0)) / 100;
+
+  if (!hasBudget) {
+    return {
+      hasBudget: false,
+      totalBudgetNaira: null,
+      spentNaira: Number(spentNaira.toFixed(2)),
+      remainingBudgetNaira: null,
+      utilizationPct: null,
+      perReferralRewardNaira,
+      targetAcquisitions: null,
+      isBudgetExhausted: false,
+      autoPauseOnBudgetExhausted: normalized.autoPauseOnBudgetExhausted,
+    };
+  }
+
+  const remainingBudgetNaira = Math.max(0, Number((totalBudgetNaira - spentNaira).toFixed(2)));
+  const utilizationPct = Math.min(100, Number(((spentNaira / totalBudgetNaira) * 100).toFixed(1)));
+  const targetAcquisitions =
+    perReferralRewardNaira > 0 ? Math.floor(totalBudgetNaira / perReferralRewardNaira) : null;
+  const isBudgetExhausted =
+    remainingBudgetNaira <= 0 ||
+    (perReferralRewardNaira > 0 && remainingBudgetNaira < perReferralRewardNaira);
+
+  return {
+    hasBudget: true,
+    totalBudgetNaira,
+    spentNaira: Number(spentNaira.toFixed(2)),
+    remainingBudgetNaira,
+    utilizationPct,
+    perReferralRewardNaira,
+    targetAcquisitions,
+    isBudgetExhausted,
+    autoPauseOnBudgetExhausted: normalized.autoPauseOnBudgetExhausted,
   };
 }
 

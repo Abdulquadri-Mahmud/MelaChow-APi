@@ -16,6 +16,7 @@ import {
   verifyVendorPasswordResetIdentity,
   completeVendorPasswordResetIdentity,
   findVendorByTokenId,
+  resendVendorRegistrationOtpIdentity,
   verifyVendorIdentity,
 } from '../../services/postgres/vendorIdentity.repository.js';
 
@@ -392,6 +393,67 @@ export const verifyVendorRegistration = async (req, res) => {
 
   } catch (error) {
     res.status(500).json({ message: 'Verification failed', error: error.message });
+  }
+};
+
+export const resendVendorOtp = async (req, res) => {
+  try {
+    const email = normalizeText(req.body?.email).toLowerCase();
+    if (!email) {
+      return res.status(400).json({ success: false, message: 'Email is required' });
+    }
+
+    const otp = generateOTP();
+    const otpExpires = new Date(Date.now() + 10 * 60 * 1000);
+
+    if (postgresVendorIdentityEnabled()) {
+      const result = await resendVendorRegistrationOtpIdentity({ email, otp, otpExpires });
+      if (result.error === 'not_found') {
+        return res.status(404).json({ success: false, message: 'Vendor account not found' });
+      }
+      if (result.error === 'already_verified') {
+        return res.status(400).json({ success: false, message: 'Account is already verified. Please log in.' });
+      }
+    } else {
+      const vendor = await Vendor.findOne({ email }).select('+otp +otpExpires +password');
+      if (!vendor) {
+        return res.status(404).json({ success: false, message: 'Vendor account not found' });
+      }
+      if (vendor.verified && vendor.password) {
+        return res.status(400).json({ success: false, message: 'Account is already verified. Please log in.' });
+      }
+      vendor.otp = otp;
+      vendor.otpExpires = otpExpires;
+      await vendor.save();
+    }
+
+    await sendMail({
+      to: email,
+      subject: 'Your New MelaChow Vendor Verification Code',
+      html: `
+      <div style="font-family: 'Segoe UI', sans-serif; background-color: #f9fafb; padding: 30px;">
+        <div style="max-width: 600px; margin: auto; background-color: #ffffff; border-radius: 10px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.08);">
+          <div style="background-color: #FF6B00; padding: 20px; text-align: center;">
+            <h1 style="color: white; margin: 0; font-size: 24px;">MelaChow Vendor</h1>
+          </div>
+          <div style="padding: 30px; color: #333;">
+            <h2 style="color: #FF6B00; margin-bottom: 15px;">Verification Code</h2>
+            <p>Use the verification code below to verify your <strong>MelaChow Vendor</strong> account:</p>
+            <div style="text-align: center; font-size: 28px; font-weight: bold; color: #FF6B00; margin: 25px 0;">${otp}</div>
+            <p>This code expires in <strong>10 minutes</strong>.</p>
+          </div>
+        </div>
+      </div>
+      `
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'A new verification code has been sent to your email',
+      email,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Failed to resend verification code', error: error.message });
   }
 };
 

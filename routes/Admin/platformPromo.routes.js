@@ -1,5 +1,5 @@
 import express from "express";
-import { adminAuth } from "../../middleware/adminAuth.js";
+import { adminAuth, financeAdminOnly } from "../../middleware/adminAuth.js";
 import {
   listPlatformDeliveryPromos,
   createPlatformDeliveryPromo,
@@ -11,11 +11,12 @@ import {
 
 const router = express.Router();
 
+// Read access for authenticated admins; ALL create/edit/activate/deactivate strictly locked to super-admin & finance-admin.
 router.get("/platform-delivery", adminAuth, listPlatformDeliveryPromos);
-router.post("/platform-delivery", adminAuth, createPlatformDeliveryPromo);
-router.patch("/platform-delivery/:promoId/deactivate", adminAuth, deactivatePlatformDeliveryPromo);
+router.post("/platform-delivery", financeAdminOnly, createPlatformDeliveryPromo);
+router.patch("/platform-delivery/:promoId/deactivate", financeAdminOnly, deactivatePlatformDeliveryPromo);
 router.get("/platform-delivery/:promoId/stats", adminAuth, getPlatformPromoStats);
-router.patch("/platform-delivery/:promoId", adminAuth, updatePlatformDeliveryPromo);
-router.patch("/platform-delivery/:promoId/reactivate", adminAuth, reactivatePlatformDeliveryPromo);
+router.patch("/platform-delivery/:promoId", financeAdminOnly, updatePlatformDeliveryPromo);
+router.patch("/platform-delivery/:promoId/reactivate", financeAdminOnly, reactivatePlatformDeliveryPromo);
 
 export default router;

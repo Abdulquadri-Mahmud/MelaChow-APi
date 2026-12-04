@@ -1,9 +1,17 @@
 import prisma from "../../config/prisma.js";
-import { calculateRiderPayoutKobo, calculateRiderPayoutNaira } from "./riderPayout.js";
+import {
+  calculateDeliveryRevenueSplitKobo,
+  calculateRiderPayoutKobo,
+  calculateRiderPayoutNaira,
+} from "./riderPayout.js";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 const defaultPlatformConfig = {
+  riderSplitMode: "ownership_tiers",
+  companyFleetUsageSharePct: 20,
+  companyFleetRiderCommissionPct: 10,
+  independentRiderCommissionPct: 10,
   riderPayoutType: "flat",
   riderPayoutValue: 600,
   riderFixedPayout: 600,
@@ -878,15 +886,7 @@ export const riderSelfRepository = {
       };
     }
 
-    const platformConfig = await getPlatformConfigValue();
-    // Platform configuration values are entered in naira, while PostgreSQL
-    // money columns are stored in kobo.
-    const riderPayoutType = platformConfig.riderPayoutType || defaultPlatformConfig.riderPayoutType;
-    const riderPayoutValue = Number(
-      platformConfig.riderPayoutValue ??
-      platformConfig.riderFixedPayout ??
-      defaultPlatformConfig.riderPayoutValue
-    );
+    const platformConfig = { ...defaultPlatformConfig, ...(await getPlatformConfigValue()) };
     const riderVendorId = rider.vendorId;
     const isVendorManagedDelivery = rider.managedBy !== "admin";
 
@@ -912,8 +912,13 @@ export const riderSelfRepository = {
       }
     }
 
-    const riderPayout = calculateRiderPayoutKobo(deliveryFee, { riderPayoutType, riderPayoutValue });
-    const platformSpread = deliveryFee > 0 ? Number((deliveryFee - riderPayout).toFixed(2)) : 0;
+    const deliverySplit = calculateDeliveryRevenueSplitKobo(
+      deliveryFee,
+      platformConfig,
+      rider.vehicleOwnership || "own"
+    );
+    const riderPayout = calculateRiderPayoutKobo(deliveryFee, platformConfig, rider.vehicleOwnership || "own");
+    const platformSpread = deliverySplit.platformDeliveryTotalKobo;
     const statusLog = Array.isArray(found.order.statusLog) ? found.order.statusLog : [];
     const riderAssignment =
       found.order.riderAssignment && typeof found.order.riderAssignment === "object" && !Array.isArray(found.order.riderAssignment)
@@ -1075,10 +1080,22 @@ export const riderSelfRepository = {
             type: "debit",
             amount: 0,
             reportingAmount: platformSpread,
-            description: `Delivery spread for Order ${found.order.orderCode}`,
+            description: `Delivery revenue split (${deliverySplit.vehicleOwnership}) for Order ${found.order.orderCode}`,
             transactionType: "delivery_spread",
             orderId: found.order.id,
-            metadata: { legacyOrderId: legacyId(found.order), riderId: legacyId(rider) },
+            metadata: {
+              legacyOrderId: legacyId(found.order),
+              riderId: legacyId(rider),
+              vehicleOwnership: deliverySplit.vehicleOwnership,
+              splitMode: deliverySplit.splitMode,
+              deliveryFeeKobo: deliverySplit.deliveryFeeKobo,
+              fleetUsageShareKobo: deliverySplit.fleetUsageShareKobo,
+              riderCommissionKobo: deliverySplit.riderCommissionKobo,
+              riderPayoutKobo: deliverySplit.riderPayoutKobo,
+              fleetUsageSharePct: deliverySplit.fleetUsageSharePct,
+              riderCommissionPct: deliverySplit.riderCommissionPct,
+              riderPayoutPct: deliverySplit.riderPayoutPct,
+            },
           },
         }),
         prisma.wallet.update({

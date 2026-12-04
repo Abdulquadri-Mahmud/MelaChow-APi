@@ -80,9 +80,12 @@ export const enrichTransactionWithLocalStatus = (tx, localOrder, localAttempt) =
     let mismatchReason = null;
 
     if (localOrder) {
-        const isPaid = localOrder.paymentStatus === "paid" || localOrder.status === "paid";
+        const isPaidOrRefunded =
+            localOrder.paymentStatus === "paid" ||
+            localOrder.paymentStatus === "refunded" ||
+            localOrder.status === "paid";
         if (paystackStatus === "success") {
-            if (isPaid) {
+            if (isPaidOrRefunded) {
                 localStatus = "MATCHED";
             } else {
                 localStatus = "MISMATCH_UNPAID_LOCAL";
@@ -92,9 +95,16 @@ export const enrichTransactionWithLocalStatus = (tx, localOrder, localAttempt) =
             localStatus = "MATCHED";
         }
     } else if (localAttempt) {
+        const isWalletFundingMatched =
+            (String(tx?.reference || "").startsWith("W_FUND_") || tx?.metadata?.type === "wallet_funding" || localAttempt.transactionType === "wallet_funding") &&
+            ["success", "recovered"].includes(String(localAttempt.status || "").toLowerCase());
         if (paystackStatus === "success") {
-            localStatus = "MISMATCH_UNPAID_LOCAL";
-            mismatchReason = `Paystack transaction succeeded, but local payment attempt for reference '${tx.reference}' is '${localAttempt.status}'`;
+            if (isWalletFundingMatched) {
+                localStatus = "MATCHED";
+            } else {
+                localStatus = "MISMATCH_UNPAID_LOCAL";
+                mismatchReason = `Paystack transaction succeeded, but local payment attempt for reference '${tx.reference}' is '${localAttempt.status}'`;
+            }
         } else {
             localStatus = "MATCHED";
         }
@@ -171,6 +181,7 @@ export const enrichAndSanitizeTransactions = async (transactions = []) => {
                     id: true,
                     legacyMongoId: true,
                     reference: true,
+                    transactionType: true,
                     status: true,
                     failureReason: true,
                     createdAt: true,
@@ -198,6 +209,7 @@ export const enrichAndSanitizeTransactions = async (transactions = []) => {
                 {
                     _id: a.legacyMongoId || a.id,
                     reference: a.reference,
+                    transactionType: a.transactionType || null,
                     status: a.status,
                     reason: a.failureReason || null,
                     createdAt: a.createdAt,

@@ -8,7 +8,7 @@ import vendorModel from "../../../model/vendor/vendor.model.js";
 import MenuItem from "../../../model/menu/MenuItem.js";
 import ComboItem from "../../../model/menu/ComboItem.js";
 import { resolveVendorLocation } from "../../../services/locationService.js";
-import { resolveBankAccount, createTransferRecipient } from "../../../services/bank.service.js";
+import { fetchBankList, resolveBankAccount, createTransferRecipient } from "../../../services/bank.service.js";
 import ActivityLog from "../../../model/ActivityLog.js";
 import { getVendorOpenStatus } from "../../../utils/vendorOpenStatus.js";
 import VendorOrder from "../../../model/vendor/VendorOrder.js";
@@ -22,6 +22,7 @@ import { usePostgresAdminWrites } from "../../../services/postgres/compat.js";
 import { adminMutationRepository } from "../../../services/postgres/adminMutation.repository.js";
 import { adminDirectoryRepository } from "../../../services/postgres/adminDirectory.repository.js";
 import { payoutRepository } from "../../../services/postgres/payout.repository.js";
+import prisma from "../../../config/prisma.js";
 
 const stripRecipientCode = (value) => {
   if (!value || typeof value !== "object") return value;
@@ -29,7 +30,7 @@ const stripRecipientCode = (value) => {
 
   const plain = typeof value.toObject === "function" ? value.toObject() : { ...value };
   if (plain.payoutDetails && typeof plain.payoutDetails === "object") {
-    const { recipientCode, ...safePayoutDetails } = plain.payoutDetails;
+    const { recipientCode, bankCode, ...safePayoutDetails } = plain.payoutDetails;
     plain.payoutDetails = safePayoutDetails;
   }
   return plain;
@@ -233,29 +234,110 @@ export const updatePendingVendor = async (req, res) => {
   }
 };
 
+/**
+ * GET /api/admin/banks
+ * Returns sanitized Paystack bank directory (name + slug only — bank codes stay server-side).
+ */
+export const getAdminPaystackBanks = async (_req, res) => {
+  try {
+    const banks = await fetchBankList();
+    const sanitized = (banks || [])
+      .filter((b) => b?.name && b?.code)
+      .map((b) => ({
+        name: b.name,
+        slug: b.slug || b.name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return res.status(200).json({ success: true, data: sanitized, banks: sanitized });
+  } catch (error) {
+    return res.status(502).json({
+      success: false,
+      message: error.response?.data?.message || "Failed to fetch banks from Paystack",
+    });
+  }
+};
+
+/**
+ * GET /api/admin/banks/resolve?bankName=...&accountNumber=...
+ * Resolves Paystack bank code server-side by bankName and verifies account holder name.
+ */
+export const resolveAdminBankAccount = async (req, res) => {
+  try {
+    const bankName = String(req.query.bankName || "").trim();
+    const accountNumber = String(req.query.accountNumber || "").replace(/\D/g, "");
+    if (!bankName || accountNumber.length !== 10) {
+      return res.status(400).json({
+        success: false,
+        message: "Select a bank and enter a valid 10-digit account number",
+      });
+    }
+
+    const banks = await fetchBankList();
+    const matchedBank = (banks || []).find(
+      (b) => String(b?.name || "").trim().toLowerCase() === bankName.toLowerCase()
+    );
+    if (!matchedBank?.code) {
+      return res.status(400).json({
+        success: false,
+        message: "Selected bank could not be matched with Paystack directory",
+      });
+    }
+
+    const accountName = await resolveBankAccount(accountNumber, String(matchedBank.code).trim());
+    if (!accountName) {
+      return res.status(502).json({
+        success: false,
+        message: "Paystack could not resolve this account. Please verify the bank and number.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        bankName: matchedBank.name,
+        accountNumber,
+        accountName,
+      },
+    });
+  } catch (error) {
+    return res.status(502).json({
+      success: false,
+      message: error.response?.data?.message || error.message || "Could not verify account with Paystack",
+    });
+  }
+};
+
 export const updateVendorPayoutDetails = async (req, res) => {
   try {
     const { vendorId } = req.query;
-    const { bankName, bankCode, accountNumber } = req.body;
+    const { bankName, accountNumber } = req.body || {};
 
     if (!vendorId) {
       return res.status(400).json({ success: false, message: "vendorId is required" });
     }
 
-    if (!bankName || !bankCode || !accountNumber) {
+    const normalizedAccountNumber = String(accountNumber || "").replace(/\D/g, "");
+    const cleanBankName = String(bankName || "").trim();
+    if (!cleanBankName || normalizedAccountNumber.length !== 10) {
       return res.status(400).json({
         success: false,
-        message: "bankName, bankCode and accountNumber are required",
+        message: "A valid bank selection and 10-digit account number are required",
       });
     }
 
-    const vendor = await vendorModel.findById(vendorId).select("+payoutDetails +password");
-    if (!vendor) {
-      return res.status(404).json({ success: false, message: "Vendor not found" });
+    // Resolve bank code strictly on the server from Paystack's official directory — never accept bankCode from frontend
+    const banks = await fetchBankList();
+    const matchedBank = (banks || []).find(
+      (b) => String(b?.name || "").trim().toLowerCase() === cleanBankName.toLowerCase()
+    );
+    if (!matchedBank?.code) {
+      return res.status(400).json({
+        success: false,
+        message: "Could not verify the selected bank with Paystack. Please choose a bank from the list.",
+      });
     }
-
-    const normalizedAccountNumber = String(accountNumber).replace(/\D/g, "");
-    const normalizedBankCode = String(bankCode).trim();
+    const resolvedBankName = matchedBank.name;
+    const normalizedBankCode = String(matchedBank.code).trim();
 
     const resolvedName = await resolveBankAccount(normalizedAccountNumber, normalizedBankCode);
     if (!resolvedName) {
@@ -271,8 +353,8 @@ export const updateVendorPayoutDetails = async (req, res) => {
       bank_code: normalizedBankCode,
     });
 
-    vendor.payoutDetails = {
-      bankName,
+    const nextPayoutDetails = {
+      bankName: resolvedBankName,
       bankCode: normalizedBankCode,
       accountName: resolvedName,
       accountNumber: normalizedAccountNumber,
@@ -281,6 +363,47 @@ export const updateVendorPayoutDetails = async (req, res) => {
       payoutEnabled: true,
     };
 
+    if (usePostgresAdminWrites()) {
+      const pgVendor = await resolveVendorRowForAdmin(vendorId);
+      if (!pgVendor || pgVendor.deletedAt) {
+        return res.status(404).json({ success: false, message: "Vendor not found" });
+      }
+      await prisma.vendor.update({
+        where: { id: pgVendor.id },
+        data: { payoutDetails: nextPayoutDetails },
+      });
+      await prisma.activityLog.create({
+        data: {
+          actorId: uuidRegex.test(String(req.admin?._id || "")) ? String(req.admin._id) : null,
+          actorModel: "Admin",
+          action: "UPDATE_VENDOR_PAYOUT_DETAILS",
+          targetId: pgVendor.id,
+          targetModel: "Vendor",
+          metadata: {
+            storeName: pgVendor.storeName,
+            bankName: resolvedBankName,
+            accountName: resolvedName,
+            accountNumberLast4: normalizedAccountNumber.slice(-4),
+          },
+        },
+      }).catch(() => {});
+
+      const freshVendor = await adminDirectoryRepository.getVendor(pgVendor.id);
+      return res.status(200).json({
+        success: true,
+        message: `Payout bank updated to ${resolvedBankName} (${resolvedName})`,
+        vendor: {
+          ...stripRecipientCode(freshVendor),
+          openStatus: getVendorOpenStatus(freshVendor.openingHours),
+        },
+      });
+    }
+
+    const vendor = await vendorModel.findById(vendorId).select("+payoutDetails +password");
+    if (!vendor) {
+      return res.status(404).json({ success: false, message: "Vendor not found" });
+    }
+    vendor.payoutDetails = nextPayoutDetails;
     await vendor.save();
 
     await ActivityLog.create({
@@ -293,7 +416,7 @@ export const updateVendorPayoutDetails = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: "Vendor payout details updated successfully",
+      message: `Payout bank updated to ${resolvedBankName} (${resolvedName})`,
       vendor: stripRecipientCode(vendor),
     });
   } catch (error) {
@@ -923,6 +1046,168 @@ export const updateVendorDeliveryMode = async (req, res) => {
             "Vendor-managed delivery has been retired. " +
             "All deliveries are handled by the MelaChow platform.",
     });
+};
+
+const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+const resolveVendorRowForAdmin = async (token) => {
+  if (!token) return null;
+  const raw = String(token).trim();
+  return prisma.vendor.findFirst({
+    where: uuidRegex.test(raw) ? { id: raw } : { legacyMongoId: raw },
+  });
+};
+
+/**
+ * PATCH /api/admin/vendors/:vendorId/activity
+ * Unified admin activity controls: active (visible/paused), payoutEnabled, and openStatus override.
+ */
+export const updateVendorActivity = async (req, res) => {
+  try {
+    const { vendorId } = req.params;
+    const { active, payoutEnabled, openStatus } = req.body || {};
+    const vendor = await resolveVendorRowForAdmin(vendorId);
+    if (!vendor || vendor.deletedAt) {
+      return res.status(404).json({ success: false, message: "Vendor not found" });
+    }
+
+    const updateData = {};
+    const changes = [];
+
+    if (typeof active === "boolean") {
+      updateData.active = active;
+      changes.push(active ? "Store set to Active" : "Store paused (hidden from customers)");
+    }
+
+    if (typeof payoutEnabled === "boolean") {
+      const existingPayout =
+        vendor.payoutDetails && typeof vendor.payoutDetails === "object"
+          ? { ...vendor.payoutDetails }
+          : {};
+      updateData.payoutDetails = {
+        ...existingPayout,
+        payoutEnabled,
+      };
+      changes.push(payoutEnabled ? "Payouts enabled" : "Payouts paused");
+    }
+
+    if (openStatus !== undefined) {
+      if (!["open", "closed", "schedule"].includes(openStatus)) {
+        return res.status(400).json({
+          success: false,
+          message: "openStatus must be 'open', 'closed', or 'schedule'",
+        });
+      }
+      const existingHours =
+        vendor.openingHours && typeof vendor.openingHours === "object"
+          ? { ...vendor.openingHours }
+          : {};
+      existingHours.adminOverride =
+        openStatus === "schedule"
+          ? { status: "schedule", updatedAt: new Date().toISOString(), updatedBy: String(req.admin?._id || "") }
+          : { status: openStatus, updatedAt: new Date().toISOString(), updatedBy: String(req.admin?._id || "") };
+      updateData.openingHours = existingHours;
+      changes.push(
+        openStatus === "schedule"
+          ? "Restored to scheduled hours"
+          : `Store forced ${openStatus}`
+      );
+    }
+
+    if (Object.keys(updateData).length === 0) {
+      return res.status(400).json({ success: false, message: "No activity fields provided" });
+    }
+
+    const updated = await prisma.vendor.update({
+      where: { id: vendor.id },
+      data: updateData,
+    });
+    if (updateData.active !== undefined) {
+      import("../../../services/logistics/samkaBusinessSync.service.js")
+        .then(({ triggerSamkaVendorSync }) => triggerSamkaVendorSync(updated.id))
+        .catch(() => {});
+    }
+
+    const safePayout = stripRecipientCode({ payoutDetails: updated.payoutDetails }).payoutDetails;
+    return res.status(200).json({
+      success: true,
+      message: changes.join(" · "),
+      data: {
+        active: updated.active,
+        payoutDetails: safePayout,
+        openingHours: updated.openingHours,
+        openStatus: getVendorOpenStatus(updated.openingHours),
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * PATCH /api/admin/vendors/:vendorId/menu/:itemId/availability
+ * Lets admin toggle any vendor MenuItem, ComboItem, or legacy Food in/out of stock.
+ */
+export const updateVendorMenuItemAvailability = async (req, res) => {
+  try {
+    const { vendorId, itemId } = req.params;
+    const { itemType = "menuItem", isAvailable } = req.body || {};
+
+    if (typeof isAvailable !== "boolean") {
+      return res.status(400).json({ success: false, message: "isAvailable (boolean) is required" });
+    }
+
+    const vendor = await resolveVendorRowForAdmin(vendorId);
+    if (!vendor || vendor.deletedAt) {
+      return res.status(404).json({ success: false, message: "Vendor not found" });
+    }
+
+    const rawItem = String(itemId || "").trim();
+    const idWhere = uuidRegex.test(rawItem) ? { id: rawItem } : { legacyMongoId: rawItem };
+
+    if (itemType === "combo") {
+      const item = await prisma.comboItem.findFirst({ where: { vendorId: vendor.id, ...idWhere } });
+      if (!item) return res.status(404).json({ success: false, message: "Combo item not found" });
+      await prisma.comboItem.update({
+        where: { id: item.id },
+        data: { isAvailable, isInStock: isAvailable },
+      });
+      return res.status(200).json({
+        success: true,
+        message: `${item.name} marked ${isAvailable ? "in stock" : "out of stock"}`,
+        data: { itemId: item.legacyMongoId || item.id, itemType: "combo", isAvailable },
+      });
+    }
+
+    if (itemType === "food") {
+      const item = await prisma.food.findFirst({ where: { vendorId: vendor.id, ...idWhere } });
+      if (!item) return res.status(404).json({ success: false, message: "Food item not found" });
+      await prisma.food.update({
+        where: { id: item.id },
+        data: { available: isAvailable },
+      });
+      return res.status(200).json({
+        success: true,
+        message: `${item.name} marked ${isAvailable ? "in stock" : "out of stock"}`,
+        data: { itemId: item.legacyMongoId || item.id, itemType: "food", isAvailable },
+      });
+    }
+
+    // Default: MenuItem
+    const item = await prisma.menuItem.findFirst({ where: { vendorId: vendor.id, ...idWhere } });
+    if (!item) return res.status(404).json({ success: false, message: "Menu item not found" });
+    await prisma.menuItem.update({
+      where: { id: item.id },
+      data: { isAvailable, isInStock: isAvailable },
+    });
+    return res.status(200).json({
+      success: true,
+      message: `${item.name} marked ${isAvailable ? "in stock" : "out of stock"}`,
+      data: { itemId: item.legacyMongoId || item.id, itemType: "menuItem", isAvailable },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
 };
 
 // Handle automatic commission split

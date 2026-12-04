@@ -372,61 +372,87 @@ const listUnderratedRecommendations = async ({ vendorIds }) => {
     .slice(0, 6);
 };
 
-const listTrendingNearby = async ({ city }) => {
-  if (!city?.trim()) return [];
+const listTrendingNearby = async ({ city, vendorIds = [] }) => {
+  const orderedIds = [];
 
-  const twoDaysAgo = new Date();
-  twoDaysAgo.setDate(twoDaysAgo.getDate() - 2);
-
-  const orders = await prisma.order.findMany({
-    where: {
-      createdAt: { gte: twoDaysAgo },
-      deliveryAddress: {
-        path: ["city"],
-        string_contains: city.trim(),
-      },
+  if (city?.trim() || vendorIds.length > 0) {
+    const orderWhere = {
       orderStatus: "delivered",
-    },
-    select: {
-      items: {
-        select: {
-          foodId: true,
+      ...(city?.trim()
+        ? {
+            deliveryAddress: {
+              path: ["city"],
+              string_contains: city.trim(),
+            },
+          }
+        : {}),
+    };
+
+    const orders = await prisma.order.findMany({
+      where: orderWhere,
+      orderBy: { createdAt: "desc" },
+      take: 250,
+      select: {
+        items: {
+          select: {
+            foodId: true,
+          },
         },
       },
-    },
-  });
+    });
 
-  const counts = new Map();
-  for (const order of orders) {
-    for (const item of order.items || []) {
-      if (!item.foodId) continue;
-      counts.set(item.foodId, (counts.get(item.foodId) || 0) + 1);
+    const counts = new Map();
+    for (const order of orders) {
+      for (const item of order.items || []) {
+        if (!item.foodId) continue;
+        counts.set(item.foodId, (counts.get(item.foodId) || 0) + 1);
+      }
     }
+
+    orderedIds.push(
+      ...[...counts.entries()]
+        .sort((left, right) => right[1] - left[1])
+        .slice(0, 8)
+        .map(([id]) => id)
+    );
   }
 
-  const trendingIds = [...counts.entries()]
-    .sort((left, right) => right[1] - left[1])
-    .slice(0, 8)
-    .map(([id]) => id);
+  let items = [];
+  if (orderedIds.length > 0) {
+    const found = await prisma.menuItem.findMany({
+      where: {
+        id: { in: orderedIds },
+        ...baseMenuWhere(vendorIds),
+      },
+      include: menuInclude,
+    });
+    const orderMap = {};
+    orderedIds.forEach((id, index) => {
+      orderMap[id] = index;
+    });
+    items = found.sort((left, right) => (orderMap[left.id] ?? 99) - (orderMap[right.id] ?? 99));
+  }
 
-  if (!trendingIds.length) return [];
+  // Always keep Popular Near You populated even if there are fewer than 8 recent delivered items
+  if (items.length < 8) {
+    const existingIds = items.map((item) => item.id);
+    const fallbackItems = await prisma.menuItem.findMany({
+      where: {
+        ...baseMenuWhere(vendorIds),
+        ...(existingIds.length > 0 ? { id: { notIn: existingIds } } : {}),
+      },
+      orderBy: [
+        { ratingCount: "desc" },
+        { rating: "desc" },
+        { createdAt: "desc" },
+      ],
+      take: 8 - items.length,
+      include: menuInclude,
+    });
+    items = [...items, ...fallbackItems];
+  }
 
-  const items = await prisma.menuItem.findMany({
-    where: {
-      id: { in: trendingIds },
-      isAvailable: true,
-      isInStock: true,
-      isArchived: false,
-    },
-    include: menuInclude,
-  });
-
-  const orderMap = {};
-  trendingIds.forEach((id, index) => {
-    orderMap[id] = index;
-  });
-
-  return items.sort((left, right) => (orderMap[left.id] ?? 99) - (orderMap[right.id] ?? 99));
+  return items.slice(0, 8);
 };
 
 const listBudgetFriendly = async ({ vendorIds }) => {
@@ -499,7 +525,7 @@ export const recommendationRepository = {
       weatherTags.length
         ? listTaggedRecommendations({ tags: weatherTags, vendorIds, sortField: "ratingCount", limit: 6 })
         : Promise.resolve([]),
-      listTrendingNearby({ city: targetCity }),
+      listTrendingNearby({ city: targetCity, vendorIds }),
       listBudgetFriendly({ vendorIds }),
     ]);
 

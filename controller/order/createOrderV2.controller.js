@@ -2310,6 +2310,23 @@ export const createOrderController = async (req, res) => {
                 });
             }
 
+            if (result.idempotent && result.order?.paymentStatus === "paid") {
+                return res.status(200).json({
+                    success: true,
+                    idempotent: true,
+                    paymentStatus: "paid",
+                    message: "Order already created and paid.",
+                    reference: result.order.paymentReference || null,
+                    order: result.order,
+                    payment: {
+                        provider: isSplitWalletPaystack ? "wallet_paystack_split" : (useWallet && paystackAmountKobo === 0) ? "wallet" : "paystack",
+                        status: "paid",
+                        walletAmount: walletAmountKobo / 100,
+                        paystackAmount: paystackAmountKobo / 100,
+                    },
+                });
+            }
+
             if ((useWallet && paystackAmountKobo === 0) || totalKobo === 0) {
                 reference = `WALLET_${result.order.orderId}`;
                 await postgresPaymentRepository.initializeOrderPaymentReference({
@@ -2380,6 +2397,34 @@ export const createOrderController = async (req, res) => {
                         reason: "payment_writes_not_enabled",
                     },
                 });
+            }
+
+            // On idempotent retry of a pending Paystack order, reuse the existing active
+            // payment reference and authorization URL instead of minting a second Paystack
+            // session and orphaning an in-flight payment.
+            if (result.idempotent && result.order?.paymentReference) {
+                const existingAttempt = await postgresPaymentRepository.findPaymentAttemptByReference(result.order.paymentReference);
+                if (
+                    existingAttempt &&
+                    existingAttempt.authorizationUrl &&
+                    !["failed", "abandoned", "cancelled", "reversed"].includes(existingAttempt.status)
+                ) {
+                    return res.status(200).json({
+                        success: true,
+                        idempotent: true,
+                        message: isSplitWalletPaystack
+                            ? `Applying ₦${(walletAmountKobo / 100).toLocaleString()} from wallet. Proceed to pay remaining ₦${(paystackAmountKobo / 100).toLocaleString()} via Paystack.`
+                            : "Order already initialized. Proceed to payment.",
+                        authorization_url: existingAttempt.authorizationUrl,
+                        reference: existingAttempt.reference,
+                        payment: {
+                            provider: isSplitWalletPaystack ? "wallet_paystack_split" : "paystack",
+                            walletAmount: walletAmountKobo / 100,
+                            paystackAmount: paystackAmountKobo / 100,
+                        },
+                        order: result.order,
+                    });
+                }
             }
 
             reference = `PSK_${result.order.orderId}_${Date.now()}`;
@@ -2668,11 +2713,15 @@ export const createOrderController = async (req, res) => {
         }
         const transactionTimedOut = error?.code === "P2028"
             || /transaction already closed|expired transaction|interactive transaction timeout/i.test(String(error?.message || ""));
-        return res.status(transactionTimedOut ? 503 : 400).json({
+        const isInternalPrismaError = /invalid `prisma\.|prisma\.[\w.]+\(\)\s+invocation/i.test(String(error?.message || ""))
+            || /^P20\d{2}$/.test(String(error?.code || ""));
+        return res.status(transactionTimedOut ? 503 : isInternalPrismaError ? 500 : 400).json({
             success: false,
             message: transactionTimedOut
                 ? "Checkout took too long while confirming your order. Please retry; no payment was taken."
-                : error.response?.data?.message || error.message || "Failed to create order"
+                : isInternalPrismaError
+                    ? "We ran into a temporary server issue while creating your order. Please try again shortly."
+                    : error.response?.data?.message || error.message || "Failed to create order"
         });
     }
 };

@@ -6,6 +6,7 @@ import {
     getVendorBreakdown,
     getUnreleasedEscrowList,
     getRefundsList,
+    updateRefundReimbursement,
     getPaymentRecoveryList,
     reconcilePaymentReference,
     getDailyFinancialSnapshot,
@@ -42,8 +43,23 @@ import {
     getPaystackTransactionTotalsAdmin,
     getPaystackTransactionsAdmin,
 } from "../../controller/Admin/finance/paystackTransactions.controller.js";
+import {
+    getReconciliationOverviewAdmin,
+    listReconciliationRunsAdmin,
+    getReconciliationRunDetailAdmin,
+    listReconciliationTransactionsAdmin,
+    getReconciliationTransactionDetailAdmin,
+    listReconciliationDiscrepanciesAdmin,
+    triggerManualReconciliationAdmin,
+    reconcileSingleTransactionAdmin,
+    resolveDiscrepancyAdmin,
+    runIntegrityChecksAdmin,
+} from "../../controller/Admin/finance/reconciliation.controller.js";
+import treasuryRoutes from "./treasury.routes.js";
 
 const router = express.Router();
+
+router.use("/treasury", treasuryRoutes);
 
 router.get("/summary", financeAdminOnly, getRevenueSummary);
 router.get("/chart", financeAdminOnly, getRevenueChart);
@@ -51,10 +67,21 @@ router.get("/transactions", financeAdminOnly, getTransactionLedger);
 router.get("/vendor-breakdown", financeAdminOnly, getVendorBreakdown);
 router.get("/escrow", financeAdminOnly, getUnreleasedEscrowList);
 router.get("/refunds", financeAdminOnly, getRefundsList);
+router.patch("/refunds/:refundId/reimbursement", financeAdminOnly, updateRefundReimbursement);
 router.get("/payment-recovery", financeAdminOnly, getPaymentRecoveryList);
 router.post("/payment-recovery/:reference/reconcile", financeAdminOnly, reconcilePaymentReference);
 router.get("/daily-snapshot", financeAdminOnly, getDailyFinancialSnapshot);
 router.get("/reconciliation", financeAdminOnly, getReconciliationSnapshot);
+router.get("/reconciliation/overview", financeAdminOnly, getReconciliationOverviewAdmin);
+router.get("/reconciliation/runs", financeAdminOnly, listReconciliationRunsAdmin);
+router.get("/reconciliation/runs/:runId", financeAdminOnly, getReconciliationRunDetailAdmin);
+router.get("/reconciliation/transactions", financeAdminOnly, listReconciliationTransactionsAdmin);
+router.get("/reconciliation/transactions/:idOrRef", financeAdminOnly, getReconciliationTransactionDetailAdmin);
+router.post("/reconciliation/transactions/:reference/reconcile", financeAdminOnly, reconcileSingleTransactionAdmin);
+router.get("/reconciliation/discrepancies", financeAdminOnly, listReconciliationDiscrepanciesAdmin);
+router.post("/reconciliation/discrepancies/:id/resolve", financeAdminOnly, resolveDiscrepancyAdmin);
+router.post("/reconciliation/trigger", financeAdminOnly, triggerManualReconciliationAdmin);
+router.post("/reconciliation/integrity-checks", financeAdminOnly, runIntegrityChecksAdmin);
 router.get("/order-profit-breakdown", financeAdminOnly, getOrderProfitBreakdown);
 router.get("/daily-report", financeAdminOnly, getDailyFinanceReport);
 router.get("/daily-report/export", financeAdminOnly, exportDailyFinanceReport);

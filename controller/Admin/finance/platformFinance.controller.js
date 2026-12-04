@@ -839,6 +839,26 @@ export const getUnreleasedEscrowList = async (req, res) => {
  * GET REFUNDS LIST
  * Route: GET /api/admin/finance/refunds
  */
+export const updateRefundReimbursement = async (req, res) => {
+    try {
+        const { refundId } = req.params;
+        const { reimbursementStatus = "reimbursed", note = "" } = req.body || {};
+        const result = await adminFinanceRepository.updateRefundReimbursementStatus({
+            refundId,
+            reimbursementStatus,
+            note,
+            adminId: req.admin?._id || req.admin?.id || null,
+            adminName: req.admin?.name || req.admin?.email || "Admin",
+        });
+        if (!result.success) {
+            return res.status(result.status || 400).json(result);
+        }
+        return res.status(200).json(result);
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
 export const getRefundsList = async (req, res) => {
     try {
         const { page = 1, limit = 20, search, startDate, endDate } = req.query;
@@ -1097,6 +1117,23 @@ export const reconcilePaymentReference = async (req, res) => {
         const { reference } = req.params;
         if (!reference) {
             return res.status(400).json({ success: false, message: "Payment reference is required" });
+        }
+
+        if (usePostgresAdminFinanceReads()) {
+            const { reconcileSingleReference } = await import("../../../services/reconciliation/paymentReconciliation.service.js");
+            const result = await reconcileSingleReference(reference, {
+                allowAutoResolve: true,
+                admin: req.admin,
+            });
+            return res.status(result.outcome === "not_found" ? 404 : 200).json({
+                success: result.outcome !== "not_found",
+                message: result.autoResolved
+                    ? "Payment reconciled against Paystack and fulfilled automatically."
+                    : result.discrepancy?.summary || `Reconciliation status: ${result.outcome}`,
+                paystack: result.paystack || null,
+                recoveryState: result.outcome === "reconciled" ? "recovered" : result.outcome === "not_found" ? "missing_order" : "review",
+                reconciliation: result,
+            });
         }
 
         const order = await Order.findOne({

@@ -4,7 +4,7 @@
 // Import this file everywhere. NEVER hardcode 800 or fee values inline.
 // ─────────────────────────────────────────────────────────────────────
 
-/** Flat rider payout per completed delivery (NGN). Platform absorbs Paystack transfer fee. */
+/** Legacy flat rider payout fallback (NGN). Live splits and transfer-fee bearers are governed by PlatformConfig. */
 export const RIDER_FIXED_PAYOUT = 800;
 
 /** Minimum wallet balance required to trigger payout sweep. ₦0 at launch = every naira pays out. */

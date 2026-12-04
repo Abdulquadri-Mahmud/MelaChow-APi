@@ -1,7 +1,11 @@
 import prisma from "../../config/prisma.js";
+import { applyGoLogisticsStatus } from "../go/verification.service.js";
+import { processGoSamkaLogistics } from "../go/samkaGoDelivery.service.js";
 import { deliveryContentsFrom } from "./deliveryContents.js";
 import { sendOrderNotification, sendVendorNotification } from "../notification.service.js";
 import { registerSamkaCallHooks, terminateActiveCallsForOrder } from "../call/callSession.service.js";
+import { getPlatformConfig } from "../platformConfig.service.js";
+import { calculateDeliveryRevenueSplitKobo } from "../postgres/riderPayout.js";
 
 const SOURCE_MELACHOW = "MelaChow";
 const TERMINAL_STATUSES = new Set([8, 9, 10]);
@@ -9,6 +13,11 @@ const STATUS_BY_NAME = Object.freeze({ Pending: 1, SearchingForRider: 2, Assigne
 
 export const deliveryProvider = () => String(process.env.DELIVERY_PROVIDER || "melachow").trim().toLowerCase();
 export const usesSamkaLogistics = () => deliveryProvider() === "samka";
+export const usesSamkaNetFeeEndpoint = () =>
+  String(process.env.SAMKA_NET_FEE_ENABLED ?? "true").trim().toLowerCase() !== "false";
+
+const deliveryCreateEndpoint = () =>
+  usesSamkaNetFeeEndpoint() ? "/api/source-deliveries/net-fee" : "/api/source-deliveries";
 
 const numberFrom = (...values) => {
   for (const value of values) {
@@ -80,23 +89,7 @@ async function verifySamkaDeliveryIdentity(externalDeliveryId, delivery) {
   return remote;
 }
 
-const buildPayload = (delivery) => {
-  const vendorOrder = delivery.vendorOrder;
-  const order = vendorOrder.userOrder;
-  const vendor = vendorOrder.restaurant;
-  const pickup = locationFrom({
-    ...(vendor.address && typeof vendor.address === "object" ? vendor.address : {}),
-    latitude: vendor.pickupLatitude,
-    longitude: vendor.pickupLongitude,
-    formattedAddress: vendor.pickupFormattedAddress,
-  }, vendor.storeName);
-  const dropoff = locationFrom(order.deliveryAddress || {});
-  assertLocation(pickup, "Vendor pickup location");
-  assertLocation(dropoff, "Customer delivery location");
-
-  // Platform-managed vendor orders intentionally store deliveryShare as zero. Use the
-  // customer order's per-vendor quote (kobo) as the source of truth for rider earnings,
-  // recovering the original subsidized delivery fee whenever a free-delivery promo waived it.
+const resolveGrossDeliveryFeeKobo = (vendorOrder, order) => {
   const vendorDeliveryFee = (order.vendorDeliveryFees || []).find(
     (entry) => String(entry.restaurantId) === String(vendorOrder.restaurantId),
   );
@@ -111,34 +104,101 @@ const buildPayload = (delivery) => {
       ?? vendorDeliveryFee?.pricingSnapshot?.baseFeeKobo
       ?? 0,
   );
-  const feeKobo = rawFeeKobo > 0
+  return rawFeeKobo > 0
     ? rawFeeKobo
     : promoOriginalFeeNaira > 0
       ? Math.round(promoOriginalFeeNaira * 100)
       : snapshotBaseFeeKobo;
-  const estimatedFee = Number(Math.max(0, feeKobo / 100).toFixed(2));
-  const configuredCommission = Math.max(0, Number(process.env.SAMKA_RIDER_COMMISSION_NAIRA || 0));
-  const riderCommission = Number(Math.min(configuredCommission, estimatedFee).toFixed(2));
+};
+
+/**
+ * Computes MelaChow's retained delivery commission and the net rider fee sent to
+ * SamkaTech Logistics. Always evaluates against the base/independent commission tier
+ * ("own") because SamkaTech Logistics manages any separate fleet deduction itself.
+ */
+export const calculateSamkaNetFeeSplit = (grossFeeKobo, platformConfig = {}) => {
+  const safeFeeKobo = Math.max(0, Math.round(Number(grossFeeKobo) || 0));
+  const split = calculateDeliveryRevenueSplitKobo(safeFeeKobo, platformConfig || {}, "own");
+  const melachowCommissionKobo = Math.max(0, Math.min(safeFeeKobo, Number(split.platformDeliveryTotalKobo || 0)));
+  const riderFeeKobo = Math.max(0, safeFeeKobo - melachowCommissionKobo);
+  return {
+    grossFeeKobo: safeFeeKobo,
+    melachowCommissionKobo,
+    riderFeeKobo,
+    riderFeeNaira: Number((riderFeeKobo / 100).toFixed(2)),
+    melachowCommissionNaira: Number((melachowCommissionKobo / 100).toFixed(2)),
+    commissionPct: split.riderCommissionPct,
+  };
+};
+
+const loadSafePlatformConfig = async () => {
+  try {
+    return (await getPlatformConfig()) || {};
+  } catch {
+    return {};
+  }
+};
+
+export const buildSamkaDeliveryPayload = async (delivery, platformConfigOverride = null) => {
+  const vendorOrder = delivery.vendorOrder;
+  const order = vendorOrder.userOrder;
+  const vendor = vendorOrder.restaurant;
+  const pickup = locationFrom({
+    ...(vendor.address && typeof vendor.address === "object" ? vendor.address : {}),
+    latitude: vendor.pickupLatitude,
+    longitude: vendor.pickupLongitude,
+    formattedAddress: vendor.pickupFormattedAddress,
+  }, vendor.storeName);
+  const dropoff = locationFrom(order.deliveryAddress || {});
+  assertLocation(pickup, "Vendor pickup location");
+  assertLocation(dropoff, "Customer delivery location");
+
+  const feeKobo = resolveGrossDeliveryFeeKobo(vendorOrder, order);
+  const platformConfig = platformConfigOverride ?? await loadSafePlatformConfig();
+  const feeSplit = calculateSamkaNetFeeSplit(feeKobo, platformConfig);
   const distanceEntry = order.vendorDeliveryFees?.find((entry) => entry.restaurantId === vendorOrder.restaurantId);
-  if (!Number.isFinite(estimatedFee) || !Number.isFinite(riderCommission) || estimatedFee < 0 || riderCommission < 0) {
+  if (!Number.isFinite(feeSplit.riderFeeNaira) || feeSplit.riderFeeNaira < 0) {
     throw new Error("Samka delivery fee configuration is invalid");
   }
 
-  return {
+  const businessId = String(vendor.id || vendorOrder.restaurantId || "").trim();
+  if (!businessId) {
+    throw new Error("Stable restaurant businessId is required for Samka delivery dispatch");
+  }
+
+  const basePayload = {
     source: SOURCE_MELACHOW,
     sourceOrderId: delivery.sourceOrderId,
     sourceOrderReference: delivery.sourceOrderReference,
+    businessId,
     pickup,
     dropoff,
     requiredVehicleType: String(process.env.SAMKA_REQUIRED_VEHICLE_TYPE || "Motorcycle"),
     estimatedDistance: Number(((distanceEntry?.distanceMeters || 0) / 1000).toFixed(3)),
-    estimatedFee,
     commercialPolicyVersion: Number(process.env.SAMKA_COMMERCIAL_POLICY_VERSION || 1),
-    riderCommission,
     currency: "NGN",
     ...deliveryContentsFrom(vendorOrder),
     pickupContactPhone: vendor.phone || null,
     dropoffContactPhone: order.phone || null,
+  };
+
+  if (usesSamkaNetFeeEndpoint()) {
+    return {
+      payload: {
+        ...basePayload,
+        riderFee: feeSplit.riderFeeNaira,
+      },
+      feeSplit,
+    };
+  }
+
+  return {
+    payload: {
+      ...basePayload,
+      estimatedFee: Number(Math.max(0, feeKobo / 100).toFixed(2)),
+      riderCommission: 0,
+    },
+    feeSplit,
   };
 };
 
@@ -193,8 +253,8 @@ export async function dispatchSamkaDelivery(id) {
   if (!claim.count) return loadDelivery(id);
   const attempt = delivery.attempts + 1;
   try {
-    const payload = buildPayload(delivery);
-    const result = await request("/api/source-deliveries", { method: "POST", body: JSON.stringify(payload) });
+    const { payload } = await buildSamkaDeliveryPayload(delivery);
+    const result = await request(deliveryCreateEndpoint(), { method: "POST", body: JSON.stringify(payload) });
     const response = result?.data && typeof result.data === "object" ? result.data : result;
     const externalDeliveryId = deliveryIdFrom(result);
     if (!externalDeliveryId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(externalDeliveryId))) {
@@ -249,14 +309,34 @@ const parentStatus = (statuses) => {
 
 async function applyExternalStatus(delivery, externalStatus, responsePayload) {
   const mapped = externalStatus >= 6 ? "out_for_delivery" : externalStatus >= 4 ? "rider_assigned" : "ready_for_pickup";
+  const platformConfig = externalStatus === 8 ? await loadSafePlatformConfig() : null;
+  let samkaJobSnapshot = responsePayload?.data && typeof responsePayload.data === "object" ? responsePayload.data : responsePayload;
+  const hasWebhookFleetData =
+    samkaJobSnapshot?.fleetCommissionAmount !== undefined ||
+    samkaJobSnapshot?.fleetCommission !== undefined ||
+    samkaJobSnapshot?.riderEarning !== undefined ||
+    samkaJobSnapshot?.estimatedEarning !== undefined;
+  if (
+    externalStatus === 8 &&
+    delivery.externalDeliveryId &&
+    !hasWebhookFleetData
+  ) {
+    try {
+      const fetched = await request(`/api/source-deliveries/${delivery.externalDeliveryId}?source=${SOURCE_MELACHOW}`);
+      if (fetched && typeof fetched === "object") samkaJobSnapshot = fetched;
+    } catch {
+      // Non-fatal: continue settlement with base MelaChow commission split if Samka lookup fails
+    }
+  }
   const transition = await prisma.$transaction(async (tx) => {
-    const current = await tx.vendorOrder.findUnique({ where: { id: delivery.vendorOrderId }, include: { userOrder: { include: { vendorOrders: true } }, restaurant: true } });
+    const current = await tx.vendorOrder.findUnique({ where: { id: delivery.vendorOrderId }, include: { userOrder: { include: { vendorOrders: true, vendorDeliveryFees: true } }, restaurant: true } });
     if (!current) throw new Error("Vendor order no longer exists");
     const freshDelivery = await tx.logisticsDelivery.findUnique({ where: { id: delivery.id }, select: { externalStatus: true } });
     if (Number.isFinite(Number(freshDelivery?.externalStatus)) && Number(freshDelivery.externalStatus) > externalStatus) {
       return { stale: true, changed: false, externalChanged: false, status: current.orderStatus, customerMilestone: null };
     }
     let nextVendorStatus = mapped;
+    let deliverySettlement = null;
 
     if (externalStatus === 8) {
       nextVendorStatus = "delivered";
@@ -273,6 +353,71 @@ async function applyExternalStatus(delivery, externalStatus, responsePayload) {
             { walletId: vendorWallet.id, type: "credit", amount, description: `Food revenue released from escrow for VendorOrder ${current.id}`, transactionType: "escrow_release", orderId: current.userOrderId, metadata: { logisticsProvider: "samka", externalDeliveryId: delivery.externalDeliveryId } },
           ] });
         }
+
+        // Record MelaChow's retained delivery commission and any Samka fleet usage share
+        // upon successful delivery (never on acceptance). SamkaTech Logistics credits the
+        // rider's wallet directly and returns fleetCommission / estimatedEarning on the job.
+        const grossFeeKobo = resolveGrossDeliveryFeeKobo(current, current.userOrder);
+        const feeSplit = calculateSamkaNetFeeSplit(grossFeeKobo, platformConfig || {});
+        const rawFleetCommissionNaira = Number(
+          samkaJobSnapshot?.fleetCommissionAmount ?? samkaJobSnapshot?.fleetCommission ?? 0
+        );
+        const fleetUsageShareKobo = Number.isFinite(rawFleetCommissionNaira) && rawFleetCommissionNaira > 0
+          ? Math.min(feeSplit.riderFeeKobo, Math.round(rawFleetCommissionNaira * 100))
+          : 0;
+        const rawEstimatedEarningNaira =
+          samkaJobSnapshot?.riderEarning ?? samkaJobSnapshot?.estimatedEarning;
+        const riderEarningKobo =
+          rawEstimatedEarningNaira !== undefined && rawEstimatedEarningNaira !== null && Number.isFinite(Number(rawEstimatedEarningNaira))
+            ? Math.max(0, Math.round(Number(rawEstimatedEarningNaira) * 100))
+            : Math.max(0, feeSplit.riderFeeKobo - fleetUsageShareKobo);
+        const totalPlatformDeliveryRevenueKobo = feeSplit.melachowCommissionKobo + fleetUsageShareKobo;
+        const ownershipType = fleetUsageShareKobo > 0 ? "platform" : "independent";
+
+        if (adminWallet && totalPlatformDeliveryRevenueKobo > 0) {
+          const existingSpread = tx.walletTransaction?.findFirst
+            ? await tx.walletTransaction.findFirst({
+                where: { orderId: current.userOrderId, transactionType: "delivery_spread" },
+                select: { id: true },
+              })
+            : null;
+          if (!existingSpread && tx.walletTransaction?.create) {
+            await tx.walletTransaction.create({
+              data: {
+                walletId: adminWallet.id,
+                type: "credit",
+                amount: 0,
+                reportingAmount: totalPlatformDeliveryRevenueKobo,
+                description: `Delivery spread (Samka ${ownershipType === "platform" ? "Fleet" : "Independent"}): ₦${(feeSplit.melachowCommissionKobo / 100).toFixed(0)} commission${fleetUsageShareKobo > 0 ? ` + ₦${(fleetUsageShareKobo / 100).toFixed(0)} fleet usage` : ""} | Rider payout ₦${(riderEarningKobo / 100).toFixed(0)}`,
+                transactionType: "delivery_spread",
+                orderId: current.userOrderId,
+                metadata: {
+                  logisticsProvider: "samka",
+                  externalDeliveryId: delivery.externalDeliveryId,
+                  ownershipType,
+                  grossDeliveryFeeKobo: feeSplit.grossFeeKobo,
+                  samkaFundedRiderFeeKobo: feeSplit.riderFeeKobo,
+                  riderPayoutKobo: riderEarningKobo,
+                  riderCommissionKobo: feeSplit.melachowCommissionKobo,
+                  fleetUsageShareKobo,
+                },
+              },
+            });
+          }
+        }
+
+        deliverySettlement = {
+          settledAt: new Date().toISOString(),
+          grossFeeKobo: feeSplit.grossFeeKobo,
+          melachowCommissionKobo: feeSplit.melachowCommissionKobo,
+          fleetUsageShareKobo,
+          totalPlatformDeliveryRevenueKobo,
+          riderFeeKobo: feeSplit.riderFeeKobo,
+          riderEarningKobo,
+          ownershipType,
+          commissionPct: feeSplit.commissionPct,
+          logisticsCreditsRiderWallet: true,
+        };
       }
     }
 
@@ -293,6 +438,7 @@ async function applyExternalStatus(delivery, externalStatus, responsePayload) {
       ? externalStatus : null;
     await tx.order.update({ where: { id: current.userOrderId }, data: {
       orderStatus: parentStatus(siblingStatuses),
+      ...(deliverySettlement ? { riderEarnings: deliverySettlement.riderEarningKobo } : {}),
       riderAssignment: {
         ...assignment,
         provider: "samka",
@@ -300,6 +446,7 @@ async function applyExternalStatus(delivery, externalStatus, responsePayload) {
         status: nextVendorStatus,
         externalStatus,
         rider: assignedRider,
+        ...(deliverySettlement ? { settlement: deliverySettlement } : {}),
         ...(customerMilestone ? { customerNotifiedMilestones: { ...notifiedMilestones, [delivery.externalDeliveryId]: customerMilestone } } : {}),
       },
       statusLog: changed ? [...statusLog, { status: nextVendorStatus, changedBy: "samka_logistics", timestamp: new Date().toISOString() }] : statusLog,
@@ -494,8 +641,8 @@ export async function ensureSamkaDeliveryContents(delivery, remote) {
   const needsStore = !remote.pickupBusinessName && contents.pickupBusinessName;
   const needsItems = remote.items.length === 0 && contents.items.length > 0;
   if (!needsStore && !needsItems) return;
-  const payload = buildPayload(full);
-  const result = await request("/api/source-deliveries", { method: "POST", body: JSON.stringify(payload) });
+  const { payload } = await buildSamkaDeliveryPayload(full);
+  const result = await request(deliveryCreateEndpoint(), { method: "POST", body: JSON.stringify(payload) });
   const id = typeof result === "string" ? result : result?.id || result?.deliveryId;
   if (id !== delivery.externalDeliveryId) throw new Error("Samka contents update did not return the existing delivery");
   await prisma.logisticsDelivery.update({ where: { id: delivery.id }, data: { requestPayload: payload } });
@@ -511,8 +658,8 @@ export async function reconcileSamkaDelivery(delivery) {
     if (error.statusCode !== 404) throw error;
     const fullDelivery = await loadDelivery(delivery.id);
     if (!fullDelivery) throw new Error("MelaChow source delivery no longer exists");
-    const payload = buildPayload(fullDelivery);
-    const createResult = await request("/api/source-deliveries", { method: "POST", body: JSON.stringify(payload) });
+    const { payload } = await buildSamkaDeliveryPayload(fullDelivery);
+    const createResult = await request(deliveryCreateEndpoint(), { method: "POST", body: JSON.stringify(payload) });
     const canonicalId = deliveryIdFrom(createResult);
     if (!canonicalId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(canonicalId))) {
       throw new Error("Samka could not return a canonical delivery ID for this source order");
@@ -591,9 +738,171 @@ registerSamkaCallHooks({
   refreshDeliveryRider: refreshSamkaDeliveryRider,
 });
 
+export async function backfillSamkaFleetSettlements() {
+  const platformConfig = await loadSafePlatformConfig();
+  const adminWallet = await prisma.wallet.findFirst({
+    where: { ownerModel: "Admin" },
+    orderBy: { createdAt: "asc" },
+  });
+  if (!adminWallet) throw new Error("Admin wallet not found");
+
+  const deliveries = await prisma.logisticsDelivery.findMany({
+    where: { externalStatus: 8 },
+    include: {
+      vendorOrder: {
+        include: {
+          userOrder: {
+            include: {
+              vendorDeliveryFees: true,
+              walletTransactions: {
+                where: { transactionType: "delivery_spread" },
+                select: { id: true },
+              },
+            },
+          },
+        },
+      },
+    },
+    orderBy: { createdAt: "asc" },
+  });
+
+  let backfilled = 0;
+  let skipped = 0;
+  const details = [];
+
+  for (const delivery of deliveries) {
+    const vendorOrder = delivery.vendorOrder;
+    const order = vendorOrder?.userOrder;
+    if (!order || (order.walletTransactions || []).length > 0) {
+      skipped += 1;
+      continue;
+    }
+
+    let samkaJob = null;
+    try {
+      samkaJob = await request(`/api/source-deliveries/${delivery.externalDeliveryId}?source=${SOURCE_MELACHOW}`);
+    } catch {
+      // Non-fatal fallback
+    }
+
+    const grossFeeKobo = resolveGrossDeliveryFeeKobo(vendorOrder, order);
+    const feeSplit = calculateSamkaNetFeeSplit(grossFeeKobo, platformConfig || {});
+    const rawFleetCommissionNaira = Number(samkaJob?.fleetCommission ?? 0);
+    const fleetUsageShareKobo =
+      Number.isFinite(rawFleetCommissionNaira) && rawFleetCommissionNaira > 0
+        ? Math.min(feeSplit.riderFeeKobo, Math.round(rawFleetCommissionNaira * 100))
+        : 0;
+    const rawEstimatedEarningNaira = samkaJob?.estimatedEarning;
+    const riderEarningKobo =
+      rawEstimatedEarningNaira !== undefined &&
+      rawEstimatedEarningNaira !== null &&
+      Number.isFinite(Number(rawEstimatedEarningNaira))
+        ? Math.max(0, Math.round(Number(rawEstimatedEarningNaira) * 100))
+        : Math.max(0, feeSplit.riderFeeKobo - fleetUsageShareKobo);
+    const totalPlatformDeliveryRevenueKobo = feeSplit.melachowCommissionKobo + fleetUsageShareKobo;
+    const ownershipType = fleetUsageShareKobo > 0 ? "platform" : "independent";
+    const resolvedRider = samkaJob?.rider || delivery.assignedRider || order.riderAssignment?.rider || null;
+
+    await prisma.$transaction(async (tx) => {
+      const existing = await tx.walletTransaction.findFirst({
+        where: { orderId: order.id, transactionType: "delivery_spread" },
+        select: { id: true },
+      });
+      if (existing) return;
+
+      if (totalPlatformDeliveryRevenueKobo > 0) {
+        await tx.walletTransaction.create({
+          data: {
+            walletId: adminWallet.id,
+            type: "credit",
+            amount: 0,
+            reportingAmount: totalPlatformDeliveryRevenueKobo,
+            date: delivery.lastSyncedAt || order.updatedAt || order.createdAt,
+            description: `Delivery spread (Samka ${ownershipType === "platform" ? "Fleet" : "Independent"}): ₦${(feeSplit.melachowCommissionKobo / 100).toFixed(0)} commission${fleetUsageShareKobo > 0 ? ` + ₦${(fleetUsageShareKobo / 100).toFixed(0)} fleet usage` : ""} | Rider payout ₦${(riderEarningKobo / 100).toFixed(0)}`,
+            transactionType: "delivery_spread",
+            orderId: order.id,
+            metadata: {
+              logisticsProvider: "samka",
+              externalDeliveryId: delivery.externalDeliveryId,
+              ownershipType,
+              grossDeliveryFeeKobo: feeSplit.grossFeeKobo,
+              samkaFundedRiderFeeKobo: feeSplit.riderFeeKobo,
+              riderPayoutKobo: riderEarningKobo,
+              riderCommissionKobo: feeSplit.melachowCommissionKobo,
+              fleetUsageShareKobo,
+              backfilled: true,
+            },
+          },
+        });
+      }
+
+      const existingAssignment =
+        order.riderAssignment && typeof order.riderAssignment === "object" ? order.riderAssignment : {};
+      await tx.order.update({
+        where: { id: order.id },
+        data: {
+          riderEarnings: riderEarningKobo,
+          riderAssignment: {
+            ...existingAssignment,
+            ...(resolvedRider ? { rider: resolvedRider } : {}),
+            settlement: {
+              ...(existingAssignment.settlement || {}),
+              settledAt: existingAssignment.settlement?.settledAt || (delivery.lastSyncedAt || new Date()).toISOString(),
+              grossFeeKobo: feeSplit.grossFeeKobo,
+              melachowCommissionKobo: feeSplit.melachowCommissionKobo,
+              fleetUsageShareKobo,
+              totalPlatformDeliveryRevenueKobo,
+              riderFeeKobo: feeSplit.riderFeeKobo,
+              riderEarningKobo,
+              ownershipType,
+              commissionPct: feeSplit.commissionPct,
+              logisticsCreditsRiderWallet: true,
+            },
+          },
+        },
+      });
+    });
+
+    backfilled += 1;
+    details.push({
+      orderCode: order.orderCode,
+      fleetUsageShareNaira: fleetUsageShareKobo / 100,
+      riderCommissionNaira: feeSplit.melachowCommissionKobo / 100,
+      riderPayoutNaira: riderEarningKobo / 100,
+      ownershipType,
+    });
+  }
+
+  return { scanned: deliveries.length, backfilled, skipped, details };
+}
+
 export async function processSamkaCallback({ eventType, externalDeliveryId, sourceOrderId, data = {}, payload = {} }) {
   const normalizedExternalId = String(externalDeliveryId || "").trim();
   const normalizedSourceId = String(sourceOrderId || "").trim();
+  const goDelivery = await prisma.goLogisticsDelivery.findFirst({ where: normalizedExternalId ? { externalDeliveryId: normalizedExternalId } : { sourceOrderId: normalizedSourceId } });
+  if (goDelivery) {
+    if (normalizedSourceId && normalizedSourceId !== goDelivery.sourceOrderId) throw new Error("Samka callback source order does not match the mapped Go delivery");
+    if (normalizedExternalId && normalizedExternalId !== goDelivery.externalDeliveryId) throw new Error("Samka callback delivery does not match the mapped Go delivery");
+    if (eventType === "delivery.rider.location.updated") {
+      const latitude = numberFrom(data.latitude);
+      const longitude = numberFrom(data.longitude);
+      if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) throw new Error("Rider location callback is invalid");
+      await prisma.goLogisticsDelivery.update({ where: { id: goDelivery.id }, data: { lastSyncedAt: new Date(), responsePayload: { ...payload, riderLocation: { latitude, longitude, heading: numberFrom(data.heading), speed: numberFrom(data.speed), updatedAt: new Date().toISOString() } } } });
+      return { goDelivery, riderLocation: { latitude, longitude }, statusChanged: false };
+    }
+    const goStatusByEvent = { "delivery.rider.assigned": 4, "delivery.picked_up": 6, "delivery.in_transit": 7, "delivery.completed": 8, "delivery.cancelled": 9, "delivery.failed": 10 };
+    const rawStatus = data.status;
+    const statusFromName = typeof rawStatus === "string" ? STATUS_BY_NAME[rawStatus] : null;
+    const status = goStatusByEvent[eventType] || (eventType === "delivery.status.changed" ? statusFromName || Number(rawStatus) : null);
+    if (!Number.isInteger(status) || status < 1 || status > 10) return { goDelivery, ignored: true, statusChanged: false };
+    const assignedRiderId = data.rider?.id || data.riderId || null;
+    const issue = status === 9 || status === 10;
+    const issueMessage = String(data.reason || data.failureReason || (status === 9 ? "Samka cancelled this delivery" : "Samka failed this delivery")).slice(0, 1000);
+    const reopenIssue = issue && Number(goDelivery.externalStatus) !== status && ["refunded", "closed"].includes(goDelivery.resolutionStatus);
+    await prisma.goLogisticsDelivery.update({ where: { id: goDelivery.id }, data: { externalStatus: status, ...(assignedRiderId ? { assignedRiderId: String(assignedRiderId) } : {}), dispatchStatus: [8, 9, 10].includes(status) ? "terminal" : "dispatched", lastSyncedAt: new Date(), responsePayload: payload, lastError: issue ? issueMessage : null, ...(reopenIssue ? { resolutionStatus: "open", resolutionNotes: null, resolvedAt: null, resolvedBy: null } : {}) } });
+    const updatedOrder = await applyGoLogisticsStatus({ sourceOrderId: goDelivery.sourceOrderId, externalDeliveryId: goDelivery.externalDeliveryId, status });
+    return { goDelivery, goOrder: updatedOrder, status, statusChanged: Boolean(updatedOrder) };
+  }
   const delivery = await prisma.logisticsDelivery.findFirst({
     where: normalizedExternalId ? { externalDeliveryId: normalizedExternalId } : { sourceOrderId: normalizedSourceId },
     include: { vendorOrder: { include: { userOrder: true } } },
@@ -682,5 +991,8 @@ export async function processSamkaLogistics() {
       result.reconciled += 1;
     } catch (error) { result.failed += 1; await prisma.logisticsDelivery.update({ where: { id: delivery.id }, data: { lastError: error.message.slice(0, 1000), lastSyncedAt: new Date() } }); }
   }
+  const goResult = await processGoSamkaLogistics();
+  result.dispatched += goResult.dispatched;
+  result.failed += goResult.failed;
   return result;
 }

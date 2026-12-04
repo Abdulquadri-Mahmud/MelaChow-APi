@@ -1,5 +1,22 @@
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
-import { handleSupportChat } from '../controller/supportChat.controller.js';
+
+jest.unstable_mockModule('../model/supportKnowledge.model.js', () => ({
+  default: {
+    find: jest.fn(() => ({
+      select: jest.fn().mockReturnThis(),
+      sort: jest.fn().mockReturnThis(),
+      limit: jest.fn().mockReturnThis(),
+      lean: jest.fn().mockResolvedValue([]),
+    })),
+  },
+}));
+jest.unstable_mockModule('../config/redis.js', () => ({
+  safeRedisGet: jest.fn().mockResolvedValue(null),
+  safeRedisSet: jest.fn().mockResolvedValue(undefined),
+  isRedisReady: jest.fn().mockReturnValue(false),
+}));
+
+const { handleSupportChat } = await import('../controller/supportChat.controller.js');
 
 const makeReq = (overrides = {}) => ({
   userType: 'user',
@@ -35,17 +52,17 @@ describe('Support Chat Controller', () => {
     jest.restoreAllMocks();
   });
 
-  it('returns 503 if ANTHROPIC_API_KEY is missing', async () => {
+  it('returns direct knowledge fallback (200) if ANTHROPIC_API_KEY is missing', async () => {
     delete process.env.ANTHROPIC_API_KEY;
     const req = makeReq({ body: { message: 'hello' } });
     const res = makeRes();
 
     await handleSupportChat(req, res);
 
-    expect(res.status).toHaveBeenCalledWith(503);
+    expect(res.status).toHaveBeenCalledWith(200);
     expect(res.json).toHaveBeenCalledWith(
       expect.objectContaining({
-        error: expect.stringContaining('assistant is temporarily unavailable')
+        reply: expect.any(String)
       })
     );
   });
@@ -125,7 +142,7 @@ describe('Support Chat Controller', () => {
     });
   });
 
-  it('handles Anthropic API failures (non-2xx) with 502 error', async () => {
+  it('falls back to direct knowledge reply (200) when Anthropic API fails (non-2xx)', async () => {
     const req = makeReq({ body: { message: 'hello' } });
     const res = makeRes();
 
@@ -137,10 +154,10 @@ describe('Support Chat Controller', () => {
 
     await handleSupportChat(req, res);
 
-    expect(res.status).toHaveBeenCalledWith(502);
+    expect(res.status).toHaveBeenCalledWith(200);
     expect(res.json).toHaveBeenCalledWith(
       expect.objectContaining({
-        error: expect.stringContaining('assistant is temporarily unavailable')
+        reply: expect.any(String)
       })
     );
   });

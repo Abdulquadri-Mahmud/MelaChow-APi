@@ -289,7 +289,7 @@ export const getOrderStats = async (req, res) => {
 export const adminOverrideOrderStatus = async (req, res) => {
     try {
         const { orderId } = req.params;
-        const { status, reason } = req.body;
+        const { status, reason, refundChannel = "wallet", externalRefundReference = "" } = req.body;
 
         if (!reason) {
             return res.status(400).json({ success: false, message: "Reason is required for admin status override" });
@@ -305,12 +305,23 @@ export const adminOverrideOrderStatus = async (req, res) => {
             return res.status(400).json({ success: false, message: "Invalid order status" });
         }
 
+        if (status === "cancelled" && refundChannel === "external_bank") {
+            if (!["super-admin", "finance-admin"].includes(req.admin?.role)) {
+                return res.status(403).json({
+                    success: false,
+                    message: "Access denied. Only Finance-Admin or Super-Admin can select External Bank refund.",
+                });
+            }
+        }
+
         if (usePostgresOrderStatusWrites()) {
             const response = await adminOrdersRepository.adminOverrideOrderStatus({
                 orderCode: orderId,
                 status,
                 reason,
                 adminId: req.admin?._id,
+                refundChannel,
+                externalRefundReference,
             });
 
             if (response.status) {

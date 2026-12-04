@@ -2,9 +2,18 @@ import prisma from "../../config/prisma.js";
 import { koboToNaira } from "../../utils/moneyContract.js";
 
 const legacyId = (row) => row?.legacyMongoId || row?.id || null;
+const sanitizePayoutDetails = (payoutDetails) => {
+  if (!payoutDetails || typeof payoutDetails !== "object") return null;
+  const { recipientCode, bankCode, ...safe } = payoutDetails;
+  return safe;
+};
+
 const publicRow = (row) => {
   if (!row) return null;
   const { password, resetPasswordToken, resetPasswordExpires, passwordSetupToken, passwordSetupExpires, otp, otpExpires, loginOtpHash, loginOtpExpires, ...safe } = row;
+  if (safe.payoutDetails && typeof safe.payoutDetails === "object") {
+    safe.payoutDetails = sanitizePayoutDetails(safe.payoutDetails);
+  }
   return { ...safe, _id: legacyId(row), id: legacyId(row), __v: 0 };
 };
 const walletShape = (wallet) => wallet ? {
@@ -63,8 +72,41 @@ export const adminDirectoryRepository = {
   async getUser(token) {
     const row = await resolve(prisma.user, token);
     if (!row) return null;
-    const [wallet, orderCount] = await Promise.all([prisma.wallet.findUnique({ where: { ownerId_ownerModel: { ownerId: row.id, ownerModel: "User" } } }), prisma.order.count({ where: { userId: row.id } })]);
-    return { ...publicRow(row), wallet: walletShape(wallet), walletBalance: koboToNaira(row.walletBalance), orderCount, moneyUnit: "naira" };
+    const [wallet, orderCount, refunds] = await Promise.all([
+      prisma.wallet.findUnique({
+        where: { ownerId_ownerModel: { ownerId: row.id, ownerModel: "User" } },
+        include: { transactions: { orderBy: { date: "desc" }, take: 25 } },
+      }),
+      prisma.order.count({ where: { userId: row.id } }),
+      prisma.refund.findMany({
+        where: { userId: row.id },
+        orderBy: { createdAt: "desc" },
+        take: 10,
+        include: {
+          order: { select: { id: true, legacyMongoId: true, orderCode: true, total: true } },
+        },
+      }),
+    ]);
+    return {
+      ...publicRow(row),
+      wallet: walletShape(wallet),
+      walletBalance: wallet ? koboToNaira(wallet.balance) : koboToNaira(row.walletBalance),
+      orderCount,
+      refunds: refunds.map((r) => ({
+        _id: legacyId(r),
+        orderCode: r.order?.orderCode || null,
+        amount: koboToNaira(Number(r.amount || 0)),
+        walletAmount: koboToNaira(Number(r.walletAmountKobo || 0)),
+        externalAmount: koboToNaira(Number(r.externalAmountKobo || 0)),
+        refundChannel: r.refundChannel || "wallet",
+        status: r.status,
+        reason: r.reason || "",
+        externalRefundId: r.externalRefundId || null,
+        externalSettlement: r.metadata?.externalSettlement || null,
+        createdAt: r.createdAt,
+      })),
+      moneyUnit: "naira",
+    };
   },
 
   async userStats() {
@@ -79,21 +121,83 @@ export const adminDirectoryRepository = {
     if (query.active !== undefined) where.active = query.active === "true";
     if (query.isApproved !== undefined) where.isApproved = query.isApproved === "true";
     if (query.search) where.OR = ["storeName", "email", "phone"].map((field) => ({ [field]: { contains: String(query.search).trim(), mode: "insensitive" } }));
-    const rows = await prisma.vendor.findMany({ where, include: { _count: { select: { menuItems: true, legacyFoods: true } } }, orderBy: { createdAt: "desc" } });
+    const rows = await prisma.vendor.findMany({
+      where,
+      include: {
+        _count: {
+          select: {
+            menuItems: true,
+            legacyFoods: true,
+            comboItems: true,
+            vendorOrders: true,
+          },
+        },
+      },
+      orderBy: { createdAt: "desc" },
+    });
     const wallets = await walletsByOwner("Vendor", rows.map((row) => row.id));
-    const vendors = rows.map((row) => { const shaped = publicRow(row); delete shaped._count; return { ...shaped, wallet: wallets.get(row.id) || null, totalSales: koboToNaira(row.totalSales), flatRateDeliveryFee: koboToNaira(row.flatRateDeliveryFee), platformDeliveryFeeOverride: row.platformDeliveryFeeOverride == null ? null : koboToNaira(row.platformDeliveryFeeOverride), foods: Array(row._count.menuItems + row._count.legacyFoods).fill(null), moneyUnit: "naira" }; });
+    const vendors = rows.map((row) => {
+      const shaped = publicRow(row);
+      delete shaped._count;
+      const wallet = wallets.get(row.id) || null;
+      const menuItemCount =
+        Number(row._count?.menuItems || 0) +
+        Number(row._count?.legacyFoods || 0) +
+        Number(row._count?.comboItems || 0);
+      const orderCount = Math.max(Number(row.totalOrders || 0), Number(row._count?.vendorOrders || 0));
+      const payoutEnabled = Boolean(row.payoutDetails?.payoutEnabled && row.payoutDetails?.accountNumber);
+      return {
+        ...shaped,
+        wallet,
+        walletBalance: wallet ? Number(wallet.balance || 0) : 0,
+        menuItemCount,
+        totalOrders: orderCount,
+        payoutEnabled,
+        payoutFeeOverride: row.payoutFeeOverride || null,
+        totalSales: koboToNaira(row.totalSales),
+        flatRateDeliveryFee: koboToNaira(row.flatRateDeliveryFee),
+        platformDeliveryFeeOverride: row.platformDeliveryFeeOverride == null ? null : koboToNaira(row.platformDeliveryFeeOverride),
+        foods: Array(menuItemCount).fill(null),
+        moneyUnit: "naira",
+      };
+    });
     return { success: true, count: vendors.length, vendors };
   },
   async getVendor(token) {
     const vendor = await resolve(prisma.vendor, token);
     if (!vendor || vendor.deletedAt) return null;
-    const [wallet, menuItems, foods, comboItems, vendorOrders, withdrawals] = await Promise.all([
+    const [wallet, menuItems, foods, comboItems, menuSections, vendorOrders, withdrawals, vendorDeliveryPromos, vendorDiscounts] = await Promise.all([
       prisma.wallet.findUnique({ where: { ownerId_ownerModel: { ownerId: vendor.id, ownerModel: "Vendor" } }, include: { transactions: { orderBy: { date: "desc" } } } }),
-      prisma.menuItem.findMany({ where: { vendorId: vendor.id }, include: { portions: true }, orderBy: { createdAt: "desc" } }),
+      prisma.menuItem.findMany({
+        where: { vendorId: vendor.id },
+        include: {
+          portions: { orderBy: [{ sortOrder: "asc" }, { price: "asc" }] },
+          choiceGroups: {
+            orderBy: { sortOrder: "asc" },
+            include: { options: { orderBy: { sortOrder: "asc" } } },
+          },
+          vendorSection: { select: { id: true, name: true, sortOrder: true } },
+          platformCategory: { select: { id: true, name: true } },
+        },
+        orderBy: [{ sortOrder: "asc" }, { createdAt: "desc" }],
+      }),
       prisma.food.findMany({ where: { vendorId: vendor.id }, orderBy: { createdAt: "desc" } }),
-      prisma.comboItem.findMany({ where: { vendorId: vendor.id }, orderBy: { createdAt: "desc" } }),
-      prisma.vendorOrder.findMany({ where: { restaurantId: vendor.id }, include: { userOrder: { select: { legacyMongoId: true, orderCode: true, paymentStatus: true, total: true, createdAt: true } } }, orderBy: { updatedAt: "desc" } }),
-      prisma.withdrawal.findMany({ where: { vendorId: vendor.id } }),
+      prisma.comboItem.findMany({
+        where: { vendorId: vendor.id },
+        include: {
+          vendorSection: { select: { id: true, name: true, sortOrder: true } },
+          platformCategory: { select: { id: true, name: true } },
+        },
+        orderBy: [{ sortOrder: "asc" }, { createdAt: "desc" }],
+      }),
+      prisma.vendorMenuSection.findMany({
+        where: { vendorId: vendor.id, deletedAt: null },
+        orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
+      }),
+      prisma.vendorOrder.findMany({ where: { restaurantId: vendor.id }, include: { userOrder: { select: { id: true, legacyMongoId: true, orderCode: true, paymentStatus: true, total: true, createdAt: true } } }, orderBy: { updatedAt: "desc" } }),
+      prisma.withdrawal.findMany({ where: { vendorId: vendor.id }, orderBy: { initiatedAt: "desc" }, take: 50 }),
+      prisma.vendorDeliveryPromo.findMany({ where: { vendorId: vendor.id }, orderBy: { createdAt: "desc" }, take: 10 }),
+      prisma.discount.findMany({ where: { vendorId: vendor.id }, orderBy: { createdAt: "desc" }, take: 10 }),
     ]);
     const completedStatuses = new Set(["delivered", "completed"]), activeStatuses = new Set(["accepted", "preparing", "ready_for_pickup", "rider_assigned", "out_for_delivery"]);
     const completed = vendorOrders.filter((row) => completedStatuses.has(row.orderStatus));
@@ -105,14 +209,116 @@ export const adminDirectoryRepository = {
     return {
       ...shaped,
       hasPassword: Boolean(vendor.password),
-      payoutDetails: vendor.payoutDetails || null,
+      payoutDetails: sanitizePayoutDetails(vendor.payoutDetails),
+      payoutFeeOverride: vendor.payoutFeeOverride || null,
       wallet: walletShape(wallet),
       totalSales: koboToNaira(vendor.totalSales),
       flatRateDeliveryFee: koboToNaira(vendor.flatRateDeliveryFee),
       platformDeliveryFeeOverride: vendor.platformDeliveryFeeOverride == null ? null : koboToNaira(vendor.platformDeliveryFeeOverride),
-      foods: foods.map((food) => ({ ...publicRow(food), image_url: Array.isArray(food.images) ? food.images[0] : null, price: koboToNaira(food.price), packagingFee: koboToNaira(food.packagingFee), moneyUnit: "naira" })),
-      menuItems: menuItems.map((item) => ({ ...publicRow(item), image_url: item.imageUrl, is_available: item.isAvailable, portions: item.portions.map((portion) => ({ ...publicRow(portion), price: koboToNaira(portion.price) })), moneyUnit: "naira" })),
-      comboItems: comboItems.map((item) => ({ ...publicRow(item), image_url: item.imageUrl, is_available: item.isAvailable, price: koboToNaira(item.price), moneyUnit: "naira" })),
+      menuSections: menuSections.map((s) => ({
+        _id: s.legacyMongoId || s.id,
+        id: s.id,
+        name: s.name,
+        isVisible: Boolean(s.isVisible),
+        sortOrder: s.sortOrder,
+      })),
+      foods: foods.map((food) => ({
+        ...publicRow(food),
+        dbId: food.id,
+        image_url: Array.isArray(food.images) ? food.images[0] : null,
+        price: koboToNaira(food.price),
+        packagingFee: koboToNaira(food.packagingFee),
+        sectionName: food.category || "Legacy Menu",
+        categoryName: food.category || "Legacy",
+        moneyUnit: "naira",
+      })),
+      menuItems: menuItems.map((item) => {
+        const shapedPortions = (item.portions || []).map((portion) => ({
+          ...publicRow(portion),
+          id: portion.id,
+          label: portion.label,
+          price: koboToNaira(portion.price),
+          isDefault: Boolean(portion.isDefault),
+          isAvailable: Boolean(portion.isAvailable),
+          isInStock: Boolean(portion.isInStock),
+          trackStock: Boolean(portion.trackStock),
+          stockQuantity: Number(portion.stockQuantity || 0),
+        }));
+        const defaultPortion = shapedPortions.find((p) => p.isDefault) || shapedPortions[0];
+        const minPortionPrice = shapedPortions.length
+          ? Math.min(...shapedPortions.map((p) => Number(p.price || 0)))
+          : 0;
+        const shapedChoiceGroups = (item.choiceGroups || []).map((group) => ({
+          _id: group.legacyMongoId || group.id,
+          name: group.name,
+          min: Number(group.minSelections || 0),
+          max: Number(group.maxSelections || 1),
+          isRequired: Boolean(group.isRequired),
+          options: (group.options || []).map((opt) => ({
+            _id: opt.legacyMongoId || opt.id,
+            name: opt.label,
+            price: koboToNaira(opt.priceModifier || 0),
+            isAvailable: Boolean(opt.isAvailable),
+            stock: opt.trackStock ? Number(opt.stockQuantity || 0) : "Infinity",
+            imageUrl: opt.imageUrl || null,
+          })),
+        }));
+        return {
+          ...publicRow(item),
+          dbId: item.id,
+          image_url: item.imageUrl,
+          price: defaultPortion ? defaultPortion.price : minPortionPrice,
+          minPrice: minPortionPrice,
+          is_available: Boolean(item.isAvailable && item.isInStock),
+          isAvailable: Boolean(item.isAvailable),
+          isInStock: Boolean(item.isInStock),
+          isArchived: Boolean(item.isArchived),
+          sectionName: item.vendorSection?.name || item.platformCategory?.name || "Menu",
+          categoryName: item.platformCategory?.name || "General",
+          portions: shapedPortions,
+          choiceGroups: shapedChoiceGroups,
+          moneyUnit: "naira",
+        };
+      }),
+      comboItems: comboItems.map((item) => ({
+        ...publicRow(item),
+        dbId: item.id,
+        image_url: item.imageUrl,
+        is_available: Boolean(item.isAvailable && item.isInStock),
+        isAvailable: Boolean(item.isAvailable),
+        isInStock: Boolean(item.isInStock),
+        isArchived: Boolean(item.isArchived),
+        price: koboToNaira(item.price),
+        contents: Array.isArray(item.contents) ? item.contents : [],
+        sectionName: item.vendorSection?.name || "Combos",
+        categoryName: item.platformCategory?.name || "Combos",
+        moneyUnit: "naira",
+      })),
+      activePromos: {
+        deliveryPromos: vendorDeliveryPromos.map((p) => ({
+          _id: p.legacyMongoId || p.id,
+          isActive: Boolean(p.isActive),
+          usedOrders: Number(p.usedOrders || 0),
+          maxOrders: p.maxOrders ?? null,
+          totalBudget: p.totalBudget == null ? null : koboToNaira(Number(p.totalBudget)),
+          spentAmount: koboToNaira(Number(p.spentAmount || 0)),
+          startsAt: p.startsAt,
+          endsAt: p.endsAt,
+        })),
+        coupons: vendorDiscounts.map((d) => ({
+          _id: d.legacyMongoId || d.id,
+          code: d.code,
+          description: d.description,
+          type: d.type,
+          value: d.type === "PERCENTAGE" ? Number(d.value || 0) : koboToNaira(d.value),
+          fundedBy: d.fundedBy,
+          isActive: Boolean(d.isActive),
+          usageCount: Number(d.usageCount || 0),
+          usageLimit: d.usageLimit ?? null,
+          totalBudget: d.totalBudget == null ? null : koboToNaira(Number(d.totalBudget)),
+          spentAmount: koboToNaira(Number(d.spentAmount || 0)),
+        })),
+      },
       adminOverview: {
         totalOrders: vendorOrders.length,
         completedOrders: completed.length,
@@ -124,10 +330,34 @@ export const adminDirectoryRepository = {
         escrowReleased: koboToNaira(sum(vendorOrders.filter((row) => row.escrowReleased), "escrowAmount")),
         walletBalance: koboToNaira(wallet?.balance),
         paidOut: koboToNaira(sum(paidWithdrawals, "netAmount")),
+        grossWithdrawn: koboToNaira(sum(paidWithdrawals, "requestedAmount")),
+        totalTransferFees: koboToNaira(sum(paidWithdrawals, "transferFee")),
         pendingPayout: koboToNaira(Number(wallet?.balance || 0) + sum(pendingWithdrawals, "requestedAmount")),
         inFlightPayout: koboToNaira(sum(pendingWithdrawals, "requestedAmount")),
         payoutCount: paidWithdrawals.length,
-        recentOrders: vendorOrders.slice(0, 5).map((row) => ({ ...publicRow(row), vendorTotal: koboToNaira(row.vendorTotal), escrowAmount: koboToNaira(row.escrowAmount), userOrderId: row.userOrder ? { ...publicRow(row.userOrder), orderId: row.userOrder.orderCode, total: koboToNaira(row.userOrder.total) } : null, moneyUnit: "naira" })),
+        recentOrders: vendorOrders.slice(0, 15).map((row) => ({
+          ...publicRow(row),
+          parentOrderId: row.userOrder?.legacyMongoId || row.userOrder?.id || null,
+          vendorTotal: koboToNaira(row.vendorTotal),
+          commission: koboToNaira(row.commission),
+          escrowAmount: koboToNaira(row.escrowAmount),
+          userOrderId: row.userOrder ? { ...publicRow(row.userOrder), orderId: row.userOrder.orderCode, total: koboToNaira(row.userOrder.total) } : null,
+          moneyUnit: "naira",
+        })),
+        recentWithdrawals: withdrawals.map((w) => ({
+          _id: w.legacyMongoId || w.id,
+          requestedAmount: koboToNaira(w.requestedAmount),
+          transferFee: koboToNaira(w.transferFee),
+          netAmount: koboToNaira(w.netAmount),
+          status: w.status,
+          bankName: w.bankName,
+          accountNumber: w.accountNumber,
+          accountName: w.accountName,
+          reference: w.paystackReference,
+          failureReason: w.failureReason || w.providerFailureReason || null,
+          initiatedAt: w.initiatedAt,
+          settledAt: w.settledAt,
+        })),
         historySource: "vendor_orders",
       },
       moneyUnit: "naira",

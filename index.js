@@ -51,6 +51,8 @@ import bannerRoutes from "./routes/Admin/banner.routes.js";
 import platformConfigPublicRoutes from "./routes/public/platformConfig.public.routes.js";
 import samkaLogisticsRoutes from "./routes/integrations/samkaLogistics.routes.js";
 import samkaLogisticsAdminRoutes from "./routes/Admin/samkaLogisticsAdmin.routes.js";
+import goCustomerRoutes from "./routes/go/customer.routes.js";
+import goOperationsRoutes from "./routes/go/operations.routes.js";
 import callRoutes from "./routes/call.routes.js";
 import supportTicketRoutes from "./routes/supportTicket.routes.js";
 import qrRoutes from "./routes/qr.routes.js";
@@ -74,6 +76,7 @@ import { RIDER_SWEEP_CRON, VENDOR_SWEEP_CRON } from "./config/payouts.js";
 import { releaseExpiredOptionStockReservations, releaseExpiredPortionStockReservations } from "./services/optionStock.service.js";
 import { cancelStalePostgresOrders } from "./jobs/postgresOrderTimeout.job.js";
 import { shutdownPostHog } from "./services/analytics/posthog.service.js";
+import { runKitchenShiftAutoScheduler } from "./services/kitchenShiftScheduler.service.js";
 
 // Environment loaded via ./config/env.js import above
 
@@ -124,11 +127,15 @@ const allowedOrigins = [
   'https://melachow-admin.vercel.app',
   'https://admin.melachow.com',
   'https://vendor.melachow.com',
+  'https://vendors.melachow.com',
   'https://rider.melachow.com',
   'http://localhost:8081',
   'http://localhost',
   'https://localhost',
   'capacitor://localhost',
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+  'tauri://localhost',
   process.env.CLIENT_URL, // Dynamic from env
 ].filter(Boolean);
 
@@ -154,13 +161,17 @@ const corsOptions = {
 
 app.use(cors(corsOptions));
 
-// Reject browser cross-site writes while allowing packaged Capacitor WebViews.
-// Android uses http(s)://localhost and iOS uses capacitor://localhost. These
+// Reject browser cross-site writes while allowing packaged Capacitor & Tauri WebViews.
+// Android uses http(s)://localhost, iOS uses capacitor://localhost, Windows Tauri uses
+// http(s)://tauri.localhost, and macOS/Linux Tauri uses tauri://localhost. These
 // origins are local to the installed application and still pass the CORS allowlist.
 const nativeAppOrigins = new Set([
   'http://localhost',
   'https://localhost',
   'capacitor://localhost',
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+  'tauri://localhost',
 ]);
 app.use((req, res, next) => {
   const unsafe = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
@@ -292,6 +303,8 @@ const globalLimiter = rateLimit({
   legacyHeaders: false,
   message: { success: false, message: 'Too many requests, please try again later.' },
   skip: (req) => {
+    // Paystack webhooks arrive from static IPs and are authenticated via HMAC-SHA512 signature
+    if (req.path === '/api/orders/webhook') return true;
     // Rider assignment checks are critical and run on intervals, bypass global rate limit
     if (req.path.includes('/riders/') && (req.path.includes('/active-order') || req.path.includes('/status'))) {
         return true;
@@ -341,11 +354,12 @@ const orderLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: 'Too many order requests, please slow down.' },
+  skip: (req) => req.path === '/webhook' || req.originalUrl?.startsWith('/api/orders/webhook'),
 });
 
 const supportLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 8,
+  max: (req) => (req.path === '/chat' || req.originalUrl?.includes('/api/support/chat') ? 40 : 8),
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: 'Too many support requests, please wait before submitting again.' },
@@ -397,6 +411,7 @@ app.use([
   '/api/user/auth/verify-reset-code',
   '/api/vendor/auth/verify-registration',
   '/api/vendor/auth/verify-otp',
+  '/api/vendor/auth/resend-otp',
   '/api/vendor/auth/verify-reset-code',
   '/api/user/auth/verify-account',
   '/api/vendor/auth/verify-reset',
@@ -415,16 +430,40 @@ app.use('/api/vendors/notifications', notificationLimiter);
 app.use('/api/admin/notifications', notificationLimiter);
 app.use('/api/riders/notifications', notificationLimiter);
 app.use('/api/admin/finance/payment-recovery', adminRecoveryLimiter);
+app.use('/api/admin/finance/reconciliation/trigger', adminRecoveryLimiter);
+app.use('/api/admin/finance/reconciliation/integrity-checks', adminRecoveryLimiter);
 
 
 // console.log(cors(corsOptions))
 
 
 // -----------------------------
-// Root Endpoint
+// Root & Health Endpoints
 // -----------------------------
 app.get("/", (req, res) => {
   res.send('Hello World');
+});
+
+app.get("/health", async (_req, res) => {
+  const dbProvider = (process.env.DB_PRIMARY_PROVIDER || "mongo").toLowerCase();
+  let dbOk = false;
+  try {
+    if (dbProvider === "postgres") {
+      await prisma.$queryRaw`SELECT 1`;
+      dbOk = true;
+    } else {
+      dbOk = mongoose.connection.readyState === 1;
+    }
+  } catch {
+    dbOk = false;
+  }
+  const redisOk = redisClient?.status === "ready";
+  res.status(dbOk ? 200 : 503).json({
+    ok: dbOk,
+    db: { provider: dbProvider, connected: dbOk },
+    redis: { connected: redisOk },
+    uptimeSeconds: Math.floor(process.uptime()),
+  });
 });
 
 // -----------------------------
@@ -454,6 +493,8 @@ app.use("/api/promos", publicPromoRoutes);
 app.use("/api/banners", bannerRoutes);
 app.use("/api/public", platformConfigPublicRoutes);
 app.use("/api/integrations/logistics", samkaLogisticsRoutes);
+app.use("/api/go", goCustomerRoutes);
+app.use("/api/go", goOperationsRoutes);
 app.use("/api/support", supportTicketRoutes);
 app.use("/api/qr", qrRoutes);
 app.use("/api/referrals", referralRoutes);
@@ -564,30 +605,53 @@ app.use((err, req, res, next) => {
 // process. Vercel serverless export removed Ã¢â‚¬â€
 // incompatible with persistent WebSocket connections.
 // Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
+const withStartupTimeout = (promise, ms, label) => {
+  let timer;
+  return Promise.race([
+    promise.finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    }),
+  ]);
+};
+
 const startServer = async () => {
   try {
     // Connect only to the selected primary database. This prevents local
     // PostgreSQL testing from reading or mutating the production MongoDB.
     const dbProvider = (process.env.DB_PRIMARY_PROVIDER || "mongo").toLowerCase();
+    console.log(`[BOOT] startServer() dbProvider=${dbProvider} PORT=${process.env.PORT || 5000}`);
     if (dbProvider === "postgres") {
       // Fail any legacy migration mirror call immediately instead of buffering
       // it for an absent MongoDB connection.
       mongoose.set("bufferCommands", false);
       if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");
-      await prisma.$queryRaw`SELECT 1`;
-      await assertSamkaSchemaReady();
+      await withStartupTimeout(prisma.$queryRaw`SELECT 1`, 15000, "PostgreSQL health query");
+      await withStartupTimeout(assertSamkaSchemaReady(), 15000, "Samka schema verification");
       try {
         const { ensureReferralSchemaReady } = await import("./services/referral.service.js");
-        await ensureReferralSchemaReady();
+        await withStartupTimeout(ensureReferralSchemaReady(), 10000, "Referral schema ensure");
       } catch (refSchemaErr) {
         logger.warn({ err: refSchemaErr.message }, "Referral schema startup ensure failed (will retry lazily)");
+      }
+      try {
+        const { ensurePaymentIntegritySchemaReady } = await import("./services/postgres/paymentIntegritySchema.js");
+        await withStartupTimeout(ensurePaymentIntegritySchemaReady(), 10000, "Payment integrity schema ensure");
+      } catch (paySchemaErr) {
+        logger.warn({ err: paySchemaErr.message }, "Payment integrity schema startup ensure failed (will retry lazily)");
+      }
+      try {
+        const { ensureTreasuryAndPromoSchemaReady } = await import("./services/postgres/treasuryAndPromoSchema.js");
+        await withStartupTimeout(ensureTreasuryAndPromoSchemaReady(), 10000, "Treasury & promo schema ensure");
+      } catch (treasurySchemaErr) {
+        logger.warn({ err: treasurySchemaErr.message }, "Treasury & promo budget schema startup ensure failed (will retry lazily)");
       }
       logger.info("PostgreSQL connected as primary database; logistics schema verified");
     } else {
       await connectDB();
     }
 
-    const PORT = process.env.PORT || 5000;
+    const PORT = Number(process.env.PORT || 5000);
 
     // 2. Run category seeder
     // Wrapped so a seed failure never blocks startup
@@ -621,8 +685,9 @@ const startServer = async () => {
     const io     = await initializeSocket(server);
     app.set("io", io);
 
-    // 4. Start listening
-    server.listen(PORT, () => {
+    // 4. Start listening (bind explicitly to 0.0.0.0 for Render port scanner)
+    server.listen(PORT, "0.0.0.0", () => {
+      console.log(`[BOOT] HTTP server listening on 0.0.0.0:${PORT}`);
       logger.info({ port: PORT, env: process.env.NODE_ENV || "development" }, 'Server running');
       logger.info('Socket.IO ready for connections');
     });
@@ -696,6 +761,54 @@ const startServer = async () => {
     console.log("PostgreSQL order timeout sweep registered (every minute)");
 
     if (dbProvider === "postgres") {
+      const reconciliationCron = process.env.PAYMENT_RECONCILIATION_CRON || "*/15 * * * *";
+      cron.schedule(
+        reconciliationCron,
+        async () => {
+          const lockKey = "melachow:cron:payment_reconciliation_lock";
+          let lockAcquired = true;
+          try {
+            if (redisClient?.status === "ready") {
+              const ok = await redisClient.set(lockKey, String(process.pid), "EX", 600, "NX");
+              lockAcquired = ok === "OK";
+            }
+          } catch {
+            lockAcquired = true;
+          }
+          if (!lockAcquired) return;
+
+          try {
+            const { runReconciliationBatch } = await import("./services/reconciliation/paymentReconciliation.service.js");
+            const run = await runReconciliationBatch({
+              runType: "scheduled",
+              triggerSource: "cron",
+              includeIntegrityChecks: true,
+              includeExternalScan: Boolean(process.env.PAYSTACK_SECRET_KEY),
+              allowAutoResolve: true,
+              limit: 50,
+            });
+            logger.info(
+              {
+                runCode: run.runCode,
+                examined: run.examinedCount,
+                reconciled: run.reconciledCount,
+                discrepancies: run.discrepanciesDetectedCount,
+                autoResolved: run.autoResolvedCount,
+              },
+              "Scheduled payment reconciliation sweep completed"
+            );
+          } catch (err) {
+            logger.error({ err: err.message }, "Scheduled payment reconciliation sweep failed");
+          } finally {
+            try {
+              if (redisClient?.status === "ready") await redisClient.del(lockKey);
+            } catch {}
+          }
+        },
+        { timezone: "Africa/Lagos" }
+      );
+      console.log(`Scheduled payment reconciliation registered (${reconciliationCron})`);
+
       cron.schedule(
         "*/30 * * * *",
         async () => {
@@ -728,6 +841,24 @@ const startServer = async () => {
       );
       processSamkaLogistics().catch((err) => logger.error({ err: err.message }, "Initial Samka logistics synchronization failed"));
       console.log("Samka logistics synchronization registered (every minute)");
+    }
+
+    if (dbProvider === "postgres") {
+      cron.schedule(
+        "*/2 * * * *",
+        async () => {
+          try {
+            const applied = await runKitchenShiftAutoScheduler();
+            if (applied > 0) {
+              logger.info({ applied }, "Auto-switched vendor kitchen shifts on schedule");
+            }
+          } catch (err) {
+            logger.warn({ err: err.message }, "Kitchen shift auto-scheduler sweep failed");
+          }
+        },
+        { timezone: "Africa/Lagos" }
+      );
+      console.log("Kitchen shift auto-scheduler registered (every 2 minutes, Africa/Lagos)");
     }
 
     if (dbProvider === "mongo") {
@@ -767,13 +898,18 @@ const startServer = async () => {
 
     // 5. Graceful shutdown
     // Render sends SIGTERM before stopping the instance
-    process.on("SIGTERM", () => {
-      logger.info("SIGTERM received, shutting down gracefully...");
+    const gracefulShutdown = (signal) => {
+      logger.info(`${signal} received, shutting down gracefully...`);
       server.close(async () => {
         try {
           await shutdownPostHog();
         } catch (e) {
           logger.warn({ err: e.message }, "PostHog shutdown error");
+        }
+        try {
+          await prisma.$disconnect();
+        } catch (e) {
+          logger.warn({ err: e.message }, "Prisma disconnect error");
         }
         try {
           await redisClient.quit();
@@ -784,22 +920,10 @@ const startServer = async () => {
         logger.info("Server closed");
         process.exit(0);
       });
-    });
+    };
 
-    process.on("SIGINT", () => {
-      logger.info("SIGINT received‚ shutting down...");
-      server.close(async () => {
-        try {
-          await shutdownPostHog();
-        } catch (e) {
-          logger.warn({ err: e.message }, "PostHog shutdown error");
-        }
-        try {
-          await redisClient.quit();
-        } catch (e) {}
-        process.exit(0);
-      });
-    });
+    process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+    process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
   } catch (error) {
     logger.error({ err: error.message }, "Failed to start server");

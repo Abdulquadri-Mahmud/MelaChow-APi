@@ -19,8 +19,8 @@ const BLOCKLIST_KEY = `${BLOCKLIST_PREFIX}${SAMPLE_TOKEN}`;
 describe("tokenBlocklist — isTokenBlocked", () => {
     beforeEach(() => {
         jest.clearAllMocks();
-        // Default: Redis is open
-        redisClient.isOpen = true;
+        // Default: Redis is ready (ioredis status)
+        redisClient.status = "ready";
     });
 
     it("returns true when token exists in Redis (blocked)", async () => {
@@ -41,8 +41,8 @@ describe("tokenBlocklist — isTokenBlocked", () => {
         expect(result).toBe(false);
     });
 
-    it("returns false when Redis is NOT open", async () => {
-        redisClient.isOpen = false;
+    it("returns false when Redis is NOT ready", async () => {
+        redisClient.status = "close";
         redisClient.get = jest.fn();
 
         const result = await isTokenBlocked(SAMPLE_TOKEN);
@@ -78,7 +78,8 @@ describe("tokenBlocklist — blockToken", () => {
         expect(redisClient.set).toHaveBeenCalledWith(
             BLOCKLIST_KEY,
             '1',
-            { EX: 3600 }
+            'EX',
+            3600
         );
     });
 

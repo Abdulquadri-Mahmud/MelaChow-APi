@@ -62,7 +62,7 @@ describe("rider operational regressions", () => {
     expect(repository).toContain("calculateRiderPayoutKobo(deliveryFee");
     expect(broadcast).toContain("calculateRiderPayoutNaira(collectedDeliveryFee");
     expect(adminFinance).toContain("calculateRiderPayoutKobo(vendorOrder.userOrder.deliveryFee");
-    expect(adminOrders).toContain("calculateRiderPayoutKobo(order.deliveryFee");
+    expect(adminOrders).toContain("calculateDeliveryRevenueSplitKobo(grossDeliveryFeeKobo");
   });
 
   it("returns rider profile and order earnings in naira while PostgreSQL remains in kobo", async () => {

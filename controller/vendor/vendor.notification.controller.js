@@ -177,3 +177,20 @@ export const deleteVendorNotification = async (req, res) => {
         res.status(500).json({ success: false, message: 'Failed to delete notification', error: error.message });
     }
 };
+
+/**
+ * Clear all vendor notifications
+ */
+export const clearAllVendorNotifications = async (req, res) => {
+    try {
+        const vendorId = req.vendor._id;
+        if (usePostgresNotificationWrites()) {
+            const deletedCount = await notificationRepository.remove('vendor', vendorId);
+            return res.json({ success: true, message: 'All notifications cleared', deletedCount });
+        }
+        const result = await Notification.deleteMany({ restaurantId: vendorId });
+        res.json({ success: true, message: 'All notifications cleared', deletedCount: result.deletedCount || 0 });
+    } catch (error) {
+        res.status(500).json({ success: false, message: 'Failed to clear notifications', error: error.message });
+    }
+};

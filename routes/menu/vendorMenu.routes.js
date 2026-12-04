@@ -45,6 +45,11 @@ import {
     setChoiceGroupTemplateArchiveStatus,
     updateChoiceGroupTemplate,
 } from '../../controller/menu/choiceGroupTemplateController.js';
+import {
+    bulkUpdateMenuAvailability,
+    getKitchenShifts,
+    saveKitchenShifts,
+} from '../../controller/menu/kitchenAvailability.controller.js';
 
 const router = express.Router();
 
@@ -75,6 +80,9 @@ router.post('/:vendorId/choice-group-templates/:templateId/duplicate', vendorAut
 router.patch('/:vendorId/choice-group-templates/:templateId/archive', vendorAuth, requireSameVendor, setChoiceGroupTemplateArchiveStatus);
 
 // ─── Menu Items ────────────────────────────────────────────────────────────
+router.patch('/:vendorId/items/bulk-availability', vendorAuth, requireSameVendor, bulkUpdateMenuAvailability);
+router.get('/:vendorId/kitchen-shifts', vendorAuth, requireSameVendor, getKitchenShifts);
+router.put('/:vendorId/kitchen-shifts', vendorAuth, requireSameVendor, saveKitchenShifts);
 router.post('/:vendorId/items', vendorAuth, requireSameVendor, createMenuItem);
 router.put('/:vendorId/items/:itemId', vendorAuth, requireSameVendor, updateMenuItem);
 router.patch('/:vendorId/items/:itemId/availability', vendorAuth, requireSameVendor, toggleMenuItemAvailability);
