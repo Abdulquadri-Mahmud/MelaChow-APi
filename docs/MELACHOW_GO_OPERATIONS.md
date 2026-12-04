@@ -101,9 +101,19 @@ Requests are raw JSON signed with `X-Logistics-Timestamp` and `X-Logistics-Signa
 
 ## Configuration and rollout
 
-Configure `DATABASE_URL`, `PAYSTACK_SECRET_KEY`, `CALL_BACK_URL`, `SAMKA_LOGISTICS_BASE_URL`, `SAMKA_LOGISTICS_SOURCE_KEY`, and `SAMKA_LOGISTICS_CALLBACK_SIGNING_SECRET` in the deployment secret store. `GO_VERIFICATION_PEPPER` can be set to a dedicated high-entropy secret; if absent, code hashing falls back to the Samka signing secret. Never put production secrets in source control. Configure branch, Shop and Send pricing policies, restrictions, active Agents, and Samka source-key/callback settings before pilot traffic.
+Configure `DATABASE_URL`, `PAYSTACK_SECRET_KEY`, `CALL_BACK_URL`, `SAMKA_LOGISTICS_BASE_URL`, `SAMKA_LOGISTICS_SOURCE_KEY`, and `SAMKA_LOGISTICS_CALLBACK_SIGNING_SECRET` in the deployment secret store. Set `DELIVERY_PROVIDER=samka` to enable the scheduled Go dispatch and reconciliation worker. The Logistics source-product callback URL must point to the API's signed `/api/integrations/logistics/callbacks` endpoint, and both services must use the same callback signing secret. `GO_VERIFICATION_PEPPER` can be set to a dedicated high-entropy secret; if absent, code hashing falls back to the Samka signing secret. Never put production secrets in source control. Configure branch, Shop and Send pricing policies, restrictions, active Agents, and Samka source-key/callback settings before pilot traffic.
 
-Run the committed migration with the deployment's normal Prisma migration process. For local verification, `npx prisma validate` requires a syntactically valid `DATABASE_URL` but does not connect to that database. Targeted Go tests: `SKIP_MONGO=true npm test -- --runInBand tests/go`.
+Apply committed migrations from the API release job using `npx prisma migrate deploy` with the staging `DATABASE_URL`; this includes `20261204120000_melachow_go_domains`, `20261204150000_go_verification_dispatch`, and `20261204170000_go_delivery_issue_resolution`. Confirm the release job reports all migrations applied before starting the new API code. For local verification, `npx prisma validate` requires a syntactically valid `DATABASE_URL` but does not connect to that database. Targeted Go tests: `SKIP_MONGO=true npm test -- --runInBand tests/go`.
+
+### Staging pilot checks
+
+1. Confirm API and Admin are deployed from their reviewed feature PRs, migrations are current, `DELIVERY_PROVIDER=samka`, and the staging Paystack and Samka credentials are configured. Use test payment credentials and non-production customer data.
+2. In Admin, create or verify a Go branch, products, branch prices/availability, Shop and Send pricing policies, parcel restrictions, and an active Agent. Allocate company float for the Shop order.
+3. Place a mixed catalogue/custom Shop order and a Send order. Verify quotes and totals, Paystack confirmation, customer order history, Admin assignments, and Agent order access.
+4. For Shop, record an unavailable/price-change approval, approve it as the customer, upload matching receipts, complete shopping, and confirm the Samka job is created once.
+5. For Send, verify Samka receives the source order ID/reference and distinct pickup/drop-off data. As the assigned rider, confirm pickup with the Agent code and delivery with the customer code; verify signed callbacks update the correct Go order.
+6. Exercise one failed/cancelled delivery in staging. Confirm it appears in Admin Go Delivery Issues; for Send, verify return confirmation is unavailable until pickup and becomes available after failed delivery. Have Finance record a bounded wallet refund or close with no refund, then reconcile wallet, refund, transaction, and audit records.
+7. Confirm an ordinary restaurant order still completes through the existing Samka path, and record the staging PR checks, callback results, order references, and any failed gate before enabling pilot traffic.
 
 ## Current operational limitation
 
