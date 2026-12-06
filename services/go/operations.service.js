@@ -196,7 +196,7 @@ export async function upsertAgentProfile(identity, body) {
 }
 
 export async function listAgentProfiles() {
-  return prisma.agentProfile.findMany({ include: { admin: { select: { id: true, name: true, email: true, phone: true, role: true, isActive: true } }, branch: { select: { id: true, name: true } } }, orderBy: { createdAt: "desc" } });
+  return prisma.agentProfile.findMany({ include: { admin: { select: { id: true, name: true, email: true, role: true, isActive: true } }, branch: { select: { id: true, name: true } } }, orderBy: { createdAt: "desc" } });
 }
 
 export async function allocateShoppingFloat(identity, orderId, body) {
