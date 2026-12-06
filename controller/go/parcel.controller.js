@@ -8,7 +8,7 @@ import {
   verifyParcelPayment,
 } from "../../services/go/parcel.service.js";
 import { toGoJson } from "../../services/go/shopping.service.js";
-import { getCustomerGoVerificationCode } from "../../services/go/verification.service.js";
+import { getCustomerGoVerificationCode, getCustomerSendPickupCode } from "../../services/go/verification.service.js";
 import { cancelCustomerGoOrder } from "../../services/go/cancellation.service.js";
 
 const respondError = (res, error) => res.status(error.statusCode || 500).json({ success: false, message: error.message || "MelaChow Go Send request failed." });
@@ -29,7 +29,7 @@ export const createOrder = async (req, res) => {
 };
 
 export const initializePayment = async (req, res) => {
-  try { return res.json({ success: true, payment: await initializeParcelPayment({ tokenUserId: req.userId, orderId: req.params.orderId }) }); }
+  try { return res.json({ success: true, payment: await initializeParcelPayment({ tokenUserId: req.userId, orderId: req.params.orderId, paymentMethod: req.body?.paymentMethod || "paystack" }) }); }
   catch (error) { return respondError(res, error); }
 };
 
@@ -53,6 +53,11 @@ export const getOrder = async (req, res) => {
 
 export const issueDeliveryCode = async (req, res) => {
   try { return res.json({ success: true, ...(await getCustomerGoVerificationCode(req.userId, req.params.orderId, "SEND")) }); }
+  catch (error) { return respondError(res, error); }
+};
+
+export const issuePickupCode = async (req, res) => {
+  try { return res.json({ success: true, ...(await getCustomerSendPickupCode(req.userId, req.params.orderId)) }); }
   catch (error) { return respondError(res, error); }
 };
 

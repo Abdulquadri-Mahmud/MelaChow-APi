@@ -3,8 +3,11 @@ import prisma from "../../config/prisma.js";
 import { syncShoppingBranchPoint } from "../postgres/geography.js";
 import { toGoJson } from "./shopping.service.js";
 import { issueGoVerificationCode } from "./verification.service.js";
+import { queueGoSamkaDelivery } from "./samkaGoDelivery.service.js";
 
 const activeOrderStatuses = ["confirmed", "assigned", "shopping", "awaiting_customer_approval", "shopping_complete", "rider_assigned", "picked_up", "in_transit"];
+const allShoppingOrderStatuses = new Set(["pending_payment", ...activeOrderStatuses, "delivered", "cancelled", "failed", "refund_pending", "refunded", "manual_review"]);
+const allParcelOrderStatuses = new Set(["pending_payment", "confirmed", "rider_assigned", "picked_up", "in_transit", "delivered", "failed_pickup", "failed_delivery", "return_pending", "returned", "cancelled", "refunded"]);
 
 async function resolveAdminId(identity) {
   const token = String(identity?.id || identity?._id || "");
@@ -36,12 +39,59 @@ async function assertCanProcessOrder(req, order) {
 
 export async function getAgentIdentity(identity) {
   const { admin, profile } = await agentProfileFor(identity);
-  return { agent: { id: profile.id, _id: admin.id, adminId: admin.id, name: identity.name || identity.fullName || "Agent", email: identity.email, phone: profile.phone || identity.phone || null, role: "agent", profileImage: profile.profileImage, branch: profile.branch, accountStatus: profile.accountStatus } };
+  const [orders, floats] = await Promise.all([
+    prisma.shoppingOrder.findMany({ where: { assignedAgentId: admin.id }, select: { status: true } }),
+    prisma.shoppingFloat.findMany({ where: { agentProfileId: profile.id, status: "allocated" }, select: { amountAllocated: true } }),
+  ]);
+  const counts = { assigned: 0, shopping: 0, awaiting_customer_approval: 0, ready_for_pickup: 0, delivered: 0, total: orders.length };
+  for (const row of orders) {
+    if (row.status === "assigned") counts.assigned++;
+    else if (row.status === "shopping") counts.shopping++;
+    else if (row.status === "awaiting_customer_approval") counts.awaiting_customer_approval++;
+    else if (["shopping_complete", "rider_assigned"].includes(row.status)) counts.ready_for_pickup++;
+    else if (row.status === "delivered") counts.delivered++;
+  }
+  const activeFloatKobo = floats.reduce((sum, f) => sum + (f.amountAllocated || 0n), 0n);
+  return {
+    agent: {
+      id: profile.id,
+      _id: admin.id,
+      adminId: admin.id,
+      name: identity.name || identity.fullName || "Agent",
+      email: identity.email,
+      phone: profile.phone || null,
+      role: identity.role || "agent",
+      profileImage: profile.profileImage,
+      branch: profile.branch,
+      accountStatus: profile.accountStatus,
+      stats: { ...counts, activeFloatCount: floats.length, activeFloatKobo: String(activeFloatKobo) },
+    },
+  };
 }
 
-export async function listAgentOrders(identity) {
+export async function listAgentOrders(identity, filters = {}) {
   const { admin } = await agentProfileFor(identity);
-  const rows = await prisma.shoppingOrder.findMany({ where: { assignedAgentId: admin.id, status: { in: activeOrderStatuses } }, include: { items: true, branch: { select: { id: true, name: true } }, assignments: { where: { agent: { adminId: admin.id } }, orderBy: { assignedAt: "desc" }, take: 1 } }, orderBy: { updatedAt: "desc" } });
+  const statusFilter = String(filters.status || "").trim();
+  const statusClause = statusFilter === "all"
+    ? {}
+    : statusFilter && allShoppingOrderStatuses.has(statusFilter)
+      ? { status: statusFilter }
+      : { status: { in: activeOrderStatuses } };
+  const rows = await prisma.shoppingOrder.findMany({
+    where: { assignedAgentId: admin.id, ...statusClause },
+    include: {
+      customer: { select: { id: true, fullName: true, firstname: true, lastname: true, email: true, phone: true } },
+      items: true,
+      branch: { select: { id: true, name: true } },
+      approvals: { orderBy: { requestedAt: "desc" } },
+      receipts: { orderBy: { uploadedAt: "asc" }, select: { id: true, purchaseAmount: true, receiptReference: true, uploadedAt: true } },
+      floats: { orderBy: { allocatedAt: "desc" }, select: { id: true, amountAllocated: true, amountSpent: true, status: true, reference: true, allocatedAt: true, reconciledAt: true } },
+      logistics: { select: { externalDeliveryId: true, externalStatus: true, assignedRiderId: true, dispatchStatus: true } },
+      assignments: { where: { agent: { adminId: admin.id } }, orderBy: { assignedAt: "desc" }, take: 1 },
+    },
+    orderBy: { updatedAt: "desc" },
+    take: 100,
+  });
   return rows;
 }
 
@@ -55,20 +105,22 @@ export async function acceptAgentAssignment(identity, orderId) {
     if (!assignment || !["assigned", "accepted"].includes(assignment.assignmentStatus)) throw Object.assign(new Error("This assignment is no longer active."), { statusCode: 409 });
     if (assignment.assignmentStatus === "assigned") await tx.shoppingAssignment.update({ where: { id: assignment.id }, data: { assignmentStatus: "accepted", acceptedAt: new Date() } });
     const updated = await tx.shoppingOrder.update({ where: { id: order.id }, data: { status: "shopping" } });
-    await tx.goAuditEvent.create({ data: { actorId: admin.id, actorRole: "agent", action: "shopping.assignment.accepted", entityType: "ShoppingOrder", entityId: order.id, details: { assignmentId: assignment.id } } });
+    await tx.goAuditEvent.create({ data: { actorId: admin.id, actorRole: identity.role || "agent", action: "shopping.assignment.accepted", entityType: "ShoppingOrder", entityId: order.id, details: { assignmentId: assignment.id } } });
     return updated;
   });
 }
 
 export async function issueAgentPickupCode(identity, orderId) {
   const admin = await resolveAdminId(identity);
-  if (identity?.role !== "agent") throw Object.assign(new Error("Only the assigned Agent can view the pickup code."), { statusCode: 403 });
+  const role = String(identity?.role || "");
+  if (!["agent", "admin", "super-admin"].includes(role)) throw Object.assign(new Error("Only the assigned Agent or Operations staff can view the pickup code."), { statusCode: 403 });
   const order = await prisma.shoppingOrder.findUnique({ where: { id: String(orderId) }, include: { logistics: true, floats: { where: { status: "reconciled" } }, receipts: true } });
-  if (!order || order.paymentStatus !== "paid" || order.assignedAgentId !== admin.id) throw Object.assign(new Error("This order is not assigned to this Agent."), { statusCode: 403 });
+  if (!order || order.paymentStatus !== "paid") throw Object.assign(new Error("Paid shopping order was not found."), { statusCode: 404 });
+  if (role === "agent" && order.assignedAgentId !== admin.id) throw Object.assign(new Error("This order is not assigned to this Agent."), { statusCode: 403 });
   if (order.status !== "rider_assigned" || !order.logistics?.externalDeliveryId || Number(order.logistics.externalStatus) < 3) throw Object.assign(new Error("Pickup code is available after shopping is complete and a rider is assigned."), { statusCode: 409 });
   if (!order.logistics.assignedRiderId) throw Object.assign(new Error("Samka has not provided the assigned rider identity yet."), { statusCode: 409 });
   if (!order.receipts.length || !order.floats.length || order.floats.some((float) => float.status !== "reconciled")) throw Object.assign(new Error("Receipt and financial reconciliation must be complete before viewing the pickup code."), { statusCode: 409 });
-  return issueGoVerificationCode({ sourceOrderId: order.id, service: "SHOP", codeType: "pickup", actorId: admin.id, actorRole: "agent", assignedRiderId: order.logistics.assignedRiderId });
+  return issueGoVerificationCode({ sourceOrderId: order.id, service: "SHOP", codeType: "pickup", actorId: admin.id, actorRole: role, assignedRiderId: order.logistics.assignedRiderId });
 }
 
 export async function updateShoppingItem(identity, orderId, itemId, body) {
@@ -158,9 +210,37 @@ export async function assignShoppingOrder(identity, orderId, { agentProfileId, b
 }
 
 export async function listOperationsOrders(filters = {}) {
-  const status = filters.status && activeOrderStatuses.includes(filters.status) ? filters.status : undefined;
+  const status = filters.status && allShoppingOrderStatuses.has(filters.status) ? filters.status : undefined;
   const where = { ...(status ? { status } : {}), ...(filters.branchId ? { branchId: String(filters.branchId) } : {}) };
-  return prisma.shoppingOrder.findMany({ where, include: { items: true, branch: { select: { id: true, name: true } }, assignedAgent: { select: { id: true, name: true, email: true } }, approvals: { where: { customerDecision: "pending" } } }, orderBy: { createdAt: "desc" }, take: 100 });
+  return prisma.shoppingOrder.findMany({
+    where,
+    include: {
+      customer: { select: { id: true, fullName: true, firstname: true, lastname: true, email: true, phone: true } },
+      items: true,
+      branch: { select: { id: true, name: true } },
+      assignedAgent: { select: { id: true, name: true, email: true } },
+      approvals: { where: { customerDecision: "pending" } },
+      receipts: { select: { id: true, purchaseAmount: true, receiptReference: true, uploadedAt: true } },
+      floats: { orderBy: { allocatedAt: "desc" }, select: { id: true, amountAllocated: true, amountSpent: true, status: true, reference: true } },
+      logistics: { select: { externalDeliveryId: true, externalStatus: true, assignedRiderId: true, dispatchStatus: true } },
+    },
+    orderBy: { createdAt: "desc" },
+    take: 100,
+  });
+}
+
+export async function listOperationsParcels(filters = {}) {
+  const status = filters.status && allParcelOrderStatuses.has(filters.status) ? filters.status : undefined;
+  const where = status ? { status } : {};
+  return prisma.parcelOrder.findMany({
+    where,
+    include: {
+      customer: { select: { id: true, fullName: true, firstname: true, lastname: true, email: true, phone: true } },
+      logistics: { select: { externalDeliveryId: true, externalStatus: true, assignedRiderId: true, dispatchStatus: true, resolutionStatus: true } },
+    },
+    orderBy: { createdAt: "desc" },
+    take: 100,
+  });
 }
 
 export async function createShoppingBranch(identity, body) {
@@ -189,14 +269,17 @@ export async function upsertAgentProfile(identity, body) {
   if (!staff || !staff.isActive) throw Object.assign(new Error("Select an active staff account."), { statusCode: 400 });
   const branchId = body.branchId ? String(body.branchId) : null;
   if (branchId && !(await prisma.shoppingBranch.findUnique({ where: { id: branchId } }))) throw Object.assign(new Error("Branch not found."), { statusCode: 404 });
-  const profile = await prisma.agentProfile.upsert({ where: { adminId: staff.id }, create: { adminId: staff.id, branchId, phone: String(body.phone || staff.phone || "").slice(0, 40), profileImage: String(body.profileImage || "").slice(0, 2000) || null, accountStatus: body.accountStatus === "inactive" ? "inactive" : "active" }, update: { branchId, phone: String(body.phone || staff.phone || "").slice(0, 40), profileImage: String(body.profileImage || "").slice(0, 2000) || null, accountStatus: body.accountStatus === "inactive" ? "inactive" : "active" } });
+  const existingProfile = await prisma.agentProfile.findUnique({ where: { adminId: staff.id }, select: { phone: true, profileImage: true } });
+  const phone = body.phone !== undefined ? String(body.phone || "").slice(0, 40) : existingProfile?.phone || "";
+  const profileImage = body.profileImage !== undefined ? String(body.profileImage || "").slice(0, 2000) || null : existingProfile?.profileImage || null;
+  const profile = await prisma.agentProfile.upsert({ where: { adminId: staff.id }, create: { adminId: staff.id, branchId, phone, profileImage, accountStatus: body.accountStatus === "inactive" ? "inactive" : "active" }, update: { branchId, phone, profileImage, accountStatus: body.accountStatus === "inactive" ? "inactive" : "active" } });
   if (staff.role === "admin" && body.makeDedicatedAgent === true) await prisma.admin.update({ where: { id: staff.id }, data: { role: "agent" } });
   await prisma.goAuditEvent.create({ data: { actorId: actor.id, actorRole: identity.role, action: "shopping.agent.profile_saved", entityType: "AgentProfile", entityId: profile.id, details: { adminId: staff.id, branchId } } });
   return profile;
 }
 
 export async function listAgentProfiles() {
-  return prisma.agentProfile.findMany({ include: { admin: { select: { id: true, name: true, email: true, phone: true, role: true, isActive: true } }, branch: { select: { id: true, name: true } } }, orderBy: { createdAt: "desc" } });
+  return prisma.agentProfile.findMany({ include: { admin: { select: { id: true, name: true, email: true, role: true, isActive: true } }, branch: { select: { id: true, name: true } } }, orderBy: { createdAt: "desc" } });
 }
 
 export async function allocateShoppingFloat(identity, orderId, body) {
@@ -210,12 +293,13 @@ export async function allocateShoppingFloat(identity, orderId, body) {
     const agentId = String(body.agentProfileId || "");
     const agent = await tx.agentProfile.findUnique({ where: { id: agentId }, include: { admin: true } });
     if (!agent || agent.accountStatus !== "active" || agent.branchId !== order.branchId || !agent.admin.isActive) throw Object.assign(new Error("Select an active Agent assigned to this branch."), { statusCode: 409 });
+    if (order.assignedAgentId && order.assignedAgentId !== agent.adminId) throw Object.assign(new Error("Float can only be allocated to the Agent assigned to this order."), { statusCode: 409 });
     if (BigInt(amount) !== order.authorisedShoppingBudget) throw Object.assign(new Error("Float allocation must match the customer's authorised shopping budget."), { statusCode: 409 });
     const existing = await tx.shoppingFloat.findFirst({ where: { shoppingOrderId: order.id, status: "allocated" } });
     if (existing) throw Object.assign(new Error("This order already has an active float allocation."), { statusCode: 409 });
     const reference = `GOFLOAT_${order.id.replaceAll("-", "")}_${crypto.randomBytes(5).toString("hex")}`;
     const allocation = await tx.shoppingFloat.create({ data: { shoppingOrderId: order.id, agentProfileId: agent.id, amountAllocated: BigInt(amount), reference, allocatedBy: admin.id, notes: String(body.notes || "").slice(0, 500) } });
-    await tx.shoppingTransaction.create({ data: { shoppingOrderId: order.id, agentId: admin.id, transactionType: "float_allocation", amount: BigInt(amount), direction: "debit", reference: `${reference}:ledger`, paymentMethod: "shopping_float", description: "Authorised shopping float allocated to assigned Agent.", createdBy: admin.id } });
+    await tx.shoppingTransaction.create({ data: { shoppingOrderId: order.id, agentId: agent.adminId, transactionType: "float_allocation", amount: BigInt(amount), direction: "debit", reference: `${reference}:ledger`, paymentMethod: "shopping_float", description: "Authorised shopping float allocated to assigned Agent.", createdBy: admin.id } });
     await tx.goAuditEvent.create({ data: { actorId: admin.id, actorRole: identity.role, action: "shopping.float.allocated", entityType: "ShoppingFloat", entityId: allocation.id, details: { orderId: order.id, agentProfileId: agent.id, amountKobo: amount, reference } } });
     return allocation;
   });
@@ -233,6 +317,7 @@ export async function completeShoppingOrder(identity, orderId) {
     if (order.status !== "shopping") throw Object.assign(new Error("Only an active shopping order can be completed."), { statusCode: 409 });
     await assertCanProcessOrder({ admin: { ...identity, role: identity.role } }, order);
     if (order.paymentStatus !== "paid" || order.status === "awaiting_customer_approval") throw Object.assign(new Error("Payment and all customer approvals must be complete first."), { statusCode: 409 });
+    await tx.shoppingApproval.updateMany({ where: { shoppingOrderId: order.id, customerDecision: "pending", expiryAt: { lte: new Date() } }, data: { customerDecision: "expired", respondedAt: new Date() } });
     const pendingApprovals = await tx.shoppingApproval.count({ where: { shoppingOrderId: order.id, customerDecision: "pending" } });
     if (pendingApprovals) throw Object.assign(new Error("Customer approval is still required."), { statusCode: 409 });
     if (!order.items.length || order.items.some((item) => item.actualTotal === null || item.actualUnitPrice === null || item.purchasedQuantity === null)) throw Object.assign(new Error("Record actual purchase details for each item before completing shopping."), { statusCode: 409 });
@@ -245,7 +330,8 @@ export async function completeShoppingOrder(identity, orderId) {
     const unused = order.authorisedShoppingBudget - actualPurchaseAmount;
     if (unused > 2_147_483_647n) throw Object.assign(new Error("Unused balance exceeds the current wallet ledger limit and requires Finance reconciliation."), { statusCode: 409 });
 
-    const updated = await tx.shoppingOrder.update({ where: { id: order.id }, data: { actualPurchaseAmount, amountRefunded: unused, status: "shopping_complete" } });
+    const updated = await tx.shoppingOrder.update({ where: { id: order.id }, data: { actualPurchaseAmount, amountRefunded: unused, paymentStatus: unused > 0n ? "partially_refunded" : "paid", status: "shopping_complete" } });
+    await tx.shoppingAssignment.updateMany({ where: { shoppingOrderId: order.id, assignmentStatus: { in: ["assigned", "accepted"] } }, data: { assignmentStatus: "completed", completedAt: new Date() } });
     await tx.shoppingFloat.update({ where: { id: allocation.id }, data: { amountSpent: actualPurchaseAmount, status: "reconciled", reconciledAt: new Date() } });
     const purchaseReference = `GO_PURCHASE_${order.id}`;
     await tx.shoppingTransaction.upsert({ where: { reference: purchaseReference }, create: { shoppingOrderId: order.id, agentId: admin.id, transactionType: "agent_purchase", amount: actualPurchaseAmount, direction: "debit", reference: purchaseReference, paymentMethod: "shopping_float", description: "Reconciled agent shopping expenditure.", createdBy: admin.id }, update: {} });

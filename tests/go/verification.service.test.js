@@ -82,7 +82,7 @@ describe("MelaChow Go handoff codes", () => {
 
   it("keeps a validated pickup pending until Samka confirms collection", async () => {
     await verifyGoCode({ sourceOrderId: orderId, codeType: "pickup", code: "001234", assignedRiderId: riderId, externalDeliveryId: deliveryId, validationOnly: true });
-    expect(tx.goVerificationCode.update).toHaveBeenCalledWith({ where: { id: "verification-id" }, data: { validationAt: expect.any(Date), attempts: { increment: 1 } } });
+    expect(tx.goVerificationCode.update).toHaveBeenCalledWith({ where: { id: "verification-id" }, data: { validationAt: expect.any(Date) } });
     expect(tx.shoppingOrder.update).not.toHaveBeenCalled();
 
     tx.goVerificationCode.findFirst.mockResolvedValue(rowFor("001234", { validationAt: new Date() }));

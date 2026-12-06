@@ -1,6 +1,7 @@
 import prisma from "../../config/prisma.js";
 import { getCustomerGoVerificationCode } from "../../services/go/verification.service.js";
 import { cancelCustomerGoOrder } from "../../services/go/cancellation.service.js";
+import { verifyParcelPayment } from "../../services/go/parcel.service.js";
 import {
   createShoppingOrder,
   getCustomerShoppingOrder,
@@ -35,7 +36,7 @@ export const createOrder = async (req, res) => {
 };
 
 export const initializePayment = async (req, res) => {
-  try { return res.json({ success: true, payment: await initializeShoppingPayment({ tokenUserId: req.userId, orderId: req.params.orderId }) }); }
+  try { return res.json({ success: true, payment: await initializeShoppingPayment({ tokenUserId: req.userId, orderId: req.params.orderId, paymentMethod: req.body?.paymentMethod || "paystack" }) }); }
   catch (error) { return respondError(res, error); }
 };
 
@@ -96,6 +97,7 @@ export const respondToApproval = async (req, res) => {
       const lockTarget = await tx.shoppingApproval.findFirst({ where: { id: approvalId }, select: { shoppingOrderId: true } });
       if (!lockTarget) throw Object.assign(new Error("Approval request not found."), { statusCode: 404 });
       await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${lockTarget.shoppingOrderId}::uuid FOR UPDATE`;
+      await tx.shoppingApproval.updateMany({ where: { shoppingOrderId: lockTarget.shoppingOrderId, customerDecision: "pending", expiryAt: { lte: new Date() } }, data: { customerDecision: "expired", respondedAt: new Date() } });
       const current = await tx.shoppingApproval.findFirst({ where: { id: req.params.approvalId, customerId: customer.id, customerDecision: "pending", expiryAt: { gt: new Date() } }, include: { shoppingOrder: true, item: true } });
       if (!current) throw Object.assign(new Error("This approval request is no longer available."), { statusCode: 404 });
       if (current.shoppingOrder.customerId !== customer.id) throw Object.assign(new Error("Approval request does not belong to this account."), { statusCode: 403 });
@@ -112,9 +114,7 @@ export const respondToApproval = async (req, res) => {
       }
       const next = await tx.shoppingApproval.update({ where: { id: current.id }, data: { customerDecision: decision, respondedAt: new Date() } });
       const pending = await tx.shoppingApproval.count({ where: { shoppingOrderId: current.shoppingOrderId, customerDecision: "pending", id: { not: current.id } } });
-      if (decision === "rejected") {
-        await tx.shoppingOrder.update({ where: { id: current.shoppingOrderId }, data: { status: "shopping" } });
-      } else if (!pending) {
+      if (!pending) {
         await tx.shoppingOrder.update({ where: { id: current.shoppingOrderId }, data: { status: "shopping" } });
       }
       await tx.goAuditEvent.create({ data: { actorId: customer.id, actorRole: "customer", action: `shopping.approval.${decision}`, entityType: "ShoppingApproval", entityId: current.id, details: { shoppingOrderId: current.shoppingOrderId, itemId: current.shoppingOrderItemId } } });

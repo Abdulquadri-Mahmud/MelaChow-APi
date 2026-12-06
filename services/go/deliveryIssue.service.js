@@ -110,10 +110,12 @@ export async function resolveGoDeliveryIssue(identity, service, orderId, body = 
     if (action === "no_refund") {
       const updatedOrder = normalizedService === "SHOP"
         ? await tx.shoppingOrder.update({ where: { id }, data: { status: "cancelled" } })
-        : order;
+        : order.status === "returned"
+          ? order
+          : await tx.parcelOrder.update({ where: { id }, data: { status: "cancelled" } });
       const updatedMapping = await tx.goLogisticsDelivery.update({ where: { id: mapping.id }, data: { resolutionStatus: "closed", resolutionNotes: reason, resolvedAt: now, resolvedBy: actorId } });
       await tx.goAuditEvent.create({ data: { actorId, actorRole: identity.role, action: "go.delivery_issue.closed_no_refund", entityType: normalizedService === "SHOP" ? "ShoppingOrder" : "ParcelOrder", entityId: id, details: { externalDeliveryId: mapping.externalDeliveryId, orderStatus: updatedOrder.status, reason } } });
-      return issueView({ ...updatedMapping, ...(normalizedService === "SHOP" ? { shoppingOrder: { ...updatedOrder, customer: order.customer, items: order.items } } : { parcelOrder: { ...order, customer: order.customer } }) }, false, false);
+      return issueView({ ...updatedMapping, ...(normalizedService === "SHOP" ? { shoppingOrder: { ...updatedOrder, customer: order.customer, items: order.items } } : { parcelOrder: { ...updatedOrder, customer: order.customer } }) }, false, false);
     }
 
     const verifiedSpend = normalizedService === "SHOP" ? order.actualPurchaseAmount : 0n;
