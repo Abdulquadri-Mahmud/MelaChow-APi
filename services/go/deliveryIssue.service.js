@@ -1,4 +1,5 @@
 import prisma from "../../config/prisma.js";
+import { idOrLegacyWhere } from "./identity.util.js";
 
 const allowedOpenResolutionStatuses = ["open", "returned"];
 
@@ -38,8 +39,8 @@ function issueView(mapping, canMarkReturned, canResolveFinancial) {
 }
 
 async function adminIdFrom(identity) {
-  const token = String(identity?.id || identity?._id || "");
-  const admin = await prisma.admin.findFirst({ where: { OR: [{ id: token }, { legacyMongoId: token }] }, select: { id: true } });
+  const where = idOrLegacyWhere(identity?.id || identity?._id);
+  const admin = where ? await prisma.admin.findFirst({ where, select: { id: true } }) : null;
   if (!admin) throw Object.assign(new Error("Staff identity could not be matched to the Go service."), { statusCode: 401 });
   return admin.id;
 }

@@ -4,6 +4,7 @@ import prisma from "../../config/prisma.js";
 import { getPlatformConfig } from "../platformConfig.service.js";
 import { getPostgisBranchDistancesFromAddress } from "../postgres/geography.js";
 import { quoteGoDelivery } from "./pricing.service.js";
+import { idOrLegacyWhere } from "./identity.util.js";
 
 const terminalStatuses = ["delivered", "cancelled", "refunded"];
 const activeStatuses = ["confirmed", "assigned", "shopping", "awaiting_customer_approval", "shopping_complete", "rider_assigned", "picked_up", "in_transit"];
@@ -24,18 +25,24 @@ export const toGoJson = (value) => {
 };
 
 const customerIdentity = async (tokenUserId) => {
-  const user = await prisma.user.findFirst({
-    where: { OR: [{ id: String(tokenUserId) }, { legacyMongoId: String(tokenUserId) }] },
-    select: { id: true, email: true, firstname: true, lastname: true, phone: true },
-  });
+  const where = idOrLegacyWhere(tokenUserId);
+  const user = where
+    ? await prisma.user.findFirst({
+        where,
+        select: { id: true, email: true, firstname: true, lastname: true, phone: true },
+      })
+    : null;
   if (!user) throw Object.assign(new Error("Customer account could not be matched to the Go service."), { statusCode: 401 });
   return user;
 };
 
 const ownedAddress = async (customerId, addressId) => {
-  const address = await prisma.userAddress.findFirst({
-    where: { userId: customerId, OR: [{ id: String(addressId) }, { legacyMongoId: String(addressId) }] },
-  });
+  const whereAddress = idOrLegacyWhere(addressId);
+  const address = whereAddress
+    ? await prisma.userAddress.findFirst({
+        where: { userId: customerId, ...whereAddress },
+      })
+    : null;
   if (!address) throw Object.assign(new Error("Select a valid saved delivery address."), { statusCode: 400 });
   if (!Number.isFinite(address.latitude) || !Number.isFinite(address.longitude) || !address.addressLine) {
     throw Object.assign(new Error("The delivery address must include a verified location."), { statusCode: 400 });

@@ -4,14 +4,15 @@ import { syncShoppingBranchPoint } from "../postgres/geography.js";
 import { toGoJson } from "./shopping.service.js";
 import { issueGoVerificationCode } from "./verification.service.js";
 import { queueGoSamkaDelivery } from "./samkaGoDelivery.service.js";
+import { idOrLegacyWhere } from "./identity.util.js";
 
 const activeOrderStatuses = ["confirmed", "assigned", "shopping", "awaiting_customer_approval", "shopping_complete", "rider_assigned", "picked_up", "in_transit"];
 const allShoppingOrderStatuses = new Set(["pending_payment", ...activeOrderStatuses, "delivered", "cancelled", "failed", "refund_pending", "refunded", "manual_review"]);
 const allParcelOrderStatuses = new Set(["pending_payment", "confirmed", "rider_assigned", "picked_up", "in_transit", "delivered", "failed_pickup", "failed_delivery", "return_pending", "returned", "cancelled", "refunded"]);
 
 async function resolveAdminId(identity) {
-  const token = String(identity?.id || identity?._id || "");
-  const admin = await prisma.admin.findFirst({ where: { OR: [{ id: token }, { legacyMongoId: token }] }, select: { id: true, role: true } });
+  const where = idOrLegacyWhere(identity?.id || identity?._id);
+  const admin = where ? await prisma.admin.findFirst({ where, select: { id: true, role: true } }) : null;
   if (!admin) throw Object.assign(new Error("Staff identity could not be matched to the Go service."), { statusCode: 401 });
   return admin;
 }
@@ -265,7 +266,8 @@ export async function listShoppingBranches() {
 
 export async function upsertAgentProfile(identity, body) {
   const actor = await resolveAdminId(identity);
-  const staff = await prisma.admin.findFirst({ where: { OR: [{ id: String(body.adminId || "") }, { legacyMongoId: String(body.adminId || "") }] } });
+  const whereStaff = idOrLegacyWhere(body.adminId);
+  const staff = whereStaff ? await prisma.admin.findFirst({ where: whereStaff }) : null;
   if (!staff || !staff.isActive) throw Object.assign(new Error("Select an active staff account."), { statusCode: 400 });
   const branchId = body.branchId ? String(body.branchId) : null;
   if (branchId && !(await prisma.shoppingBranch.findUnique({ where: { id: branchId } }))) throw Object.assign(new Error("Branch not found."), { statusCode: 404 });

@@ -1,7 +1,9 @@
 import prisma from "../../config/prisma.js";
+import { idOrLegacyWhere } from "./identity.util.js";
 
 async function customerIdFromToken(tokenUserId) {
-  const user = await prisma.user.findFirst({ where: { OR: [{ id: String(tokenUserId) }, { legacyMongoId: String(tokenUserId) }] }, select: { id: true } });
+  const where = idOrLegacyWhere(tokenUserId);
+  const user = where ? await prisma.user.findFirst({ where, select: { id: true } }) : null;
   if (!user) throw Object.assign(new Error("Customer account could not be matched to the Go service."), { statusCode: 401 });
   return user.id;
 }

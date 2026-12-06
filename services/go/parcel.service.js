@@ -5,6 +5,7 @@ import { getPlatformConfig } from "../platformConfig.service.js";
 import { quoteGoDelivery, getGoPricingPolicy } from "./pricing.service.js";
 import { toGoJson } from "./shopping.service.js";
 import { queueGoSamkaDelivery } from "./samkaGoDelivery.service.js";
+import { idOrLegacyWhere } from "./identity.util.js";
 
 const coordinate = (value, min, max, label) => {
   const parsed = Number(value);
@@ -19,7 +20,8 @@ const location = (value, label) => {
 };
 
 const customerIdentity = async (tokenUserId) => {
-  const user = await prisma.user.findFirst({ where: { OR: [{ id: String(tokenUserId) }, { legacyMongoId: String(tokenUserId) }] }, select: { id: true, email: true, phone: true } });
+  const where = idOrLegacyWhere(tokenUserId);
+  const user = where ? await prisma.user.findFirst({ where, select: { id: true, email: true, phone: true } }) : null;
   if (!user) throw Object.assign(new Error("Customer account could not be matched to the Go service."), { statusCode: 401 });
   return user;
 };

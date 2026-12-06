@@ -1,4 +1,5 @@
 import prisma from "../../config/prisma.js";
+import { idOrLegacyWhere } from "../../services/go/identity.util.js";
 import { getCustomerGoVerificationCode } from "../../services/go/verification.service.js";
 import { cancelCustomerGoOrder } from "../../services/go/cancellation.service.js";
 import { verifyParcelPayment } from "../../services/go/parcel.service.js";
@@ -86,7 +87,8 @@ export const respondToApproval = async (req, res) => {
   const decision = String(req.body?.decision || "").toLowerCase();
   if (!new Set(["approved", "rejected"]).has(decision)) return res.status(400).json({ success: false, message: "Choose approve or reject." });
   try {
-    const customer = await prisma.user.findFirst({ where: { OR: [{ id: String(req.userId) }, { legacyMongoId: String(req.userId) }] }, select: { id: true } });
+    const whereCustomer = idOrLegacyWhere(req.userId);
+    const customer = whereCustomer ? await prisma.user.findFirst({ where: whereCustomer, select: { id: true } }) : null;
     if (!customer) return res.status(401).json({ success: false, message: "Customer account not found." });
     if (decision === "approved") {
       const payment = await initializeShoppingApprovalTopUp({ tokenUserId: req.userId, approvalId: req.params.approvalId });

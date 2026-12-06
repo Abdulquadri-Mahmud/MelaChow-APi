@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import prisma from "../../config/prisma.js";
+import { idOrLegacyWhere } from "./identity.util.js";
 
 const digest = (sourceOrderId, codeType, code) => crypto.createHash("sha256").update(`${process.env.GO_VERIFICATION_PEPPER || process.env.SAMKA_LOGISTICS_CALLBACK_SIGNING_SECRET || ""}:${sourceOrderId}:${codeType}:${code}`).digest("hex");
 const code = () => crypto.randomInt(0, 1_000_000).toString().padStart(6, "0");
@@ -131,7 +132,8 @@ export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId
 
 export async function getCustomerGoVerificationCode(customerId, sourceOrderId, service) {
   const model = service === "SHOP" ? prisma.shoppingOrder : prisma.parcelOrder;
-  const customer = await prisma.user.findFirst({ where: { OR: [{ id: String(customerId) }, { legacyMongoId: String(customerId) }] }, select: { id: true } });
+  const whereCustomer = idOrLegacyWhere(customerId);
+  const customer = whereCustomer ? await prisma.user.findFirst({ where: whereCustomer, select: { id: true } }) : null;
   const order = customer ? await model.findFirst({ where: { id: String(sourceOrderId), customerId: customer.id, paymentStatus: "paid" }, include: { logistics: true } }) : null;
   if (!order) throw Object.assign(new Error("Paid Go order was not found."), { statusCode: 404 });
   if (!order.logistics?.externalDeliveryId || ![3, 4, 5, 6, 7].includes(Number(order.logistics.externalStatus))) throw Object.assign(new Error("A delivery code is available after a rider has been assigned."), { statusCode: 409 });
@@ -141,7 +143,8 @@ export async function getCustomerGoVerificationCode(customerId, sourceOrderId, s
 }
 
 export async function getCustomerSendPickupCode(customerId, sourceOrderId) {
-  const customer = await prisma.user.findFirst({ where: { OR: [{ id: String(customerId) }, { legacyMongoId: String(customerId) }] }, select: { id: true } });
+  const whereCustomer = idOrLegacyWhere(customerId);
+  const customer = whereCustomer ? await prisma.user.findFirst({ where: whereCustomer, select: { id: true } }) : null;
   const order = customer ? await prisma.parcelOrder.findFirst({ where: { id: String(sourceOrderId), customerId: customer.id, paymentStatus: "paid" }, include: { logistics: true } }) : null;
   if (!order) throw Object.assign(new Error("Paid Send order was not found."), { statusCode: 404 });
   if (order.pickupVerifiedAt || ["picked_up", "in_transit", "delivered", "cancelled", "returned", "refunded"].includes(order.status)) {
