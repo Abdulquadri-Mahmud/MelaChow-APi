@@ -312,10 +312,10 @@ async function applyExternalStatus(delivery, externalStatus, responsePayload) {
   const platformConfig = externalStatus === 8 ? await loadSafePlatformConfig() : null;
   let samkaJobSnapshot = responsePayload?.data && typeof responsePayload.data === "object" ? responsePayload.data : responsePayload;
   const hasWebhookFleetData =
-    samkaJobSnapshot?.fleetCommissionAmount !== undefined ||
-    samkaJobSnapshot?.fleetCommission !== undefined ||
-    samkaJobSnapshot?.riderEarning !== undefined ||
-    samkaJobSnapshot?.estimatedEarning !== undefined;
+    samkaJobSnapshot?.fleetCommissionAmount != null ||
+    samkaJobSnapshot?.fleetCommission != null ||
+    samkaJobSnapshot?.riderEarning != null ||
+    samkaJobSnapshot?.estimatedEarning != null;
   if (
     externalStatus === 8 &&
     delivery.externalDeliveryId &&
@@ -899,8 +899,8 @@ export async function processSamkaCallback({ eventType, externalDeliveryId, sour
     const issue = status === 9 || status === 10;
     const issueMessage = String(data.reason || data.failureReason || (status === 9 ? "Samka cancelled this delivery" : "Samka failed this delivery")).slice(0, 1000);
     const reopenIssue = issue && Number(goDelivery.externalStatus) !== status && ["refunded", "closed"].includes(goDelivery.resolutionStatus);
-    await prisma.goLogisticsDelivery.update({ where: { id: goDelivery.id }, data: { externalStatus: status, ...(assignedRiderId ? { assignedRiderId: String(assignedRiderId) } : {}), dispatchStatus: [8, 9, 10].includes(status) ? "terminal" : "dispatched", lastSyncedAt: new Date(), responsePayload: payload, lastError: issue ? issueMessage : null, ...(reopenIssue ? { resolutionStatus: "open", resolutionNotes: null, resolvedAt: null, resolvedBy: null } : {}) } });
     const updatedOrder = await applyGoLogisticsStatus({ sourceOrderId: goDelivery.sourceOrderId, externalDeliveryId: goDelivery.externalDeliveryId, status });
+    await prisma.goLogisticsDelivery.update({ where: { id: goDelivery.id }, data: { externalStatus: status, ...(assignedRiderId ? { assignedRiderId: String(assignedRiderId) } : {}), dispatchStatus: [8, 9, 10].includes(status) ? "terminal" : "dispatched", lastSyncedAt: new Date(), responsePayload: payload, lastError: issue ? issueMessage : null, ...(reopenIssue ? { resolutionStatus: "open", resolutionNotes: null, resolvedAt: null, resolvedBy: null } : {}) } });
     return { goDelivery, goOrder: updatedOrder, status, statusChanged: Boolean(updatedOrder) };
   }
   const delivery = await prisma.logisticsDelivery.findFirst({
@@ -936,7 +936,8 @@ export async function processSamkaCallback({ eventType, externalDeliveryId, sour
     return { delivery, status: transition.status, statusChanged: transition.changed };
   }
 
-  const transition = await applyExternalStatus(delivery, status, { ...payload, rider: data.rider || delivery.assignedRider || null });
+  const normalizedRider = data.rider || (data.riderId ? { id: data.riderId, fullName: data.fullName || null, phoneNumber: data.phoneNumber || null, vehicleType: data.vehicleType || null, profileImageUrl: data.profileImageUrl || null } : null) || delivery.assignedRider || null;
+  const transition = await applyExternalStatus(delivery, status, { ...payload, rider: normalizedRider });
   return { delivery, status: transition.status, statusChanged: transition.changed, rider: transition.rider };
 }
 

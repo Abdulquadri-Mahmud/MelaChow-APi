@@ -4,6 +4,7 @@ import prisma from "../../config/prisma.js";
 import { getPlatformConfig } from "../platformConfig.service.js";
 import { getPostgisBranchDistancesFromAddress } from "../postgres/geography.js";
 import { quoteGoDelivery } from "./pricing.service.js";
+import { idOrLegacyWhere } from "./identity.util.js";
 
 const terminalStatuses = ["delivered", "cancelled", "refunded"];
 const activeStatuses = ["confirmed", "assigned", "shopping", "awaiting_customer_approval", "shopping_complete", "rider_assigned", "picked_up", "in_transit"];
@@ -24,18 +25,24 @@ export const toGoJson = (value) => {
 };
 
 const customerIdentity = async (tokenUserId) => {
-  const user = await prisma.user.findFirst({
-    where: { OR: [{ id: String(tokenUserId) }, { legacyMongoId: String(tokenUserId) }] },
-    select: { id: true, email: true, firstname: true, lastname: true, phone: true },
-  });
+  const where = idOrLegacyWhere(tokenUserId);
+  const user = where
+    ? await prisma.user.findFirst({
+        where,
+        select: { id: true, email: true, firstname: true, lastname: true, phone: true },
+      })
+    : null;
   if (!user) throw Object.assign(new Error("Customer account could not be matched to the Go service."), { statusCode: 401 });
   return user;
 };
 
 const ownedAddress = async (customerId, addressId) => {
-  const address = await prisma.userAddress.findFirst({
-    where: { userId: customerId, OR: [{ id: String(addressId) }, { legacyMongoId: String(addressId) }] },
-  });
+  const whereAddress = idOrLegacyWhere(addressId);
+  const address = whereAddress
+    ? await prisma.userAddress.findFirst({
+        where: { userId: customerId, ...whereAddress },
+      })
+    : null;
   if (!address) throw Object.assign(new Error("Select a valid saved delivery address."), { statusCode: 400 });
   if (!Number.isFinite(address.latitude) || !Number.isFinite(address.longitude) || !address.addressLine) {
     throw Object.assign(new Error("The delivery address must include a verified location."), { statusCode: 400 });
@@ -64,8 +71,12 @@ async function selectBranch(address, items) {
     if (activeOrders >= branch.capacity) continue;
     const prices = new Map(branch.products.map((item) => [item.productId, item]));
     const catalogueItems = items.filter((item) => item.productId);
+    const servableProducts = catalogueItems.filter((item) => {
+      const bp = prices.get(item.productId);
+      return bp && bp.availabilityStatus !== "unavailable";
+    }).length;
+    if (catalogueItems.length > 0 && servableProducts < catalogueItems.length) continue;
     const availableProducts = catalogueItems.filter((item) => prices.get(item.productId)?.availabilityStatus === "available").length;
-    if (catalogueItems.length > 0 && availableProducts === 0) continue;
     ranked.push({ branch, distanceMeters, availableProducts, prices });
   }
   ranked.sort((a, b) => b.availableProducts - a.availableProducts || a.distanceMeters - b.distanceMeters);
@@ -181,7 +192,7 @@ export async function createShoppingOrder({ tokenUserId, body }) {
   return { order, totalKobo: shoppingBudgetKobo + quote.totalKobo, quote: { distanceMeters: quote.distanceMeters, breakdown: quote.breakdown } };
 }
 
-export async function initializeShoppingPayment({ tokenUserId, orderId }) {
+export async function initializeShoppingPayment({ tokenUserId, orderId, paymentMethod = "paystack" }) {
   const customer = await customerIdentity(tokenUserId);
   const order = await prisma.shoppingOrder.findFirst({ where: { id: String(orderId), customerId: customer.id }, include: { items: true } });
   if (!order) throw Object.assign(new Error("Shopping order not found."), { statusCode: 404 });
@@ -189,6 +200,33 @@ export async function initializeShoppingPayment({ tokenUserId, orderId }) {
   if (terminalStatuses.includes(order.status)) throw Object.assign(new Error("This order can no longer be paid."), { statusCode: 409 });
   const expectedKobo = order.authorisedShoppingBudget + order.serviceFee + order.deliveryFee;
   if (expectedKobo <= 0n || expectedKobo > BigInt(Number.MAX_SAFE_INTEGER)) throw Object.assign(new Error("Shopping order total is invalid."), { statusCode: 409 });
+  if (String(paymentMethod).toLowerCase() === "wallet") {
+    if (expectedKobo > 2_147_483_647n) throw Object.assign(new Error("Order total exceeds the wallet ledger limit. Pay with Paystack instead."), { statusCode: 409 });
+    const reference = `GO_SHOP_WALLET_${order.id.replaceAll("-", "")}`;
+    const updated = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${order.id}::uuid FOR UPDATE`;
+      const current = await tx.shoppingOrder.findUnique({ where: { id: order.id } });
+      if (current.paymentStatus === "paid") return current;
+      const wallet = await tx.wallet.findUnique({ where: { ownerId_ownerModel: { ownerId: customer.id, ownerModel: "User" } } });
+      if (!wallet || BigInt(wallet.balance) < expectedKobo) throw Object.assign(new Error("Insufficient wallet balance for this shopping order."), { statusCode: 400 });
+      await tx.wallet.update({ where: { id: wallet.id }, data: { balance: { decrement: Number(expectedKobo) } } });
+      await tx.walletTransaction.create({ data: { walletId: wallet.id, type: "debit", amount: Number(expectedKobo), transactionType: "payment", reference, idempotencyKey: `go_shop_wallet:${order.id}`, description: `MelaChow Go Shop payment for ${order.orderReference}.`, metadata: { source: "melachow_go_shop", shoppingOrderId: order.id, amountKobo: String(expectedKobo) } } });
+      const next = await tx.shoppingOrder.update({ where: { id: order.id }, data: { paymentStatus: "paid", status: "confirmed", totalPaid: expectedKobo } });
+      const components = [
+        ["shopping_budget_escrow", order.authorisedShoppingBudget],
+        ["service_fee_income", order.serviceFee],
+        ["delivery_fee_income", order.deliveryFee],
+      ];
+      for (const [type, amount] of components) if (amount > 0n) {
+        const ledgerReference = `${reference}:${type}`;
+        await tx.shoppingTransaction.upsert({ where: { reference: ledgerReference }, create: { shoppingOrderId: order.id, transactionType: type, amount, direction: "credit", reference: ledgerReference, paymentMethod: "wallet", description: type === "shopping_budget_escrow" ? "Customer-authorised shopping budget held pending reconciliation." : `Customer ${type.replaceAll("_", " ")}.` }, update: {} });
+      }
+      await tx.transaction.upsert({ where: { reference }, create: { userId: order.customerId, shoppingOrderId: order.id, reference, amount: expectedKobo, type: "melachow_go_shop_payment", status: "success", provider: "wallet", metadata: { authorisedShoppingBudgetKobo: String(order.authorisedShoppingBudget), serviceFeeKobo: String(order.serviceFee), deliveryFeeKobo: String(order.deliveryFee) } }, update: {} });
+      await tx.goAuditEvent.create({ data: { actorId: customer.id, actorRole: "customer", action: "shopping.payment.confirmed", entityType: "ShoppingOrder", entityId: order.id, details: { reference, amountKobo: String(expectedKobo), paymentMethod: "wallet" } } });
+      return next;
+    }, { isolationLevel: "Serializable" });
+    return { paid: true, paymentMethod: "wallet", reference, order: toGoJson(updated) };
+  }
   const existing = await prisma.paymentAttempt.findFirst({ where: { shoppingOrderId: order.id, status: { in: ["initialized", "pending", "processing"] } }, orderBy: { createdAt: "desc" } });
   if (existing?.authorizationUrl) return { reference: existing.reference, authorizationUrl: existing.authorizationUrl, accessCode: existing.accessCode, totalKobo: String(expectedKobo) };
   const reference = `GO_SHOP_${order.id.replaceAll("-", "")}_${crypto.randomBytes(6).toString("hex")}`;
@@ -292,17 +330,19 @@ async function finalizeShoppingApprovalTopUp(attempt, payData, source) {
     const revisedTotal = current.items.reduce((sum, item) => sum + (item.id === approval.item.id ? actualTotal : item.actualTotal || 0n), 0n);
     const remaining = revisedTotal > current.authorisedShoppingBudget ? revisedTotal - current.authorisedShoppingBudget : 0n;
     if (expected < remaining) throw Object.assign(new Error("The payment no longer covers the approved shopping change."), { statusCode: 409 });
-    if (!current.assignedAgentId) throw Object.assign(new Error("An assigned Agent is required to allocate additional shopping funds."), { statusCode: 409 });
-    const float = await tx.shoppingFloat.findFirst({ where: { shoppingOrderId: current.id, agentProfile: { adminId: current.assignedAgentId }, status: "allocated" } });
-    if (!float) throw Object.assign(new Error("An active company float is required to allocate the additional shopping authorization."), { statusCode: 409 });
+    const float = current.assignedAgentId
+      ? await tx.shoppingFloat.findFirst({ where: { shoppingOrderId: current.id, agentProfile: { adminId: current.assignedAgentId }, status: "allocated" } })
+      : null;
     const extra = expected;
     const pendingApprovalCount = await tx.shoppingApproval.count({ where: { shoppingOrderId: current.id, customerDecision: "pending", id: { not: approval.id } } });
     const updatedOrder = await tx.shoppingOrder.update({ where: { id: current.id }, data: { authorisedShoppingBudget: { increment: extra }, totalPaid: { increment: extra }, status: pendingApprovalCount ? "awaiting_customer_approval" : "shopping" } });
     await tx.shoppingOrderItem.update({ where: { id: approval.item.id }, data: { itemName: String(proposed.itemName || approval.item.itemName), availabilityStatus: proposed.availabilityStatus || approval.item.availabilityStatus, actualUnitPrice: BigInt(String(proposed.actualUnitPriceKobo || "0")), purchasedQuantity: Number(proposed.purchasedQuantity || 0), actualTotal } });
     await tx.shoppingApproval.update({ where: { id: approval.id }, data: { customerDecision: "approved", respondedAt: new Date() } });
-    await tx.shoppingFloat.update({ where: { id: float.id }, data: { amountAllocated: { increment: extra } } });
+    if (float) {
+      await tx.shoppingFloat.update({ where: { id: float.id }, data: { amountAllocated: { increment: extra } } });
+      await tx.shoppingTransaction.upsert({ where: { reference: `${attempt.reference}:float` }, create: { shoppingOrderId: current.id, agentId: current.assignedAgentId, transactionType: "float_top_up_allocation", amount: extra, direction: "debit", reference: `${attempt.reference}:float`, paymentMethod: "shopping_float", description: "Additional customer-authorized funds allocated to the assigned Agent." }, update: {} });
+    }
     await tx.shoppingTransaction.upsert({ where: { reference: `${attempt.reference}:budget` }, create: { shoppingOrderId: current.id, agentId: current.assignedAgentId, transactionType: "shopping_budget_top_up", amount: extra, direction: "credit", reference: `${attempt.reference}:budget`, paymentMethod: "paystack", description: "Customer-approved additional shopping authorization." }, update: {} });
-    await tx.shoppingTransaction.upsert({ where: { reference: `${attempt.reference}:float` }, create: { shoppingOrderId: current.id, agentId: current.assignedAgentId, transactionType: "float_top_up_allocation", amount: extra, direction: "debit", reference: `${attempt.reference}:float`, paymentMethod: "shopping_float", description: "Additional customer-authorized funds allocated to the assigned Agent." }, update: {} });
     await tx.transaction.upsert({ where: { reference: attempt.reference }, create: { userId: current.customerId, shoppingOrderId: current.id, reference: attempt.reference, amount: extra, type: "melachow_go_shop_budget_topup", status: "success", provider: "paystack", metadata: { approvalId, source } }, update: {} });
     const attemptEvents = Array.isArray(freshAttempt?.events) ? freshAttempt.events : [];
     await tx.paymentAttempt.update({ where: { reference: attempt.reference }, data: { status: "success", recoveryState: "recovered", paidAmount: BigInt(paid), paidAmountKobo: BigInt(paid), currency: "NGN", providerStatus: "success", verifiedAt: new Date(), completedAt: new Date(), providerPayload: { reference: attempt.reference, status: "success", amount: paid, currency: "NGN", source }, events: [...attemptEvents, { type: "additional_budget_payment_verified", source, at: new Date().toISOString() }] } });

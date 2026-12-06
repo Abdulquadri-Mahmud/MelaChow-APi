@@ -1,4 +1,5 @@
 import prisma from "../../config/prisma.js";
+import { idOrLegacyWhere } from "./identity.util.js";
 
 const allowedOpenResolutionStatuses = ["open", "returned"];
 
@@ -38,8 +39,8 @@ function issueView(mapping, canMarkReturned, canResolveFinancial) {
 }
 
 async function adminIdFrom(identity) {
-  const token = String(identity?.id || identity?._id || "");
-  const admin = await prisma.admin.findFirst({ where: { OR: [{ id: token }, { legacyMongoId: token }] }, select: { id: true } });
+  const where = idOrLegacyWhere(identity?.id || identity?._id);
+  const admin = where ? await prisma.admin.findFirst({ where, select: { id: true } }) : null;
   if (!admin) throw Object.assign(new Error("Staff identity could not be matched to the Go service."), { statusCode: 401 });
   return admin.id;
 }
@@ -110,10 +111,12 @@ export async function resolveGoDeliveryIssue(identity, service, orderId, body = 
     if (action === "no_refund") {
       const updatedOrder = normalizedService === "SHOP"
         ? await tx.shoppingOrder.update({ where: { id }, data: { status: "cancelled" } })
-        : order;
+        : order.status === "returned"
+          ? order
+          : await tx.parcelOrder.update({ where: { id }, data: { status: "cancelled" } });
       const updatedMapping = await tx.goLogisticsDelivery.update({ where: { id: mapping.id }, data: { resolutionStatus: "closed", resolutionNotes: reason, resolvedAt: now, resolvedBy: actorId } });
       await tx.goAuditEvent.create({ data: { actorId, actorRole: identity.role, action: "go.delivery_issue.closed_no_refund", entityType: normalizedService === "SHOP" ? "ShoppingOrder" : "ParcelOrder", entityId: id, details: { externalDeliveryId: mapping.externalDeliveryId, orderStatus: updatedOrder.status, reason } } });
-      return issueView({ ...updatedMapping, ...(normalizedService === "SHOP" ? { shoppingOrder: { ...updatedOrder, customer: order.customer, items: order.items } } : { parcelOrder: { ...order, customer: order.customer } }) }, false, false);
+      return issueView({ ...updatedMapping, ...(normalizedService === "SHOP" ? { shoppingOrder: { ...updatedOrder, customer: order.customer, items: order.items } } : { parcelOrder: { ...updatedOrder, customer: order.customer } }) }, false, false);
     }
 
     const verifiedSpend = normalizedService === "SHOP" ? order.actualPurchaseAmount : 0n;

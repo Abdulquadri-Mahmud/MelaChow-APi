@@ -22,6 +22,7 @@ agent.post("/orders/:orderId/complete", requireGoPermission("shopping.orders.pro
 const operations = express.Router();
 operations.use(adminAuth);
 operations.get("/orders", requireGoPermission("shopping.orders.view"), controller.operationsOrders);
+operations.get("/parcels", requireGoPermission("shopping.orders.view"), controller.operationsParcels);
 operations.get("/delivery-issues", requireGoPermission("shopping.orders.view"), controller.deliveryIssues);
 operations.post("/delivery-issues/:service/:orderId/resolve", requireGoPermission("shopping.delivery-issues.resolve"), controller.resolveDeliveryIssue);
 operations.get("/orders/:orderId/receipts", requireGoPermission("shopping.receipts.view"), controller.orderReceipts);

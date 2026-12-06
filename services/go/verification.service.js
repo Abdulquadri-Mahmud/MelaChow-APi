@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import prisma from "../../config/prisma.js";
+import { idOrLegacyWhere } from "./identity.util.js";
 
 const digest = (sourceOrderId, codeType, code) => crypto.createHash("sha256").update(`${process.env.GO_VERIFICATION_PEPPER || process.env.SAMKA_LOGISTICS_CALLBACK_SIGNING_SECRET || ""}:${sourceOrderId}:${codeType}:${code}`).digest("hex");
 const code = () => crypto.randomInt(0, 1_000_000).toString().padStart(6, "0");
@@ -53,7 +54,7 @@ export async function verifyGoCode({ sourceOrderId, codeType, code, assignedRide
       if (!order.logisticsDeliveryId || (externalDeliveryId && String(order.logisticsDeliveryId) !== String(externalDeliveryId))) throw Object.assign(new Error("Logistics delivery does not match this order."), { statusCode: 409 });
     } else throw Object.assign(new Error("Unknown verification code type."), { statusCode: 400 });
     if (validationOnly) {
-      await tx.goVerificationCode.update({ where: { id: row.id }, data: { validationAt: new Date(), attempts: { increment: 1 } } });
+      await tx.goVerificationCode.update({ where: { id: row.id }, data: { validationAt: new Date() } });
       await tx.goAuditEvent.create({ data: { actorRole: "system", action: `go.${codeType}_code.validated`, entityType: row.service === "SHOP" ? "ShoppingOrder" : "ParcelOrder", entityId: id, details: { codeId: row.id, deliveryId: externalDeliveryId || null } } });
       return { verified: true, service: row.service, order };
     }
@@ -79,6 +80,8 @@ export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId
   const model = service === "SHOP" ? prisma.shoppingOrder : prisma.parcelOrder;
   if (status === 6) {
     return prisma.$transaction(async (tx) => {
+      const current = await (service === "SHOP" ? tx.shoppingOrder : tx.parcelOrder).findUnique({ where: { id: orderId } });
+      if (current && ["picked_up", "in_transit", "delivered"].includes(current.status)) return current;
       const code = await tx.goVerificationCode.findFirst({ where: { sourceOrderId: orderId, codeType: "pickup", verifiedAt: null, revokedAt: null, validationAt: { not: null }, expiresAt: { gt: new Date() } }, orderBy: { issuedAt: "desc" } });
       if (!code) throw Object.assign(new Error("Pickup code must validate before Samka confirms collection."), { statusCode: 409 });
       const updated = await (service === "SHOP" ? tx.shoppingOrder : tx.parcelOrder).update({ where: { id: orderId }, data: { pickupVerifiedAt: new Date(), status: "picked_up" } });
@@ -89,6 +92,8 @@ export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId
   }
   if (status === 8) {
     return prisma.$transaction(async (tx) => {
+      const current = await (service === "SHOP" ? tx.shoppingOrder : tx.parcelOrder).findUnique({ where: { id: orderId } });
+      if (current && current.status === "delivered") return current;
       const code = await tx.goVerificationCode.findFirst({ where: { sourceOrderId: orderId, codeType: "delivery", verifiedAt: null, revokedAt: null, validationAt: { not: null }, expiresAt: { gt: new Date() } }, orderBy: { issuedAt: "desc" } });
       if (!code) throw Object.assign(new Error("Delivery code must validate before Samka confirms delivery."), { statusCode: 409 });
       const updated = await (service === "SHOP" ? tx.shoppingOrder : tx.parcelOrder).update({ where: { id: orderId }, data: { deliveryVerifiedAt: new Date(), status: "delivered" } });
@@ -116,15 +121,38 @@ export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId
   }
   const next = status === 7 ? "in_transit" : [3, 4, 5].includes(status) ? "rider_assigned" : null;
   if (!next) return null;
+  const current = await model.findUnique({ where: { id: orderId }, select: { status: true } });
+  if (!current) return null;
+  const blocked = next === "rider_assigned"
+    ? ["rider_assigned", "picked_up", "in_transit", "delivered", "cancelled", "returned", "refunded"]
+    : ["in_transit", "delivered", "cancelled", "returned", "refunded"];
+  if (blocked.includes(current.status)) return current;
   return model.update({ where: { id: orderId }, data: { status: next } });
 }
 
 export async function getCustomerGoVerificationCode(customerId, sourceOrderId, service) {
   const model = service === "SHOP" ? prisma.shoppingOrder : prisma.parcelOrder;
-  const customer = await prisma.user.findFirst({ where: { OR: [{ id: String(customerId) }, { legacyMongoId: String(customerId) }] }, select: { id: true } });
+  const whereCustomer = idOrLegacyWhere(customerId);
+  const customer = whereCustomer ? await prisma.user.findFirst({ where: whereCustomer, select: { id: true } }) : null;
   const order = customer ? await model.findFirst({ where: { id: String(sourceOrderId), customerId: customer.id, paymentStatus: "paid" }, include: { logistics: true } }) : null;
   if (!order) throw Object.assign(new Error("Paid Go order was not found."), { statusCode: 404 });
   if (!order.logistics?.externalDeliveryId || ![3, 4, 5, 6, 7].includes(Number(order.logistics.externalStatus))) throw Object.assign(new Error("A delivery code is available after a rider has been assigned."), { statusCode: 409 });
+  if (!order.logistics.assignedRiderId) throw Object.assign(new Error("Samka has not provided the assigned rider identity yet."), { statusCode: 409 });
   const issued = await issueGoVerificationCode({ sourceOrderId: order.id, service, codeType: "delivery", actorId: order.customerId, actorRole: "customer", assignedRiderId: order.logistics.assignedRiderId });
   return issued;
+}
+
+export async function getCustomerSendPickupCode(customerId, sourceOrderId) {
+  const whereCustomer = idOrLegacyWhere(customerId);
+  const customer = whereCustomer ? await prisma.user.findFirst({ where: whereCustomer, select: { id: true } }) : null;
+  const order = customer ? await prisma.parcelOrder.findFirst({ where: { id: String(sourceOrderId), customerId: customer.id, paymentStatus: "paid" }, include: { logistics: true } }) : null;
+  if (!order) throw Object.assign(new Error("Paid Send order was not found."), { statusCode: 404 });
+  if (order.pickupVerifiedAt || ["picked_up", "in_transit", "delivered", "cancelled", "returned", "refunded"].includes(order.status)) {
+    throw Object.assign(new Error("This parcel has already been collected or closed."), { statusCode: 409 });
+  }
+  if (!order.logistics?.externalDeliveryId || ![3, 4, 5].includes(Number(order.logistics.externalStatus))) {
+    throw Object.assign(new Error("A pickup code is available after a rider has been assigned."), { statusCode: 409 });
+  }
+  if (!order.logistics.assignedRiderId) throw Object.assign(new Error("Samka has not provided the assigned rider identity yet."), { statusCode: 409 });
+  return issueGoVerificationCode({ sourceOrderId: order.id, service: "SEND", codeType: "pickup", actorId: order.customerId, actorRole: "customer", assignedRiderId: order.logistics.assignedRiderId });
 }

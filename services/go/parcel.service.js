@@ -4,6 +4,8 @@ import prisma from "../../config/prisma.js";
 import { getPlatformConfig } from "../platformConfig.service.js";
 import { quoteGoDelivery, getGoPricingPolicy } from "./pricing.service.js";
 import { toGoJson } from "./shopping.service.js";
+import { queueGoSamkaDelivery } from "./samkaGoDelivery.service.js";
+import { idOrLegacyWhere } from "./identity.util.js";
 
 const coordinate = (value, min, max, label) => {
   const parsed = Number(value);
@@ -18,7 +20,8 @@ const location = (value, label) => {
 };
 
 const customerIdentity = async (tokenUserId) => {
-  const user = await prisma.user.findFirst({ where: { OR: [{ id: String(tokenUserId) }, { legacyMongoId: String(tokenUserId) }] }, select: { id: true, email: true, phone: true } });
+  const where = idOrLegacyWhere(tokenUserId);
+  const user = where ? await prisma.user.findFirst({ where, select: { id: true, email: true, phone: true } }) : null;
   if (!user) throw Object.assign(new Error("Customer account could not be matched to the Go service."), { statusCode: 401 });
   return user;
 };
@@ -104,12 +107,31 @@ export async function createParcelOrder({ tokenUserId, body }) {
   });
 }
 
-export async function initializeParcelPayment({ tokenUserId, orderId }) {
+export async function initializeParcelPayment({ tokenUserId, orderId, paymentMethod = "paystack" }) {
   const customer = await customerIdentity(tokenUserId);
   const order = await prisma.parcelOrder.findFirst({ where: { id: String(orderId), customerId: customer.id } });
   if (!order) throw Object.assign(new Error("Send order not found."), { statusCode: 404 });
   if (order.paymentStatus === "paid") return { paid: true, order: toGoJson(order) };
   if (order.status !== "pending_payment") throw Object.assign(new Error("This Send order is no longer payable."), { statusCode: 409 });
+  if (String(paymentMethod).toLowerCase() === "wallet") {
+    if (order.quotedTotal > 2_147_483_647n) throw Object.assign(new Error("Order total exceeds the wallet ledger limit. Pay with Paystack instead."), { statusCode: 409 });
+    const reference = `GO_SEND_WALLET_${order.id.replaceAll("-", "")}`;
+    const updated = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "parcel_orders" WHERE id = ${order.id}::uuid FOR UPDATE`;
+      const current = await tx.parcelOrder.findUnique({ where: { id: order.id } });
+      if (current.paymentStatus === "paid") return current;
+      const wallet = await tx.wallet.findUnique({ where: { ownerId_ownerModel: { ownerId: customer.id, ownerModel: "User" } } });
+      if (!wallet || BigInt(wallet.balance) < order.quotedTotal) throw Object.assign(new Error("Insufficient wallet balance for this parcel delivery."), { statusCode: 400 });
+      await tx.wallet.update({ where: { id: wallet.id }, data: { balance: { decrement: Number(order.quotedTotal) } } });
+      await tx.walletTransaction.create({ data: { walletId: wallet.id, type: "debit", amount: Number(order.quotedTotal), transactionType: "payment", reference, idempotencyKey: `go_send_wallet:${order.id}`, description: `MelaChow Go Send payment for ${order.orderReference}.`, metadata: { source: "melachow_go_send", parcelOrderId: order.id, amountKobo: String(order.quotedTotal) } } });
+      const next = await tx.parcelOrder.update({ where: { id: order.id }, data: { paymentStatus: "paid", status: "confirmed" } });
+      await tx.transaction.upsert({ where: { reference }, create: { userId: order.customerId, parcelOrderId: order.id, reference, amount: order.quotedTotal, type: "melachow_go_send_payment", status: "success", provider: "wallet", metadata: { serviceFeeKobo: String(order.serviceFee), deliveryFeeKobo: String(order.deliveryFee) } }, update: {} });
+      await tx.goAuditEvent.create({ data: { actorId: customer.id, actorRole: "customer", action: "parcel.payment.confirmed", entityType: "ParcelOrder", entityId: order.id, details: { reference, amountKobo: String(order.quotedTotal), paymentMethod: "wallet" } } });
+      return next;
+    }, { isolationLevel: "Serializable" });
+    queueGoSamkaDelivery("SEND", updated.id).catch(() => null);
+    return { paid: true, paymentMethod: "wallet", reference, order: toGoJson(updated) };
+  }
   const existing = await prisma.paymentAttempt.findFirst({ where: { parcelOrderId: order.id, status: { in: ["initialized", "pending", "processing"] } }, orderBy: { createdAt: "desc" } });
   if (existing?.authorizationUrl) return { reference: existing.reference, authorizationUrl: existing.authorizationUrl, accessCode: existing.accessCode, totalKobo: String(order.quotedTotal) };
   const reference = `GO_SEND_${order.id.replaceAll("-", "")}_${crypto.randomBytes(6).toString("hex")}`;
@@ -141,7 +163,7 @@ async function finalizeParcelPayment(reference, payData, source) {
     await prisma.paymentAttempt.update({ where: { reference }, data: { status: payData?.status === "success" ? "amount_mismatch" : "failed", recoveryState: payData?.status === "success" ? "review" : "failed", paidAmount: BigInt(Number.isSafeInteger(paid) ? paid : 0), paidAmountKobo: BigInt(Number.isSafeInteger(paid) ? paid : 0), currency: String(payData?.currency || ""), providerStatus: String(payData?.status || ""), failureReason: !amountValid ? "Provider amount mismatch" : "Payment not successful", events: [{ type: "payment_verification_rejected", source, at: new Date().toISOString(), amount: paid }] } });
     throw Object.assign(new Error("Payment could not be confirmed. If you were charged, contact support with your payment reference."), { statusCode: 409 });
   }
-  return prisma.$transaction(async (tx) => {
+  const confirmed = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "parcel_orders" WHERE id = ${order.id}::uuid FOR UPDATE`;
     const current = await tx.parcelOrder.findUnique({ where: { id: order.id } });
     if (current.paymentStatus === "paid") return current;
@@ -152,6 +174,8 @@ async function finalizeParcelPayment(reference, payData, source) {
     await tx.goAuditEvent.create({ data: { actorId: order.customerId, actorRole: "system", action: "parcel.payment.confirmed", entityType: "ParcelOrder", entityId: order.id, details: { reference, amountKobo: String(expected) } } });
     return updated;
   });
+  queueGoSamkaDelivery("SEND", confirmed.id).catch(() => null);
+  return confirmed;
 }
 
 export async function verifyParcelPayment({ tokenUserId, reference }) {
