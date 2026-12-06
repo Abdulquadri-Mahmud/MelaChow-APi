@@ -102,6 +102,8 @@ export const requestSamkaDeliveryCode = async (req, res) => {
   if (!signed) return;
   const sourceOrderId = String(signed.body.sourceOrderId || "").trim();
   if (!sourceOrderId) return res.status(400).json({ success: false, message: "sourceOrderId is required" });
+  const goDelivery = await prisma.goLogisticsDelivery.findFirst({ where: { sourceOrderId }, select: { id: true, shoppingOrderId: true, parcelOrderId: true } });
+  if (goDelivery) return res.status(204).end();
   const context = await loadSourceOrder(sourceOrderId);
   if (!context) return res.status(404).json({ success: false, message: "Source delivery was not found" });
   const { order } = context;
@@ -125,7 +127,7 @@ export const validateSamkaDeliveryCode = async (req, res) => {
   const goDelivery = await prisma.goLogisticsDelivery.findFirst({ where: { sourceOrderId }, select: { id: true, externalDeliveryId: true, shoppingOrderId: true, parcelOrderId: true } });
   if (goDelivery) {
     try {
-      await verifyGoCode({ sourceOrderId: goDelivery.shoppingOrderId || goDelivery.parcelOrderId, codeType: "delivery", code: deliveryCode, assignedRiderId: signed.body.riderId || null, externalDeliveryId: goDelivery.externalDeliveryId, validationOnly: true });
+      await verifyGoCode({ sourceOrderId: goDelivery.shoppingOrderId || goDelivery.parcelOrderId, codeType: "delivery", code: deliveryCode, assignedRiderId: signed.body.riderId || null, externalDeliveryId: signed.body.externalDeliveryId || goDelivery.externalDeliveryId, validationOnly: true });
       return res.status(204).end();
     } catch (error) { return res.status(error.statusCode || 422).json({ success: false, message: error.message }); }
   }

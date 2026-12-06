@@ -1,7 +1,9 @@
 import prisma from "../../config/prisma.js";
+import { idOrLegacyWhere } from "./identity.util.js";
 
 async function customerIdFromToken(tokenUserId) {
-  const user = await prisma.user.findFirst({ where: { OR: [{ id: String(tokenUserId) }, { legacyMongoId: String(tokenUserId) }] }, select: { id: true } });
+  const where = idOrLegacyWhere(tokenUserId);
+  const user = where ? await prisma.user.findFirst({ where, select: { id: true } }) : null;
   if (!user) throw Object.assign(new Error("Customer account could not be matched to the Go service."), { statusCode: 401 });
   return user.id;
 }
@@ -64,7 +66,7 @@ export async function cancelCustomerGoOrder(tokenUserId, service, orderId) {
     const refund = await walletRefund(tx, { customerId, orderId: order.id, service, orderReference: order.orderReference, amount: refundAmount, spent });
     if (service === "SHOP" && refundAmount > 0n) await tx.shoppingTransaction.upsert({ where: { reference: `GO_CANCEL_SHOP_${order.id}` }, create: { shoppingOrderId: order.id, transactionType: "cancellation_refund", amount: refundAmount, direction: "debit", reference: `GO_CANCEL_SHOP_${order.id}`, paymentMethod: "wallet", description: "Customer cancellation refund after receipt reconciliation." }, update: {} });
     const paymentStatus = paid === 0n ? order.paymentStatus : refundAmount === paid ? "refunded" : refundAmount > 0n ? "partially_refunded" : order.paymentStatus;
-    const updated = await tx[model].update({ where: { id: order.id }, data: { status: "cancelled", paymentStatus, ...(service === "SHOP" ? { amountRefunded: { increment: refundAmount } } : {}) } });
+    const updated = await tx[model].update({ where: { id: order.id }, data: { status: "cancelled", paymentStatus, amountRefunded: { increment: refundAmount } } });
     if (mapping) await tx.goLogisticsDelivery.update({ where: { id: mapping.id }, data: { dispatchStatus: "terminal", lastError: "Cancelled by customer before rider assignment", nextAttemptAt: new Date("9999-12-31T23:59:59.999Z") } });
     if (service === "SHOP") await tx.shoppingApproval.updateMany({ where: { shoppingOrderId: order.id, customerDecision: "pending" }, data: { customerDecision: "expired", respondedAt: new Date() } });
     if (service === "SHOP") {

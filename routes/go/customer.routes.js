@@ -23,6 +23,7 @@ router.post("/send/orders", auth, parcel.createOrder);
 router.get("/send/orders", auth, parcel.listOrders);
 router.get("/send/orders/:orderId", auth, parcel.getOrder);
 router.post("/send/orders/:orderId/payment", auth, parcel.initializePayment);
+router.post("/send/orders/:orderId/pickup-code", auth, parcel.issuePickupCode);
 router.post("/send/orders/:orderId/delivery-code", auth, parcel.issueDeliveryCode);
 router.post("/send/orders/:orderId/cancel", auth, parcel.cancelOrder);
 router.post("/send/payments/:reference/verify", auth, parcel.verifyPayment);

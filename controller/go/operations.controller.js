@@ -9,6 +9,7 @@ import {
   listAgentProfiles,
   listAgentOrders,
   listOperationsOrders,
+  listOperationsParcels,
   issueAgentPickupCode,
   listShoppingBranches,
   operationsJson,
@@ -37,7 +38,7 @@ export const agentMe = async (req, res) => {
 };
 
 export const agentOrders = async (req, res) => {
-  try { return res.json({ success: true, orders: operationsJson(await listAgentOrders(req.admin)) }); }
+  try { return res.json({ success: true, orders: operationsJson(await listAgentOrders(req.admin, { status: req.query.status })) }); }
   catch (error) { return fail(res, error); }
 };
 
@@ -57,8 +58,11 @@ export const updateItem = async (req, res) => {
 };
 
 export const completeOrder = async (req, res) => {
-  try { return res.json({ success: true, order: operationsJson(await completeShoppingOrder(req.admin, req.params.orderId)) }); }
-  catch (error) { return fail(res, error); }
+  try {
+    const order = await completeShoppingOrder(req.admin, req.params.orderId);
+    import("../../services/go/samkaGoDelivery.service.js").then(({ queueGoSamkaDelivery }) => queueGoSamkaDelivery("SHOP", order.id)).catch(() => null);
+    return res.json({ success: true, order: operationsJson(order) });
+  } catch (error) { return fail(res, error); }
 };
 
 export const uploadReceipt = async (req, res) => {
@@ -86,6 +90,11 @@ export const orderReceipts = async (req, res) => {
 
 export const operationsOrders = async (req, res) => {
   try { return res.json({ success: true, orders: operationsJson(await listOperationsOrders({ status: req.query.status, branchId: req.query.branchId })) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const operationsParcels = async (req, res) => {
+  try { return res.json({ success: true, parcels: operationsJson(await listOperationsParcels({ status: req.query.status })) }); }
   catch (error) { return fail(res, error); }
 };
 
@@ -168,8 +177,9 @@ export const saveProduct = async (req, res) => {
     const body = req.body || {};
     const name = String(body.name || "").trim();
     const slug = slugify(body.slug || name);
-    if (name.length < 2 || name.length > 160 || !slug || !body.categoryId || String(body.unit || "").trim().length > 40) return res.status(400).json({ success: false, message: "Product details are invalid." });
-    const data = { name, slug, description: String(body.description || "").slice(0, 2000), image: String(body.image || "").slice(0, 2000), categoryId: String(body.categoryId), unit: String(body.unit).trim(), brand: String(body.brand || "").slice(0, 120) || null, isActive: body.isActive !== false };
+    const unit = String(body.unit ?? "").trim();
+    if (name.length < 2 || name.length > 160 || !slug || !body.categoryId || !unit || unit.length > 40) return res.status(400).json({ success: false, message: "Product details are invalid. Name, category, and unit are required." });
+    const data = { name, slug, description: String(body.description || "").slice(0, 2000), image: String(body.image || "").slice(0, 2000), categoryId: String(body.categoryId), unit, brand: String(body.brand || "").slice(0, 120) || null, isActive: body.isActive !== false };
     const product = req.params.productId ? await prisma.shoppingProduct.update({ where: { id: req.params.productId }, data }) : await prisma.shoppingProduct.create({ data });
     return res.status(req.params.productId ? 200 : 201).json({ success: true, product });
   } catch (error) { return fail(res, error); }
