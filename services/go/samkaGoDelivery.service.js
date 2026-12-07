@@ -122,6 +122,19 @@ export async function dispatchGoSamkaDelivery(id) {
   }
 }
 
+export async function pushGoSamkaPickupCode({ externalDeliveryId, pickupCode, orderReference, pickupName, expiresAt }) {
+  if (!externalDeliveryId) return { delivered: 0 };
+  return request(`/api/source-deliveries/${externalDeliveryId}/pickup-code-notification?source=${SOURCE}`, {
+    method: "POST",
+    body: JSON.stringify({
+      pickupCode: String(pickupCode || ""),
+      orderReference: orderReference || null,
+      pickupName: pickupName || null,
+      expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
+    }),
+  });
+}
+
 export async function processGoSamkaLogistics(limit = 20) {
   if (String(process.env.DELIVERY_PROVIDER || "").toLowerCase() !== "samka") return { dispatched: 0, failed: 0 };
   const [shops, sends] = await Promise.all([

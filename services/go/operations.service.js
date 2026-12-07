@@ -4,7 +4,7 @@ import { syncShoppingBranchPoint } from "../postgres/geography.js";
 import { toGoJson } from "./shopping.service.js";
 import { sendNotification } from "../notification.service.js";
 import { issueGoVerificationCode } from "./verification.service.js";
-import { queueGoSamkaDelivery } from "./samkaGoDelivery.service.js";
+import { pushGoSamkaPickupCode, queueGoSamkaDelivery } from "./samkaGoDelivery.service.js";
 import { idOrLegacyWhere } from "./identity.util.js";
 import { ensureGoFulfillmentSchema } from "./goSchemaEnsure.js";
 import { syncPendingSourceCreditsForOrder } from "./fulfillmentSource.service.js";
@@ -358,17 +358,19 @@ export async function sendPickupCodeToAssignedRider(identity, orderId) {
     expiresInMinutes: 60,
   });
   const pickupName = order.pickupPointMode !== "branch" && order.pickupSource?.name ? order.pickupSource.name : (order.branch?.name || "MelaChow Go");
-  await sendNotification(
-    assignedRiderId,
-    "general",
-    {
-      title: `Pickup Code for ${order.orderReference}`,
-      body: `Use pickup code ${issued.code} at ${pickupName}.`,
-      orderId: order.id,
+  let samkaPushResult = null;
+  if (order.logistics?.externalDeliveryId) {
+    samkaPushResult = await pushGoSamkaPickupCode({
+      externalDeliveryId: order.logistics.externalDeliveryId,
       pickupCode: issued.code,
-    },
-    "rider"
-  ).catch(() => null);
+      orderReference: order.orderReference,
+      pickupName,
+      expiresAt: issued.expiresAt,
+    }).catch((err) => {
+      console.warn("[GoOperations] Samka pickup code push failed:", err?.message);
+      return null;
+    });
+  }
   await prisma.goAuditEvent.create({
     data: {
       actorId: admin.id,
@@ -376,10 +378,10 @@ export async function sendPickupCodeToAssignedRider(identity, orderId) {
       action: "go.pickup_code.sent_to_rider",
       entityType: "ShoppingOrder",
       entityId: order.id,
-      details: { assignedRiderId, pickupName, expiresAt: issued.expiresAt.toISOString() },
+      details: { assignedRiderId, pickupName, deliveredDevices: samkaPushResult?.delivered ?? 0, expiresAt: issued.expiresAt.toISOString() },
     },
   }).catch(() => null);
-  return { ...issued, assignedRiderId, sent: true };
+  return { ...issued, assignedRiderId, sent: true, deliveredDevices: samkaPushResult?.delivered ?? 0 };
 }
 
 export async function updateOrderPickupConfig(identity, orderId, body = {}) {
