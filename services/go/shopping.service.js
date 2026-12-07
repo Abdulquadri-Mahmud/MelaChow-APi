@@ -5,6 +5,7 @@ import { getPlatformConfig } from "../platformConfig.service.js";
 import { getPostgisBranchDistancesFromAddress } from "../postgres/geography.js";
 import { quoteGoDelivery } from "./pricing.service.js";
 import { ensureGoProductVariantsColumn } from "./goSchemaEnsure.js";
+import { recordGoDemandBlocker } from "./demandTracking.service.js";
 import { idOrLegacyWhere } from "./identity.util.js";
 
 const terminalStatuses = ["delivered", "cancelled", "refunded"];
@@ -51,7 +52,7 @@ const ownedAddress = async (customerId, addressId) => {
   return address;
 };
 
-async function selectBranch(address, items) {
+async function selectBranch(address, items, customer = null) {
   const branches = await prisma.shoppingBranch.findMany({
     where: { operationalStatus: "active" },
     include: {
@@ -59,29 +60,94 @@ async function selectBranch(address, items) {
       products: { where: { product: { isActive: true } }, select: { productId: true, availabilityStatus: true, price: true } },
     },
   });
-  if (!branches.length) throw Object.assign(new Error("No active MelaChow Go branch can serve this address yet."), { statusCode: 409 });
+  if (!branches.length) {
+    recordGoDemandBlocker({ customer, address, items, reasonCode: "no_active_branch" });
+    throw Object.assign(
+      new Error("MelaChow Go Shop is currently unavailable in your area. Please check back shortly."),
+      { statusCode: 409, reasonCode: "no_active_branch" }
+    );
+  }
   const distances = await getPostgisBranchDistancesFromAddress({ addressId: address.id, branchIds: branches.map((row) => row.id) });
   const ranked = [];
+  const skipReasons = { badCoords: 0, outOfRange: 0, noAgent: 0, atCapacity: 0, unavailableItems: 0 };
+  let nearestAny = null;
+  let nearestNoAgent = null;
+  let nearestAtCapacity = null;
+  let nearestUnavailable = null;
+  let missingProductIdsForNearest = [];
+
   for (const branch of branches) {
     const distanceMeters = distances.get(branch.id);
-    if (!Number.isInteger(distanceMeters)) continue;
+    if (!Number.isInteger(distanceMeters)) {
+      skipReasons.badCoords += 1;
+      continue;
+    }
     const radiusKm = Number(branch.coverage?.radiusKm);
-    const maxDistance = Number.isFinite(radiusKm) && radiusKm > 0 ? radiusKm * 1000 : 15000;
-    if (distanceMeters > maxDistance || branch.agents.length === 0) continue;
+    const effectiveRadiusKm = Number.isFinite(radiusKm) && radiusKm > 0 ? radiusKm : 15;
+    const maxDistance = effectiveRadiusKm * 1000;
+    const branchSummary = { id: branch.id, name: branch.name, distanceMeters, radiusKm: effectiveRadiusKm, capacity: branch.capacity };
+    if (!nearestAny || distanceMeters < nearestAny.distanceMeters) nearestAny = branchSummary;
+
+    if (distanceMeters > maxDistance) {
+      skipReasons.outOfRange += 1;
+      continue;
+    }
+    if (branch.agents.length === 0) {
+      skipReasons.noAgent += 1;
+      if (!nearestNoAgent || distanceMeters < nearestNoAgent.distanceMeters) nearestNoAgent = branchSummary;
+      continue;
+    }
     const activeOrders = await prisma.shoppingOrder.count({ where: { branchId: branch.id, status: { in: activeStatuses } } });
-    if (activeOrders >= branch.capacity) continue;
+    if (activeOrders >= branch.capacity) {
+      skipReasons.atCapacity += 1;
+      const capSummary = { ...branchSummary, activeOrders };
+      if (!nearestAtCapacity || distanceMeters < nearestAtCapacity.distanceMeters) nearestAtCapacity = capSummary;
+      continue;
+    }
     const prices = new Map(branch.products.map((item) => [item.productId, item]));
     const catalogueItems = items.filter((item) => item.productId);
-    const servableProducts = catalogueItems.filter((item) => {
+    const missingItems = catalogueItems.filter((item) => {
       const bp = prices.get(item.productId);
-      return bp && bp.availabilityStatus !== "unavailable";
-    }).length;
-    if (catalogueItems.length > 0 && servableProducts < catalogueItems.length) continue;
+      return !bp || bp.availabilityStatus === "unavailable";
+    });
+    if (catalogueItems.length > 0 && missingItems.length > 0) {
+      skipReasons.unavailableItems += 1;
+      if (!nearestUnavailable || distanceMeters < nearestUnavailable.distanceMeters) {
+        nearestUnavailable = branchSummary;
+        missingProductIdsForNearest = [...new Set(missingItems.map((m) => m.productId))];
+      }
+      continue;
+    }
     const availableProducts = catalogueItems.filter((item) => prices.get(item.productId)?.availabilityStatus === "available").length;
     ranked.push({ branch, distanceMeters, availableProducts, prices });
   }
   ranked.sort((a, b) => b.availableProducts - a.availableProducts || a.distanceMeters - b.distanceMeters);
-  if (!ranked.length) throw Object.assign(new Error("No active branch with capacity and available staff can serve this order. Please try again later."), { statusCode: 409 });
+  if (!ranked.length) {
+    let message = "MelaChow Go Shop is temporarily unavailable for this address. Please try again shortly.";
+    let reasonCode = "branch_unavailable";
+    let nearestBranch = nearestAny;
+    let missingItems = [];
+    if (skipReasons.unavailableItems > 0) {
+      message = "One or more items in your cart aren't currently available at the hub nearest to your address.";
+      reasonCode = "items_unavailable_at_branch";
+      nearestBranch = nearestUnavailable || nearestAny;
+      missingItems = missingProductIdsForNearest;
+    } else if (skipReasons.atCapacity > 0) {
+      message = "Our personal shoppers are very busy right now. Please try again in a few minutes.";
+      reasonCode = "branch_at_capacity";
+      nearestBranch = nearestAtCapacity || nearestAny;
+    } else if (skipReasons.noAgent > 0) {
+      message = "Our personal shoppers are currently offline in your area. Please check back shortly.";
+      reasonCode = "no_active_agent";
+      nearestBranch = nearestNoAgent || nearestAny;
+    } else if (skipReasons.outOfRange > 0) {
+      message = "Your delivery address is outside our current MelaChow Go delivery zone.";
+      reasonCode = "address_out_of_range";
+      nearestBranch = nearestAny;
+    }
+    recordGoDemandBlocker({ customer, address, items, reasonCode, nearestBranch, missingItems });
+    throw Object.assign(new Error(message), { statusCode: 409, reasonCode });
+  }
   return ranked[0];
 }
 
@@ -148,7 +214,7 @@ export async function createShoppingOrder({ tokenUserId, body }) {
   }
   const address = await ownedAddress(customer.id, body.addressId);
   const items = validateRequestedItems(body.items);
-  const selected = await selectBranch(address, items);
+  const selected = await selectBranch(address, items, customer);
   const byId = new Map();
   for (const item of items) if (item.productId) byId.set(item.productId, item);
   const products = byId.size ? await prisma.shoppingProduct.findMany({ where: { id: { in: [...byId.keys()] }, isActive: true } }) : [];

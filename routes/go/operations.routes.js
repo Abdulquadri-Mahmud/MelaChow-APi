@@ -42,6 +42,7 @@ operations.get("/agents", requireGoPermission("shopping.agents.manage"), control
 operations.put("/agents", requireGoPermission("shopping.agents.manage"), controller.saveAgent);
 operations.get("/pricing", requireGoPermission("shopping.branches.manage"), controller.getPricingPolicies);
 operations.put("/pricing/:service", requireGoPermission("shopping.branches.manage"), controller.savePricingPolicy);
+operations.get("/demand-alerts", requireGoPermission("shopping.orders.view"), controller.demandAlerts);
 
 const router = express.Router();
 router.use("/agent", agent);

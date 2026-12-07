@@ -6,8 +6,11 @@ const requiredPolicyFields = ["baseFee", "includedDistanceMeters", "perKilometer
 export async function getGoPricingPolicy(service) {
   const policy = await prisma.goPricingPolicy.findUnique({ where: { service } });
   if (!policy?.isEnabled || requiredPolicyFields.some((key) => policy[key] === null || policy[key] === undefined)) {
-    const error = new Error(`${service === "SEND" ? "Send" : "Shop"} pricing is not configured yet.`);
+    const error = new Error(
+      `MelaChow Go ${service === "SEND" ? "Send" : "Shop"} is temporarily unavailable right now. Please check back shortly.`
+    );
     error.statusCode = 503;
+    error.reasonCode = "pricing_policy_disabled";
     throw error;
   }
   if (policy.maximumFee < policy.minimumFee || policy.perKilometerFee < 0n || policy.serviceFee < 0n) {

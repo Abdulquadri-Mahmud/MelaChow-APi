@@ -24,6 +24,7 @@ import {
 import { syncShoppingBranchPoint } from "../../services/postgres/geography.js";
 import { listGoDeliveryIssues, resolveGoDeliveryIssue } from "../../services/go/deliveryIssue.service.js";
 import { ensureGoProductVariantsColumn } from "../../services/go/goSchemaEnsure.js";
+import { listGoDemandAlerts } from "../../services/go/demandTracking.service.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const safeUuid = (value) => (value && UUID_REGEX.test(String(value)) ? String(value) : null);
@@ -384,5 +385,15 @@ export const savePricingPolicy = async (req, res) => {
     }).catch((auditErr) => console.warn("[GoOperations] Pricing audit log skipped:", auditErr?.message));
 
     return res.json({ success: true, policy: operationsJson(policy) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const demandAlerts = async (req, res) => {
+  try {
+    const data = await listGoDemandAlerts({
+      reason: req.query?.reason ? String(req.query.reason) : "ALL",
+      limit: req.query?.limit ? Number(req.query.limit) : 100,
+    });
+    return res.json({ success: true, ...data });
   } catch (error) { return fail(res, error); }
 };
