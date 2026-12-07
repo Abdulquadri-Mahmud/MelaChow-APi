@@ -288,7 +288,7 @@ export async function issueAgentPickupCode(identity, orderId) {
   });
 }
 
-export async function issueMarketerPickupCode(identity, orderId) {
+export async function issueMarketerPickupCode(identity, orderId, { forceReissue = false } = {}) {
   await ensureGoFulfillmentSchema();
   const admin = await resolveAdminId(identity);
   const role = String(identity?.role || "");
@@ -300,7 +300,14 @@ export async function issueMarketerPickupCode(identity, orderId) {
   if (["cancelled", "refunded", "delivered"].includes(order.status)) {
     throw Object.assign(new Error("Cannot issue a pickup code for a closed order."), { statusCode: 409 });
   }
-  return issueGoVerificationCode({
+  const existingAddr = order.deliveryAddress && typeof order.deliveryAddress === "object" ? order.deliveryAddress : {};
+  if (existingAddr.marketerDispatchedAt && !forceReissue) {
+    throw Object.assign(
+      new Error("This order and its pickup code were already sent to the marketer. Avoid re-sending so the marketer does not pack twice or use a revoked code."),
+      { statusCode: 409, code: "ALREADY_SENT_TO_MARKETER" }
+    );
+  }
+  const issued = await issueGoVerificationCode({
     sourceOrderId: order.id,
     service: "SHOP",
     codeType: "pickup",
@@ -309,6 +316,17 @@ export async function issueMarketerPickupCode(identity, orderId) {
     assignedRiderId: order.logistics?.assignedRiderId || null,
     expiresInMinutes: 240,
   });
+  await prisma.shoppingOrder.update({
+    where: { id: order.id },
+    data: {
+      deliveryAddress: {
+        ...existingAddr,
+        marketerDispatchedAt: new Date().toISOString(),
+        marketerDispatchedBy: admin.id,
+      },
+    },
+  });
+  return { ...issued, marketerDispatchedAt: new Date().toISOString() };
 }
 
 export async function sendPickupCodeToAssignedRider(identity, orderId) {
