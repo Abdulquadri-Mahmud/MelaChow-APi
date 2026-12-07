@@ -3,6 +3,7 @@ import multer from "multer";
 import { agentOrOperationsAuth, adminAuth } from "../../middleware/adminAuth.js";
 import { requireGoPermission } from "../../middleware/goPermissions.js";
 import * as controller from "../../controller/go/operations.controller.js";
+import { getBankList, resolveAccount } from "../../controller/wallet/bankAccount.controller.js";
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 }, fileFilter: (_req, file, cb) => {
   if (["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) return cb(null, true);
@@ -40,6 +41,8 @@ operations.patch("/sources/:sourceId", requireGoPermission("shopping.branches.ma
 operations.post("/sources/bulk-assign-products", requireGoPermission("shopping.products.manage"), controller.bulkAssignSourceProducts);
 operations.get("/sources/:sourceId/ledger", requireGoPermission("shopping.orders.view"), controller.fulfillmentSourceLedger);
 operations.post("/sources/:sourceId/settle", requireGoPermission("shopping.float.allocate"), controller.settleFulfillmentSourcePayout);
+operations.get("/banks", requireGoPermission("shopping.branches.manage"), getBankList);
+operations.get("/resolve-bank-account", requireGoPermission("shopping.branches.manage"), resolveAccount);
 operations.get("/branches", requireGoPermission("shopping.orders.view"), controller.branches);
 operations.post("/branches", requireGoPermission("shopping.branches.manage"), controller.createBranch);
 operations.patch("/branches/:branchId", requireGoPermission("shopping.branches.manage"), controller.updateBranch);
