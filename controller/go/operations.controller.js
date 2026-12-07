@@ -23,6 +23,7 @@ import {
 } from "../../services/go/operations.service.js";
 import { syncShoppingBranchPoint } from "../../services/postgres/geography.js";
 import { listGoDeliveryIssues, resolveGoDeliveryIssue } from "../../services/go/deliveryIssue.service.js";
+import { ensureGoProductVariantsColumn } from "../../services/go/goSchemaEnsure.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const safeUuid = (value) => (value && UUID_REGEX.test(String(value)) ? String(value) : null);
@@ -176,6 +177,7 @@ export const saveCategory = async (req, res) => {
 
 export const products = async (req, res) => {
   try {
+    await ensureGoProductVariantsColumn();
     const rows = await prisma.shoppingProduct.findMany({ include: { category: { select: { id: true, name: true } }, branchProducts: { include: { branch: { select: { id: true, name: true } } } } }, orderBy: { createdAt: "desc" }, take: 250 });
     return res.json({ success: true, products: operationsJson(rows) });
   } catch (error) { return fail(res, error); }
@@ -210,6 +212,7 @@ const sanitizeProductVariants = (rawVariants) => {
 
 export const saveProduct = async (req, res) => {
   try {
+    await ensureGoProductVariantsColumn();
     const body = req.body || {};
     const name = String(body.name || "").trim();
     const slug = slugify(body.slug || name);

@@ -4,6 +4,7 @@ import prisma from "../../config/prisma.js";
 import { getPlatformConfig } from "../platformConfig.service.js";
 import { getPostgisBranchDistancesFromAddress } from "../postgres/geography.js";
 import { quoteGoDelivery } from "./pricing.service.js";
+import { ensureGoProductVariantsColumn } from "./goSchemaEnsure.js";
 import { idOrLegacyWhere } from "./identity.util.js";
 
 const terminalStatuses = ["delivered", "cancelled", "refunded"];
@@ -122,6 +123,7 @@ export async function listShoppingCategories() {
 }
 
 export async function listShoppingProducts({ q = "", categoryId = null, branchId = null, limit = 40, cursor = null } = {}) {
+  await ensureGoProductVariantsColumn();
   const take = Math.min(100, Math.max(1, Number(limit) || 40));
   return prisma.shoppingProduct.findMany({
     where: {
@@ -135,6 +137,7 @@ export async function listShoppingProducts({ q = "", categoryId = null, branchId
 }
 
 export async function createShoppingOrder({ tokenUserId, body }) {
+  await ensureGoProductVariantsColumn();
   const customer = await customerIdentity(tokenUserId);
   const idempotencyKey = String(body.idempotencyKey || "").trim();
   if (idempotencyKey.length < 8 || idempotencyKey.length > 160) throw Object.assign(new Error("A valid checkout idempotency key is required."), { statusCode: 400 });
