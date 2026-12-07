@@ -34,6 +34,7 @@ import { adminReconcileShoppingPayment } from "../../services/go/shopping.servic
 import { adminReconcileParcelPayment } from "../../services/go/parcel.service.js";
 import {
   bulkAssignProductsToSource,
+  getGoFinanceSummary,
   listFulfillmentSources,
   listSourceLedger,
   saveFulfillmentSource,
@@ -533,5 +534,15 @@ export const updateOrderPickupSource = async (req, res) => {
   try {
     const order = await updateOrderPickupConfig(req.admin, req.params.orderId, req.body || {});
     return res.json({ success: true, order: operationsJson(order) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const goFinanceSummary = async (req, res) => {
+  try {
+    const data = await getGoFinanceSummary({
+      branchId: req.query?.branchId || null,
+      days: req.query?.days ? Number(req.query.days) : 90,
+    });
+    return res.json({ success: true, ...operationsJson(data) });
   } catch (error) { return fail(res, error); }
 };

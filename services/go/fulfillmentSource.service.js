@@ -395,3 +395,220 @@ export async function reversePendingSourceCreditsForOrder(tx, orderId, reason = 
     }
   }
 }
+
+/**
+ * CFO-grade financial summary for MelaChow Go (Shop + Send + Marketer Wallets + Escrow + Refunds + Floats).
+ * Strictly for super-admin and finance-admin.
+ */
+export async function getGoFinanceSummary({ branchId = null, days = 90 } = {}) {
+  await ensureGoFulfillmentSchema();
+  const windowDays = Math.min(365, Math.max(1, Number(days) || 90));
+  const since = new Date(Date.now() - windowDays * 24 * 60 * 60_000);
+  const branchFilter = branchId ? { branchId: String(branchId) } : {};
+
+  const [branches, sources, shopOrders, parcelOrders, floats] = await Promise.all([
+    prisma.shoppingBranch.findMany({ select: { id: true, name: true, operationalStatus: true }, orderBy: { name: "asc" } }),
+    prisma.goFulfillmentSource.findMany({
+      where: { ...branchFilter },
+      include: {
+        branch: { select: { id: true, name: true } },
+        _count: { select: { branchProducts: true, pickupOrders: true } },
+      },
+      orderBy: [{ availableBalanceKobo: "desc" }, { pendingBalanceKobo: "desc" }, { name: "asc" }],
+    }),
+    prisma.shoppingOrder.findMany({
+      where: { ...branchFilter, createdAt: { gte: since } },
+      include: {
+        branch: { select: { id: true, name: true } },
+        pickupSource: { select: { id: true, name: true, sourceType: true } },
+        customer: { select: { id: true, fullName: true, firstname: true, lastname: true, phone: true } },
+      },
+      orderBy: { createdAt: "desc" },
+      take: 250,
+    }),
+    prisma.parcelOrder.findMany({
+      where: { createdAt: { gte: since } },
+      include: {
+        customer: { select: { id: true, fullName: true, firstname: true, lastname: true, phone: true } },
+      },
+      orderBy: { createdAt: "desc" },
+      take: 250,
+    }),
+    prisma.shoppingFloat.findMany({
+      where: { allocatedAt: { gte: since } },
+      include: {
+        shoppingOrder: { select: { id: true, orderReference: true, status: true, branchId: true } },
+        agent: { include: { admin: { select: { id: true, name: true, email: true } }, branch: { select: { id: true, name: true } } } },
+      },
+      orderBy: { allocatedAt: "desc" },
+      take: 100,
+    }),
+  ]);
+
+  const escrowStatuses = new Set(["confirmed", "assigned", "shopping", "awaiting_customer_approval", "shopping_complete", "rider_assigned", "picked_up", "in_transit"]);
+
+  let shopGrossRevenueKobo = 0n;
+  let sendGrossRevenueKobo = 0n;
+  let totalCollectedKobo = 0n;
+  let customerEscrowHeldKobo = 0n;
+  let totalRefundedKobo = 0n;
+  let paidShopOrderCount = 0;
+  let paidSendOrderCount = 0;
+  let activeEscrowOrderCount = 0;
+
+  const revenueOrders = [];
+  const refundRows = [];
+
+  for (const o of shopOrders) {
+    const isPaid = ["paid", "partially_refunded", "refunded"].includes(o.paymentStatus);
+    const serviceFee = o.serviceFee || 0n;
+    const deliveryFee = o.deliveryFee || 0n;
+    const budget = o.authorisedShoppingBudget || 0n;
+    const actualSpent = o.actualPurchaseAmount || 0n;
+    const refunded = o.amountRefunded || 0n;
+    const collected = o.totalPaid || 0n;
+    const platformRev = o.status === "cancelled" || o.paymentStatus === "refunded" ? 0n : serviceFee + deliveryFee;
+
+    if (isPaid && o.paymentStatus !== "refunded" && o.status !== "cancelled") {
+      paidShopOrderCount += 1;
+      shopGrossRevenueKobo += platformRev;
+      totalCollectedKobo += collected;
+    }
+    if (o.paymentStatus === "paid" && escrowStatuses.has(o.status)) {
+      customerEscrowHeldKobo += budget;
+      activeEscrowOrderCount += 1;
+    }
+    if (refunded > 0n) {
+      totalRefundedKobo += refunded;
+      const addr = o.deliveryAddress && typeof o.deliveryAddress === "object" ? o.deliveryAddress : {};
+      refundRows.push({
+        id: `shop-${o.id}`,
+        orderId: o.id,
+        service: "SHOP",
+        orderReference: o.orderReference,
+        customerName: o.customer?.fullName || [o.customer?.firstname, o.customer?.lastname].filter(Boolean).join(" ") || "Customer",
+        branchName: o.branch?.name || "—",
+        refundedKobo: refunded,
+        reason: addr.cancellationReason === "action_of_customer"
+          ? "Action of Customer (All updated items rejected)"
+          : o.status === "cancelled"
+            ? "Order Cancelled"
+            : "Unused Shopping Budget / Skipped Item",
+        createdAt: o.updatedAt || o.createdAt,
+      });
+    }
+
+    if (isPaid) {
+      revenueOrders.push({
+        id: o.id,
+        service: "SHOP",
+        orderReference: o.orderReference,
+        status: o.status,
+        paymentStatus: o.paymentStatus,
+        customerName: o.customer?.fullName || [o.customer?.firstname, o.customer?.lastname].filter(Boolean).join(" ") || "Customer",
+        branchId: o.branchId,
+        branchName: o.branch?.name || "—",
+        sourceName: o.pickupSource?.name || "Branch / Agent",
+        totalCollectedKobo: collected,
+        shoppingBudgetKobo: budget,
+        actualSpentKobo: actualSpent,
+        serviceFeeKobo: serviceFee,
+        deliveryFeeKobo: deliveryFee,
+        platformRevenueKobo: platformRev,
+        refundedKobo: refunded,
+        createdAt: o.createdAt,
+      });
+    }
+  }
+
+  for (const p of parcelOrders) {
+    const isPaid = ["paid", "partially_refunded", "refunded"].includes(p.paymentStatus);
+    const serviceFee = p.serviceFee || 0n;
+    const deliveryFee = p.deliveryFee || 0n;
+    const collected = isPaid ? (p.quotedTotal || serviceFee + deliveryFee) : 0n;
+    const refunded = p.amountRefunded || 0n;
+    const platformRev = p.status === "cancelled" || p.paymentStatus === "refunded" ? 0n : serviceFee + deliveryFee;
+
+    if (isPaid && p.paymentStatus !== "refunded" && p.status !== "cancelled") {
+      paidSendOrderCount += 1;
+      sendGrossRevenueKobo += platformRev;
+      totalCollectedKobo += collected;
+    }
+    if (refunded > 0n) {
+      totalRefundedKobo += refunded;
+      refundRows.push({
+        id: `send-${p.id}`,
+        orderId: p.id,
+        service: "SEND",
+        orderReference: p.orderReference,
+        customerName: p.customer?.fullName || p.senderName || "Customer",
+        branchName: "Go Send",
+        refundedKobo: refunded,
+        reason: "Parcel Cancellation / Delivery Refund",
+        createdAt: p.updatedAt || p.createdAt,
+      });
+    }
+    if (isPaid) {
+      revenueOrders.push({
+        id: p.id,
+        service: "SEND",
+        orderReference: p.orderReference,
+        status: p.status,
+        paymentStatus: p.paymentStatus,
+        customerName: p.customer?.fullName || p.senderName || "Customer",
+        branchId: null,
+        branchName: "Go Send",
+        sourceName: p.senderName || "Direct Pickup",
+        totalCollectedKobo: collected,
+        shoppingBudgetKobo: 0n,
+        actualSpentKobo: 0n,
+        serviceFeeKobo: serviceFee,
+        deliveryFeeKobo: deliveryFee,
+        platformRevenueKobo: platformRev,
+        refundedKobo: refunded,
+        createdAt: p.createdAt,
+      });
+    }
+  }
+
+  revenueOrders.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  refundRows.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+  let marketerPendingKobo = 0n;
+  let marketerAvailableKobo = 0n;
+  let marketerSettledKobo = 0n;
+  for (const s of sources) {
+    if (PAYABLE_SOURCE_TYPES.has(s.sourceType)) {
+      marketerPendingKobo += s.pendingBalanceKobo || 0n;
+      marketerAvailableKobo += s.availableBalanceKobo || 0n;
+      marketerSettledKobo += s.totalPaidOutKobo || 0n;
+    }
+  }
+
+  const filteredFloats = branchId
+    ? floats.filter((f) => f.shoppingOrder?.branchId === String(branchId))
+    : floats;
+
+  return {
+    windowDays,
+    kpis: {
+      totalGrossRevenueKobo: shopGrossRevenueKobo + sendGrossRevenueKobo,
+      shopGrossRevenueKobo,
+      sendGrossRevenueKobo,
+      totalCollectedKobo,
+      customerEscrowHeldKobo,
+      marketerPendingKobo,
+      marketerAvailableKobo,
+      marketerSettledKobo,
+      totalRefundedKobo,
+      paidShopOrderCount,
+      paidSendOrderCount,
+      activeEscrowOrderCount,
+    },
+    branches,
+    sources: sources.filter((s) => PAYABLE_SOURCE_TYPES.has(s.sourceType)),
+    orders: revenueOrders,
+    refunds: refundRows,
+    floats: filteredFloats,
+  };
+}
