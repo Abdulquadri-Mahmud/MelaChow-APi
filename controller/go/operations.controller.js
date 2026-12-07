@@ -25,6 +25,8 @@ import { syncShoppingBranchPoint } from "../../services/postgres/geography.js";
 import { listGoDeliveryIssues, resolveGoDeliveryIssue } from "../../services/go/deliveryIssue.service.js";
 import { ensureGoProductVariantsColumn } from "../../services/go/goSchemaEnsure.js";
 import { listGoDemandAlerts } from "../../services/go/demandTracking.service.js";
+import { adminReconcileShoppingPayment } from "../../services/go/shopping.service.js";
+import { adminReconcileParcelPayment } from "../../services/go/parcel.service.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const safeUuid = (value) => (value && UUID_REGEX.test(String(value)) ? String(value) : null);
@@ -395,5 +397,16 @@ export const demandAlerts = async (req, res) => {
       limit: req.query?.limit ? Number(req.query.limit) : 100,
     });
     return res.json({ success: true, ...data });
+  } catch (error) { return fail(res, error); }
+};
+
+export const verifyOrderPayment = async (req, res) => {
+  try {
+    const service = String(req.body?.service || req.query?.service || "shop").toLowerCase();
+    const result =
+      service === "send"
+        ? await adminReconcileParcelPayment(req.params.orderId)
+        : await adminReconcileShoppingPayment(req.params.orderId);
+    return res.json({ success: true, ...operationsJson(result) });
   } catch (error) { return fail(res, error); }
 };

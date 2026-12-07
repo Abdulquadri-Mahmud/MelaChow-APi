@@ -28,6 +28,7 @@ operations.post("/delivery-issues/:service/:orderId/resolve", requireGoPermissio
 operations.get("/orders/:orderId/receipts", requireGoPermission("shopping.receipts.view"), controller.orderReceipts);
 operations.post("/orders/:orderId/assign", requireGoPermission("shopping.orders.assign"), controller.assignOrder);
 operations.post("/orders/:orderId/float", requireGoPermission("shopping.float.allocate"), controller.allocateFloat);
+operations.post("/orders/:orderId/verify-payment", requireGoPermission("shopping.orders.view"), controller.verifyOrderPayment);
 operations.get("/branches", requireGoPermission("shopping.orders.view"), controller.branches);
 operations.post("/branches", requireGoPermission("shopping.branches.manage"), controller.createBranch);
 operations.patch("/branches/:branchId", requireGoPermission("shopping.branches.manage"), controller.updateBranch);

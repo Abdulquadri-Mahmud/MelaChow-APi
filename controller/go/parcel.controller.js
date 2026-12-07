@@ -1,4 +1,5 @@
 import {
+  adminReconcileParcelPayment,
   createParcelOrder,
   getCustomerParcelOrder,
   getCustomerParcelOrders,
@@ -38,6 +39,14 @@ export const verifyPayment = async (req, res) => {
     const order = await verifyParcelPayment({ tokenUserId: req.userId, reference: req.params.reference });
     if (!order) return res.status(404).json({ success: false, message: "Go payment reference was not found." });
     return res.json({ success: true, order: toGoJson(order) });
+  } catch (error) { return respondError(res, error); }
+};
+
+export const verifyOrderPayment = async (req, res) => {
+  try {
+    await getCustomerParcelOrder(req.userId, req.params.orderId);
+    const result = await adminReconcileParcelPayment(req.params.orderId);
+    return res.json({ success: true, ...toGoJson(result) });
   } catch (error) { return respondError(res, error); }
 };
 

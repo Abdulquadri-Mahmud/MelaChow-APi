@@ -4,6 +4,7 @@ import { getCustomerGoVerificationCode } from "../../services/go/verification.se
 import { cancelCustomerGoOrder } from "../../services/go/cancellation.service.js";
 import { verifyParcelPayment } from "../../services/go/parcel.service.js";
 import {
+  adminReconcileShoppingPayment,
   createShoppingOrder,
   getCustomerShoppingOrder,
   getCustomerShoppingOrders,
@@ -55,6 +56,14 @@ export const verifyPayment = async (req, res) => {
     const order = await verifyShoppingPayment({ tokenUserId: req.userId, reference: req.params.reference });
     if (!order) return res.status(404).json({ success: false, message: "Go payment reference was not found." });
     return res.json({ success: true, order: toGoJson(order) });
+  } catch (error) { return respondError(res, error); }
+};
+
+export const verifyOrderPayment = async (req, res) => {
+  try {
+    await getCustomerShoppingOrder(req.userId, req.params.orderId);
+    const result = await adminReconcileShoppingPayment(req.params.orderId);
+    return res.json({ success: true, ...toGoJson(result) });
   } catch (error) { return respondError(res, error); }
 };
 

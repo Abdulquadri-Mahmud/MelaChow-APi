@@ -188,6 +188,41 @@ export async function verifyParcelPayment({ tokenUserId, reference }) {
   return finalizeParcelPayment(String(reference), response.data?.data, "customer_verify");
 }
 
+export async function adminReconcileParcelPayment(orderId) {
+  const order = await prisma.parcelOrder.findUnique({ where: { id: String(orderId) } });
+  if (!order) throw Object.assign(new Error("Send parcel order not found."), { statusCode: 404 });
+  if (order.paymentStatus === "paid") return { alreadyPaid: true, order };
+  const attempts = await prisma.paymentAttempt.findMany({
+    where: { parcelOrderId: order.id, provider: "paystack" },
+    orderBy: { createdAt: "desc" },
+    take: 5,
+  });
+  if (!attempts.length) {
+    throw Object.assign(new Error("No Paystack payment attempt exists for this parcel order."), { statusCode: 404 });
+  }
+  let lastStatus = "unpaid";
+  for (const attempt of attempts) {
+    try {
+      const response = await axios.get(
+        `https://api.paystack.co/transaction/verify/${encodeURIComponent(attempt.reference)}`,
+        { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` }, timeout: 15000 }
+      );
+      const payData = response.data?.data;
+      lastStatus = String(payData?.status || "unknown");
+      if (payData?.status === "success") {
+        const updated = await finalizeParcelPayment(attempt.reference, payData, "admin_reconcile");
+        return { alreadyPaid: false, reference: attempt.reference, order: updated };
+      }
+    } catch (err) {
+      lastStatus = err?.response?.data?.message || err?.message || lastStatus;
+    }
+  }
+  throw Object.assign(
+    new Error(`Paystack has not confirmed payment for this parcel order yet (latest status: ${lastStatus}).`),
+    { statusCode: 409 }
+  );
+}
+
 export async function processParcelPaymentWebhook(payData) {
   const reference = String(payData?.reference || "");
   const attempt = reference ? await prisma.paymentAttempt.findUnique({ where: { reference }, select: { parcelOrderId: true } }) : null;
