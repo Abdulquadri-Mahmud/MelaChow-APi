@@ -71,7 +71,7 @@ export async function verifyGoCode({ sourceOrderId, codeType, code, assignedRide
     await tx.goVerificationCode.update({ where: { id: row.id }, data: { verifiedAt: new Date(), attempts: { increment: 1 } } });
     await tx.goAuditEvent.create({ data: { actorRole: "system", action: `go.${codeType}_code.verified`, entityType: service === "SHOP" ? "ShoppingOrder" : "ParcelOrder", entityId: id, details: { codeId: row.id, riderId: assignedRiderId || null, deliveryId: externalDeliveryId || null } } });
     return { verified: true, service, order };
-  }, { isolationLevel: "Serializable" });
+  }, { isolationLevel: "Serializable", maxWait: 10000, timeout: 20000 });
   if (result.failure) throw result.failure;
   return result;
 }
@@ -96,7 +96,7 @@ export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId
       await tx.goVerificationCode.update({ where: { id: code.id }, data: { verifiedAt: new Date() } });
       await tx.goAuditEvent.create({ data: { actorRole: "system", action: "go.pickup_code.verified", entityType: service === "SHOP" ? "ShoppingOrder" : "ParcelOrder", entityId: orderId, details: { codeId: code.id, externalDeliveryId } } });
       return updated;
-    }, { isolationLevel: "Serializable" });
+    }, { isolationLevel: "Serializable", maxWait: 10000, timeout: 20000 });
   }
   if (status === 8) {
     return prisma.$transaction(async (tx) => {

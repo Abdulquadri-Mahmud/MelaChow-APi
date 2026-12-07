@@ -699,7 +699,7 @@ export async function completeShoppingOrder(identity, orderId) {
     }
     await tx.goAuditEvent.create({ data: { actorId: admin.id, actorRole: identity.role, action: "shopping.order.completed", entityType: "ShoppingOrder", entityId: order.id, details: { actualPurchaseAmountKobo: String(actualPurchaseAmount), unusedBudgetRefundKobo: String(unused), receiptAmountKobo: String(receiptAmount), isSourceFulfilled } } });
     return updated;
-  }, { isolationLevel: "Serializable" });
+  }, { isolationLevel: "Serializable", maxWait: 10000, timeout: 25000 });
 }
 
 export async function bulkCompleteShoppingOrders(identity, orderIds = []) {

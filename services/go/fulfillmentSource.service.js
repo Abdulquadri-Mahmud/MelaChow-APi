@@ -229,7 +229,7 @@ export async function settleSourcePayout(identity, sourceId, { amountKobo = null
       },
     });
     return { source: updatedSource, entry };
-  }, { isolationLevel: "Serializable" });
+  }, { isolationLevel: "Serializable", maxWait: 10000, timeout: 20000 });
 }
 
 /**
