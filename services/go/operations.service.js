@@ -278,6 +278,9 @@ export async function updateShoppingItem(identity, orderId, itemId, body) {
     if (!order) throw Object.assign(new Error("Shopping order not found."), { statusCode: 404 });
     const item = order.items.find((row) => row.id === String(itemId));
     if (!item) throw Object.assign(new Error("Shopping item not found."), { statusCode: 404 });
+    if (item.productSnapshot && typeof item.productSnapshot === "object" && item.productSnapshot.customerRejected === true) {
+      throw Object.assign(new Error("This item was rejected by the customer and must not be purchased."), { statusCode: 409 });
+    }
     await assertCanProcessOrder({ admin: { ...identity, role: identity.role } }, order);
     if (order.paymentStatus !== "paid" || !["shopping", "assigned", "awaiting_customer_approval"].includes(order.status)) throw Object.assign(new Error("This order is not available for shopping updates."), { statusCode: 409 });
     const availabilityStatus = body.availabilityStatus || item.availabilityStatus;
