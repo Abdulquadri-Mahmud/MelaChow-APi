@@ -2,6 +2,7 @@ import crypto from "crypto";
 import prisma from "../../config/prisma.js";
 import { syncShoppingBranchPoint } from "../postgres/geography.js";
 import { toGoJson } from "./shopping.service.js";
+import { sendNotification } from "../notification.service.js";
 import { issueGoVerificationCode } from "./verification.service.js";
 import { queueGoSamkaDelivery } from "./samkaGoDelivery.service.js";
 import { idOrLegacyWhere } from "./identity.util.js";
@@ -302,6 +303,19 @@ export async function updateShoppingItem(identity, orderId, itemId, body) {
         const approval = await tx.shoppingApproval.create({ data: { shoppingOrderId: order.id, shoppingOrderItemId: item.id, approvalType: availabilityStatus === "unavailable" ? "unavailable_item" : itemName !== item.itemName ? "substitution" : Number(item.purchasedQuantity ?? item.requestedQuantity) !== purchasedQuantity ? "quantity_change" : "price_change", previousValue: currentProposal, proposedValue: proposed, customerId, expiryAt: new Date(Date.now() + 30 * 60_000) } });
         await tx.shoppingOrder.update({ where: { id: order.id }, data: { status: "awaiting_customer_approval" } });
         await tx.goAuditEvent.create({ data: { actorId: admin.id, actorRole: identity.role, action: "shopping.approval.requested", entityType: "ShoppingApproval", entityId: approval.id, details: { shoppingOrderId: order.id, itemId: item.id, proposedTotalKobo: String(existingTotal) } } });
+        setImmediate(() => {
+          sendNotification(
+            customerId,
+            "general",
+            {
+              title: "Action Needed: Approve Item Update",
+              body: `Your personal shopper proposed an update for ${itemName} on order ${order.orderReference}. Tap to approve or reject.`,
+              url: `/go/orders/${order.id}?type=shop`,
+              orderId: order.id,
+            },
+            "user"
+          ).catch(() => null);
+        });
         return { approvalRequired: true, approval };
       }
     }
