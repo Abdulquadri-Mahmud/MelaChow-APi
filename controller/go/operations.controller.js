@@ -1,4 +1,5 @@
 import { v2 as cloudinary } from "cloudinary";
+import { Prisma } from "../../generated/prisma/index.js";
 import prisma from "../../config/prisma.js";
 import {
   allocateShoppingFloat,
@@ -23,7 +24,15 @@ import {
 import { syncShoppingBranchPoint } from "../../services/postgres/geography.js";
 import { listGoDeliveryIssues, resolveGoDeliveryIssue } from "../../services/go/deliveryIssue.service.js";
 
-const fail = (res, error) => res.status(error.statusCode || 500).json({ success: false, message: error.message || "MelaChow Go operations request failed." });
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const safeUuid = (value) => (value && UUID_REGEX.test(String(value)) ? String(value) : null);
+const fail = (res, error) => {
+  const status = error.statusCode || 500;
+  if (status >= 500) {
+    console.error("[GoOperations] 500 error:", error);
+  }
+  return res.status(status).json({ success: false, message: error.message || "MelaChow Go operations request failed." });
+};
 const slugify = (value) => String(value || "").trim().toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 160);
 const parseKobo = (value, label, optional = false) => {
   if ((value === null || value === undefined || value === "") && optional) return null;
@@ -320,29 +329,57 @@ export const savePricingPolicy = async (req, res) => {
     if (!new Set(["SHOP", "SEND"]).has(service)) return res.status(400).json({ success: false, message: "Pricing service must be SHOP or SEND." });
     const body = req.body || {};
     const optional = (key) => parseKobo(body[key], key, true);
-    const maximumWeightGrams = body.maximumWeightGrams == null ? null : Number(body.maximumWeightGrams);
-    if (maximumWeightGrams !== null && (!Number.isInteger(maximumWeightGrams) || maximumWeightGrams < 1 || maximumWeightGrams > 100000)) return res.status(400).json({ success: false, message: "Maximum parcel weight is invalid." });
-    const data = {
-      service,
+    const rawWeight = body.maximumWeightGrams;
+    const maximumWeightGrams = rawWeight == null || rawWeight === "" ? null : Number(rawWeight);
+    if (maximumWeightGrams !== null && (!Number.isInteger(maximumWeightGrams) || maximumWeightGrams < 1 || maximumWeightGrams > 100000)) {
+      return res.status(400).json({ success: false, message: "Maximum parcel weight is invalid." });
+    }
+    const rawIncludedDist = body.includedDistanceMeters;
+    const includedDistanceMeters = rawIncludedDist == null || rawIncludedDist === "" ? null : Number(rawIncludedDist);
+    if (includedDistanceMeters !== null && (!Number.isInteger(includedDistanceMeters) || includedDistanceMeters < 0 || includedDistanceMeters > 1000000)) {
+      return res.status(400).json({ success: false, message: "Included distance is invalid." });
+    }
+
+    const actorUuid = safeUuid(req.postgresAdminId || req.admin?.id);
+    const baseData = {
       isEnabled: body.isEnabled === true,
       baseFee: optional("baseFeeKobo"),
-      includedDistanceMeters: body.includedDistanceMeters == null ? null : Number(body.includedDistanceMeters),
+      includedDistanceMeters,
       perKilometerFee: optional("perKilometerFeeKobo"),
       minimumFee: optional("minimumFeeKobo"),
       maximumFee: optional("maximumFeeKobo"),
       serviceFee: optional("serviceFeeKobo"),
       maximumWeightGrams,
-      maximumDimensions: body.maximumDimensions || null,
+      maximumDimensions: body.maximumDimensions == null ? Prisma.DbNull : body.maximumDimensions,
       prohibitedItems: Array.isArray(body.prohibitedItems) ? body.prohibitedItems.slice(0, 100).map(String) : [],
       restrictedItems: Array.isArray(body.restrictedItems) ? body.restrictedItems.slice(0, 100).map(String) : [],
       restrictionsPolicyVersion: String(body.restrictionsPolicyVersion || "1").slice(0, 40),
-      updatedBy: req.postgresAdminId || null,
+      updatedBy: actorUuid,
     };
-    if (data.includedDistanceMeters !== null && (!Number.isInteger(data.includedDistanceMeters) || data.includedDistanceMeters < 0 || data.includedDistanceMeters > 1000000)) return res.status(400).json({ success: false, message: "Included distance is invalid." });
-    if (data.maximumFee !== null && data.minimumFee !== null && data.maximumFee < data.minimumFee) return res.status(400).json({ success: false, message: "Maximum fee cannot be lower than minimum fee." });
-    if (data.isEnabled && [data.baseFee, data.includedDistanceMeters, data.perKilometerFee, data.minimumFee, data.maximumFee, data.serviceFee].some((value) => value === null)) return res.status(400).json({ success: false, message: "Complete every required fee before enabling this pricing policy." });
-    const policy = await prisma.goPricingPolicy.upsert({ where: { service }, create: data, update: data });
-    await prisma.goAuditEvent.create({ data: { actorId: req.postgresAdminId || null, actorRole: req.admin.role, action: "go.pricing_policy.updated", entityType: "GoPricingPolicy", entityId: policy.id, details: { service, isEnabled: policy.isEnabled, restrictionsPolicyVersion: policy.restrictionsPolicyVersion } } });
+
+    if (baseData.maximumFee !== null && baseData.minimumFee !== null && baseData.maximumFee < baseData.minimumFee) {
+      return res.status(400).json({ success: false, message: "Maximum fee cannot be lower than minimum fee." });
+    }
+    if (baseData.isEnabled && [baseData.baseFee, baseData.includedDistanceMeters, baseData.perKilometerFee, baseData.minimumFee, baseData.maximumFee, baseData.serviceFee].some((value) => value === null)) {
+      return res.status(400).json({ success: false, message: "Complete every required fee before enabling this pricing policy." });
+    }
+
+    const policy = await prisma.goPricingPolicy.upsert({
+      where: { service },
+      create: { service, ...baseData },
+      update: baseData,
+    });
+    await prisma.goAuditEvent.create({
+      data: {
+        actorId: actorUuid,
+        actorRole: String(req.admin?.role || "admin"),
+        action: "go.pricing_policy.updated",
+        entityType: "GoPricingPolicy",
+        entityId: policy.id,
+        details: { service, isEnabled: policy.isEnabled, restrictionsPolicyVersion: policy.restrictionsPolicyVersion },
+      },
+    }).catch((auditErr) => console.warn("[GoOperations] Pricing audit log skipped:", auditErr?.message));
+
     return res.json({ success: true, policy: operationsJson(policy) });
   } catch (error) { return fail(res, error); }
 };
