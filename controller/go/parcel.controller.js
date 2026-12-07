@@ -7,7 +7,7 @@ import {
   quoteParcel,
   verifyParcelPayment,
 } from "../../services/go/parcel.service.js";
-import { toGoJson } from "../../services/go/shopping.service.js";
+import { toGoJson, resolveGoCallbackUrl } from "../../services/go/shopping.service.js";
 import { getCustomerGoVerificationCode, getCustomerSendPickupCode } from "../../services/go/verification.service.js";
 import { cancelCustomerGoOrder } from "../../services/go/cancellation.service.js";
 
@@ -29,7 +29,7 @@ export const createOrder = async (req, res) => {
 };
 
 export const initializePayment = async (req, res) => {
-  try { return res.json({ success: true, payment: await initializeParcelPayment({ tokenUserId: req.userId, orderId: req.params.orderId, paymentMethod: req.body?.paymentMethod || "paystack" }) }); }
+  try { return res.json({ success: true, payment: await initializeParcelPayment({ tokenUserId: req.userId, orderId: req.params.orderId, paymentMethod: req.body?.paymentMethod || "paystack", callbackUrl: resolveGoCallbackUrl(req) }) }); }
   catch (error) { return respondError(res, error); }
 };
 

@@ -11,6 +11,7 @@ import {
   initializeShoppingApprovalTopUp,
   listShoppingCategories,
   listShoppingProducts,
+  resolveGoCallbackUrl,
   toGoJson,
   verifyShoppingPayment,
 } from "../../services/go/shopping.service.js";
@@ -37,7 +38,7 @@ export const createOrder = async (req, res) => {
 };
 
 export const initializePayment = async (req, res) => {
-  try { return res.json({ success: true, payment: await initializeShoppingPayment({ tokenUserId: req.userId, orderId: req.params.orderId, paymentMethod: req.body?.paymentMethod || "paystack" }) }); }
+  try { return res.json({ success: true, payment: await initializeShoppingPayment({ tokenUserId: req.userId, orderId: req.params.orderId, paymentMethod: req.body?.paymentMethod || "paystack", callbackUrl: resolveGoCallbackUrl(req) }) }); }
   catch (error) { return respondError(res, error); }
 };
 

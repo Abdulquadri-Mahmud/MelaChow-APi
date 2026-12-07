@@ -3,7 +3,7 @@ import crypto from "crypto";
 import prisma from "../../config/prisma.js";
 import { getPlatformConfig } from "../platformConfig.service.js";
 import { quoteGoDelivery, getGoPricingPolicy } from "./pricing.service.js";
-import { toGoJson } from "./shopping.service.js";
+import { toGoJson, resolveGoCallbackUrl } from "./shopping.service.js";
 import { queueGoSamkaDelivery } from "./samkaGoDelivery.service.js";
 import { idOrLegacyWhere } from "./identity.util.js";
 
@@ -107,7 +107,7 @@ export async function createParcelOrder({ tokenUserId, body }) {
   });
 }
 
-export async function initializeParcelPayment({ tokenUserId, orderId, paymentMethod = "paystack" }) {
+export async function initializeParcelPayment({ tokenUserId, orderId, paymentMethod = "paystack", callbackUrl = null }) {
   const customer = await customerIdentity(tokenUserId);
   const order = await prisma.parcelOrder.findFirst({ where: { id: String(orderId), customerId: customer.id } });
   if (!order) throw Object.assign(new Error("Send order not found."), { statusCode: 404 });
@@ -139,7 +139,7 @@ export async function initializeParcelPayment({ tokenUserId, orderId, paymentMet
   const feeBearer = platformConfig?.paystackFeeBearer || "customer";
   await prisma.paymentAttempt.create({ data: { reference, provider: "paystack", transactionType: "melachow_go_send", paymentMethod: "paystack", parcelOrderId: order.id, orderCode: order.orderReference, userId: customer.id, status: "initialized", expectedAmount: order.quotedTotal, expectedAmountKobo: order.quotedTotal, orderSnapshot: { service: "SEND", orderId: order.id, totalKobo: String(order.quotedTotal) }, events: [{ type: "payment_initialized", at: new Date().toISOString() }] } });
   try {
-    const response = await axios.post("https://api.paystack.co/transaction/initialize", { email: customer.email, amount: Number(order.quotedTotal), reference, callback_url: process.env.CALL_BACK_URL, metadata: { platform: "melachow", transactionType: "melachow_go_send", parcelOrderId: order.id, userId: customer.id, feeBearer } }, { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`, "Content-Type": "application/json" }, timeout: 15000 });
+    const response = await axios.post("https://api.paystack.co/transaction/initialize", { email: customer.email, amount: Number(order.quotedTotal), reference, callback_url: callbackUrl || resolveGoCallbackUrl(), metadata: { platform: "melachow", transactionType: "melachow_go_send", parcelOrderId: order.id, userId: customer.id, feeBearer } }, { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`, "Content-Type": "application/json" }, timeout: 15000 });
     const data = response.data?.data;
     if (!data?.authorization_url || !data?.reference) throw new Error("Paystack did not return a payment authorization URL.");
     await prisma.paymentAttempt.update({ where: { reference }, data: { status: "pending", authorizationUrl: data.authorization_url, accessCode: data.access_code || "", providerReference: data.reference, providerPayload: { authorizationUrl: data.authorization_url, accessCode: data.access_code || "" }, events: [{ type: "payment_provider_initialized", at: new Date().toISOString() }] } });

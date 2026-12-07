@@ -10,6 +10,41 @@ import { idOrLegacyWhere } from "./identity.util.js";
 
 const terminalStatuses = ["delivered", "cancelled", "refunded"];
 const activeStatuses = ["confirmed", "assigned", "shopping", "awaiting_customer_approval", "shopping_complete", "rider_assigned", "picked_up", "in_transit"];
+export const resolveGoCallbackUrl = (req = null) => {
+  if (req?.get?.("X-MelaChow-Client") === "customer-capacitor") {
+    const mobileCb = String(process.env.MOBILE_PAYMENT_CALLBACK_URL || "").trim();
+    if (/^https?:\/\//i.test(mobileCb)) return mobileCb;
+    const host = req.get("host");
+    if (host) return `${req.protocol || "https"}://${host}/api/orders/mobile-payment-return`;
+  }
+
+  const rawOrigin = String(req?.headers?.origin || "").trim();
+  if (/^https?:\/\//i.test(rawOrigin)) {
+    try {
+      const parsed = new URL(rawOrigin);
+      const host = parsed.hostname.toLowerCase();
+      const isTrusted =
+        host === "localhost" ||
+        host === "127.0.0.1" ||
+        host === "melachow.com" ||
+        host.endsWith(".melachow.com") ||
+        host.endsWith(".vercel.app") ||
+        host.endsWith(".onrender.com");
+      if (isTrusted) {
+        return `${parsed.origin}/verify-payment`;
+      }
+    } catch {}
+  }
+
+  const candidates = [process.env.GO_CALL_BACK_URL, process.env.CALL_BACK_URL];
+  for (const raw of candidates) {
+    const val = String(raw || "").trim();
+    if (/^https?:\/\//i.test(val)) return val;
+  }
+  const base = String(process.env.FRONTEND_URL || process.env.CLIENT_URL || "http://localhost:3000").trim().replace(/\/+$/, "");
+  return `${/^https?:\/\//i.test(base) ? base : "http://localhost:3000"}/verify-payment`;
+};
+
 const kobo = (value, label, { required = false } = {}) => {
   if (value == null && !required) return null;
   const parsed = typeof value === "string" && /^\d+$/.test(value) ? BigInt(value) : Number.isSafeInteger(value) ? BigInt(value) : null;
@@ -302,7 +337,7 @@ export async function createShoppingOrder({ tokenUserId, body }) {
   return { order, totalKobo: shoppingBudgetKobo + quote.totalKobo, quote: { distanceMeters: quote.distanceMeters, breakdown: quote.breakdown } };
 }
 
-export async function initializeShoppingPayment({ tokenUserId, orderId, paymentMethod = "paystack" }) {
+export async function initializeShoppingPayment({ tokenUserId, orderId, paymentMethod = "paystack", callbackUrl = null }) {
   const customer = await customerIdentity(tokenUserId);
   const order = await prisma.shoppingOrder.findFirst({ where: { id: String(orderId), customerId: customer.id }, include: { items: true } });
   if (!order) throw Object.assign(new Error("Shopping order not found."), { statusCode: 404 });
@@ -348,7 +383,7 @@ export async function initializeShoppingPayment({ tokenUserId, orderId, paymentM
       email: customer.email,
       amount: Number(expectedKobo),
       reference,
-      callback_url: process.env.CALL_BACK_URL,
+      callback_url: callbackUrl || resolveGoCallbackUrl(),
       metadata: { platform: "melachow", transactionType: "melachow_go_shop", shoppingOrderId: order.id, userId: customer.id, feeBearer },
     }, { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`, "Content-Type": "application/json" }, timeout: 15000 });
     const data = response.data?.data;
@@ -361,7 +396,7 @@ export async function initializeShoppingPayment({ tokenUserId, orderId, paymentM
   }
 }
 
-export async function initializeShoppingApprovalTopUp({ tokenUserId, approvalId }) {
+export async function initializeShoppingApprovalTopUp({ tokenUserId, approvalId, callbackUrl = null }) {
   const customer = await customerIdentity(tokenUserId);
   const approval = await prisma.shoppingApproval.findFirst({ where: { id: String(approvalId), customerId: customer.id, customerDecision: "pending", expiryAt: { gt: new Date() } }, include: { shoppingOrder: { include: { items: true } }, item: true } });
   if (!approval?.item || approval.shoppingOrder.paymentStatus !== "paid") throw Object.assign(new Error("A current paid-order approval is required."), { statusCode: 404 });
@@ -405,7 +440,7 @@ export async function initializeShoppingApprovalTopUp({ tokenUserId, approvalId 
   const claim = await prisma.paymentAttempt.updateMany({ where: { reference: attempt.reference, status: "initialized", authorizationUrl: "" }, data: { status: "processing" } });
   if (!claim.count) throw Object.assign(new Error("Additional payment initialization is already in progress. Retry in a moment."), { statusCode: 409 });
   try {
-    const response = await axios.post("https://api.paystack.co/transaction/initialize", { email: customer.email, amount: Number(attempt.expectedAmount), reference: attempt.reference, callback_url: process.env.CALL_BACK_URL, metadata: { platform: "melachow", transactionType: "melachow_go_shop_additional_budget", shoppingOrderId: approval.shoppingOrderId, approvalId: approval.id, userId: customer.id, feeBearer } }, { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`, "Content-Type": "application/json" }, timeout: 15000 });
+    const response = await axios.post("https://api.paystack.co/transaction/initialize", { email: customer.email, amount: Number(attempt.expectedAmount), reference: attempt.reference, callback_url: callbackUrl || resolveGoCallbackUrl(), metadata: { platform: "melachow", transactionType: "melachow_go_shop_additional_budget", shoppingOrderId: approval.shoppingOrderId, approvalId: approval.id, userId: customer.id, feeBearer } }, { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`, "Content-Type": "application/json" }, timeout: 15000 });
     const data = response.data?.data;
     if (!data?.authorization_url || !data?.reference) throw new Error("Paystack did not return an authorization URL.");
     await prisma.paymentAttempt.update({ where: { reference: attempt.reference }, data: { status: "pending", authorizationUrl: data.authorization_url, accessCode: data.access_code || "", providerReference: data.reference, providerPayload: { authorizationUrl: data.authorization_url, accessCode: data.access_code || "" }, events: [{ type: "additional_budget_payment_provider_initialized", at: new Date().toISOString() }] } });
