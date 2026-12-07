@@ -13,6 +13,7 @@ const agent = express.Router();
 agent.use(agentOrOperationsAuth);
 agent.get("/me", controller.agentMe);
 agent.get("/orders", requireGoPermission("shopping.orders.view"), controller.agentOrders);
+agent.post("/orders/batch-claim", requireGoPermission("shopping.orders.process"), controller.batchClaimOrders);
 agent.post("/orders/:orderId/accept", requireGoPermission("shopping.orders.process"), controller.acceptAssignment);
 agent.post("/orders/:orderId/pickup-code", requireGoPermission("shopping.pickup-code.view"), controller.pickupCode);
 agent.patch("/orders/:orderId/items/:itemId", requireGoPermission("shopping.items.update"), controller.updateItem);

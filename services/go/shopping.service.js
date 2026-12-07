@@ -6,6 +6,7 @@ import { getPostgisBranchDistancesFromAddress } from "../postgres/geography.js";
 import { quoteGoDelivery } from "./pricing.service.js";
 import { ensureGoProductVariantsColumn } from "./goSchemaEnsure.js";
 import { recordGoDemandBlocker } from "./demandTracking.service.js";
+import { sendNotification } from "../notification.service.js";
 import { idOrLegacyWhere } from "./identity.util.js";
 
 const terminalStatuses = ["delivered", "cancelled", "refunded"];
@@ -593,6 +594,37 @@ async function finalizeShoppingPayment(reference, payData, source = "customer_ve
     await tx.transaction.upsert({ where: { reference }, create: { userId: order.customerId, shoppingOrderId: order.id, reference, amount: expected, type: "melachow_go_shop_payment", status: "success", provider: "paystack", metadata: { feeBearer, authorisedShoppingBudgetKobo: String(order.authorisedShoppingBudget), serviceFeeKobo: String(order.serviceFee), deliveryFeeKobo: String(order.deliveryFee), source } }, update: {} });
     await tx.goAuditEvent.create({ data: { actorId: order.customerId, actorRole: "system", action: "shopping.payment.confirmed", entityType: "ShoppingOrder", entityId: order.id, details: { reference, amountKobo: String(expected) } } });
     return updated;
+  }).then((confirmedOrder) => {
+    // Non-blocking broadcast to all active agents in this branch when dispatchMode is broadcast
+    if (confirmedOrder?.branchId) {
+      setImmediate(async () => {
+        try {
+          const branch = await prisma.shoppingBranch.findUnique({
+            where: { id: confirmedOrder.branchId },
+            include: { agents: { where: { accountStatus: "active", admin: { isActive: true } }, select: { adminId: true } } },
+          });
+          if (!branch || branch.coverage?.dispatchMode === "manual") return;
+          const totalNaira = `₦${Math.round(Number(confirmedOrder.authorisedShoppingBudget || 0) / 100).toLocaleString("en-NG")}`;
+          for (const ag of branch.agents || []) {
+            if (!ag.adminId) continue;
+            await sendNotification(
+              ag.adminId,
+              "general",
+              {
+                title: `New Go Shop Order · ${branch.name}`,
+                body: `Order ${confirmedOrder.orderReference} (${totalNaira} budget) is ready in your branch pool. Claim it in Go Agent Workspace.`,
+                url: "/admin/go/agent?tab=pool",
+                orderId: confirmedOrder.id,
+              },
+              "admin"
+            ).catch(() => null);
+          }
+        } catch (err) {
+          console.warn("[GoBroadcast] Could not notify branch agents:", err?.message);
+        }
+      });
+    }
+    return confirmedOrder;
   });
 }
 

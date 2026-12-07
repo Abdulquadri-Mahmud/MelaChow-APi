@@ -16,6 +16,7 @@ import {
   operationsJson,
   acceptAgentAssignment,
   assertReceiptUploadAllowed,
+  batchClaimBranchOrders,
   listShoppingReceipts,
   updateShoppingItem,
   uploadShoppingReceipt,
@@ -58,6 +59,14 @@ export const agentOrders = async (req, res) => {
 export const acceptAssignment = async (req, res) => {
   try { return res.json({ success: true, order: operationsJson(await acceptAgentAssignment(req.admin, req.params.orderId)) }); }
   catch (error) { return fail(res, error); }
+};
+
+export const batchClaimOrders = async (req, res) => {
+  try {
+    const orderIds = Array.isArray(req.body?.orderIds) ? req.body.orderIds : [];
+    const result = await batchClaimBranchOrders(req.admin, orderIds);
+    return res.json({ success: true, ...operationsJson(result) });
+  } catch (error) { return fail(res, error); }
 };
 
 export const pickupCode = async (req, res) => {

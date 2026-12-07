@@ -19,9 +19,26 @@ async function resolveAdminId(identity) {
 
 async function agentProfileFor(identity) {
   const admin = await resolveAdminId(identity);
-  const profile = await prisma.agentProfile.findUnique({ where: { adminId: admin.id }, include: { branch: { select: { id: true, name: true } } } });
+  const profile = await prisma.agentProfile.findUnique({
+    where: { adminId: admin.id },
+    include: { branch: { select: { id: true, name: true, coverage: true, capacity: true } } },
+  });
   if (!profile || profile.accountStatus !== "active") throw Object.assign(new Error("An active MelaChow Go Agent profile is required."), { statusCode: 403 });
   return { admin, profile };
+}
+
+export function getBranchDispatchConfig(branch) {
+  const cov = branch?.coverage && typeof branch.coverage === "object" ? branch.coverage : {};
+  const dispatchMode = cov.dispatchMode === "manual" ? "manual" : "broadcast";
+  const maxActiveOrdersPerAgent = Math.min(
+    500,
+    Math.max(1, Number(cov.maxActiveOrdersPerAgent) || 50)
+  );
+  const maxBatchClaim = Math.min(
+    maxActiveOrdersPerAgent,
+    Math.max(1, Number(cov.maxBatchClaim) || 15)
+  );
+  return { dispatchMode, maxActiveOrdersPerAgent, maxBatchClaim };
 }
 
 async function assertCanProcessOrder(req, order) {
@@ -40,12 +57,24 @@ async function assertCanProcessOrder(req, order) {
 
 export async function getAgentIdentity(identity) {
   const { admin, profile } = await agentProfileFor(identity);
-  const [orders, floats] = await Promise.all([
+  const dispatchConfig = getBranchDispatchConfig(profile.branch);
+  const [orders, floats, poolCount] = await Promise.all([
     prisma.shoppingOrder.findMany({ where: { assignedAgentId: admin.id }, select: { status: true } }),
     prisma.shoppingFloat.findMany({ where: { agentProfileId: profile.id, status: "allocated" }, select: { amountAllocated: true } }),
+    dispatchConfig.dispatchMode === "broadcast" && profile.branchId
+      ? prisma.shoppingOrder.count({
+          where: {
+            branchId: profile.branchId,
+            paymentStatus: "paid",
+            status: "confirmed",
+            assignedAgentId: null,
+          },
+        })
+      : Promise.resolve(0),
   ]);
-  const counts = { assigned: 0, shopping: 0, awaiting_customer_approval: 0, ready_for_pickup: 0, delivered: 0, total: orders.length };
+  const counts = { assigned: 0, shopping: 0, awaiting_customer_approval: 0, ready_for_pickup: 0, delivered: 0, total: orders.length, activeCount: 0, poolAvailable: poolCount };
   for (const row of orders) {
+    if (activeOrderStatuses.includes(row.status)) counts.activeCount++;
     if (row.status === "assigned") counts.assigned++;
     else if (row.status === "shopping") counts.shopping++;
     else if (row.status === "awaiting_customer_approval") counts.awaiting_customer_approval++;
@@ -64,6 +93,7 @@ export async function getAgentIdentity(identity) {
       role: identity.role || "agent",
       profileImage: profile.profileImage,
       branch: profile.branch,
+      dispatchConfig,
       accountStatus: profile.accountStatus,
       stats: { ...counts, activeFloatCount: floats.length, activeFloatKobo: String(activeFloatKobo) },
     },
@@ -71,8 +101,31 @@ export async function getAgentIdentity(identity) {
 }
 
 export async function listAgentOrders(identity, filters = {}) {
-  const { admin } = await agentProfileFor(identity);
+  const { admin, profile } = await agentProfileFor(identity);
   const statusFilter = String(filters.status || "").trim();
+  const dispatchConfig = getBranchDispatchConfig(profile.branch);
+
+  if (statusFilter === "pool") {
+    if (dispatchConfig.dispatchMode === "manual" || !profile.branchId) {
+      return [];
+    }
+    return prisma.shoppingOrder.findMany({
+      where: {
+        branchId: profile.branchId,
+        paymentStatus: "paid",
+        status: "confirmed",
+        assignedAgentId: null,
+      },
+      include: {
+        customer: { select: { id: true, fullName: true, firstname: true, lastname: true, email: true, phone: true } },
+        items: true,
+        branch: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: "asc" },
+      take: 100,
+    });
+  }
+
   const statusClause = statusFilter === "all"
     ? {}
     : statusFilter && allShoppingOrderStatuses.has(statusFilter)
@@ -94,6 +147,98 @@ export async function listAgentOrders(identity, filters = {}) {
     take: 100,
   });
   return rows;
+}
+
+export async function batchClaimBranchOrders(identity, orderIds = []) {
+  const { admin, profile } = await agentProfileFor(identity);
+  const dispatchConfig = getBranchDispatchConfig(profile.branch);
+  if (dispatchConfig.dispatchMode === "manual") {
+    throw Object.assign(
+      new Error("This branch uses manual admin assignment. Contact Operations to assign orders."),
+      { statusCode: 403 }
+    );
+  }
+  const uniqueIds = [...new Set((Array.isArray(orderIds) ? orderIds : []).map((id) => String(id || "").trim()).filter(Boolean))];
+  if (uniqueIds.length === 0) {
+    throw Object.assign(new Error("Select at least one order to claim."), { statusCode: 400 });
+  }
+  if (uniqueIds.length > dispatchConfig.maxBatchClaim) {
+    throw Object.assign(
+      new Error(`You can claim up to ${dispatchConfig.maxBatchClaim} orders in a single batch.`),
+      { statusCode: 400 }
+    );
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const currentActiveCount = await tx.shoppingOrder.count({
+      where: { assignedAgentId: admin.id, status: { in: activeOrderStatuses } },
+    });
+    const remainingSlots = Math.max(0, dispatchConfig.maxActiveOrdersPerAgent - currentActiveCount);
+    if (remainingSlots <= 0) {
+      throw Object.assign(
+        new Error(`You have reached your active order limit (${dispatchConfig.maxActiveOrdersPerAgent} active orders). Complete some orders first.`),
+        { statusCode: 409 }
+      );
+    }
+
+    const claimed = [];
+    const skipped = [];
+    for (const orderId of uniqueIds) {
+      if (claimed.length >= remainingSlots) {
+        skipped.push({ orderId, reason: "Active agent order limit reached" });
+        continue;
+      }
+      await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${orderId}::uuid FOR UPDATE`;
+      const order = await tx.shoppingOrder.findUnique({ where: { id: orderId } });
+      if (!order) {
+        skipped.push({ orderId, reason: "Order not found" });
+        continue;
+      }
+      if (profile.branchId && order.branchId && order.branchId !== profile.branchId && identity.role !== "super-admin") {
+        skipped.push({ orderId, orderReference: order.orderReference, reason: "Belongs to another branch" });
+        continue;
+      }
+      if (order.paymentStatus !== "paid" || order.status !== "confirmed" || order.assignedAgentId) {
+        skipped.push({ orderId, orderReference: order.orderReference, reason: "Already claimed or no longer available" });
+        continue;
+      }
+
+      const now = new Date();
+      const assignment = await tx.shoppingAssignment.create({
+        data: {
+          shoppingOrderId: order.id,
+          agentId: profile.id,
+          assignedBy: admin.id,
+          assignmentStatus: "accepted",
+          assignedAt: now,
+          acceptedAt: now,
+        },
+      });
+      const updated = await tx.shoppingOrder.update({
+        where: { id: order.id },
+        data: { assignedAgentId: admin.id, status: "shopping" },
+      });
+      await tx.goAuditEvent.create({
+        data: {
+          actorId: admin.id,
+          actorRole: identity.role || "agent",
+          action: "shopping.assignment.batch_claimed",
+          entityType: "ShoppingOrder",
+          entityId: order.id,
+          details: { assignmentId: assignment.id, batchSize: uniqueIds.length },
+        },
+      });
+      claimed.push(updated);
+    }
+
+    if (claimed.length === 0) {
+      throw Object.assign(
+        new Error(skipped[0]?.reason || "None of the selected orders were available to claim."),
+        { statusCode: 409 }
+      );
+    }
+    return { claimed, skipped, maxActiveOrdersPerAgent: dispatchConfig.maxActiveOrdersPerAgent };
+  });
 }
 
 export async function acceptAgentAssignment(identity, orderId) {
