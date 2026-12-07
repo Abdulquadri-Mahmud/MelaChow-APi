@@ -102,7 +102,12 @@ export const bulkCompleteOrders = async (req, res) => {
     const orderIds = Array.isArray(req.body?.orderIds) ? req.body.orderIds : [];
     const result = await bulkCompleteShoppingOrders(req.admin, orderIds);
     for (const order of result.completed || []) {
-      import("../../services/go/samkaGoDelivery.service.js").then(({ queueGoSamkaDelivery }) => queueGoSamkaDelivery("SHOP", order.id)).catch(() => null);
+      import("../../services/go/samkaGoDelivery.service.js")
+        .then(async ({ queueGoSamkaDelivery, dispatchGoSamkaDelivery }) => {
+          const queued = await queueGoSamkaDelivery("SHOP", order.id);
+          if (queued?.id) await dispatchGoSamkaDelivery(queued.id);
+        })
+        .catch(() => null);
     }
     return res.json({ success: true, ...operationsJson(result) });
   } catch (error) { return fail(res, error); }
@@ -116,7 +121,12 @@ export const updateItem = async (req, res) => {
 export const completeOrder = async (req, res) => {
   try {
     const order = await completeShoppingOrder(req.admin, req.params.orderId);
-    import("../../services/go/samkaGoDelivery.service.js").then(({ queueGoSamkaDelivery }) => queueGoSamkaDelivery("SHOP", order.id)).catch(() => null);
+    import("../../services/go/samkaGoDelivery.service.js")
+      .then(async ({ queueGoSamkaDelivery, dispatchGoSamkaDelivery }) => {
+        const queued = await queueGoSamkaDelivery("SHOP", order.id);
+        if (queued?.id) await dispatchGoSamkaDelivery(queued.id);
+      })
+      .catch(() => null);
     return res.json({ success: true, order: operationsJson(order) });
   } catch (error) { return fail(res, error); }
 };
