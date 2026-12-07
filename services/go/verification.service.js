@@ -10,7 +10,7 @@ export async function issueGoVerificationCode({ sourceOrderId, service, codeType
   if (!process.env.GO_VERIFICATION_PEPPER && !process.env.SAMKA_LOGISTICS_CALLBACK_SIGNING_SECRET) throw Object.assign(new Error("Go verification code signing secret is not configured."), { statusCode: 503 });
   const id = String(sourceOrderId);
   const generated = code();
-  const ttlMin = Math.min(480, Math.max(5, Number(expiresInMinutes) || 30));
+  const ttlMin = Math.min(1440, Math.max(5, Number(expiresInMinutes) || 30));
   const expiresAt = new Date(Date.now() + ttlMin * 60_000);
   await prisma.$transaction(async (tx) => {
     if (service === "SHOP") await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${id}::uuid FOR UPDATE`;
@@ -144,9 +144,41 @@ export async function getCustomerGoVerificationCode(customerId, sourceOrderId, s
   const customer = whereCustomer ? await prisma.user.findFirst({ where: whereCustomer, select: { id: true } }) : null;
   const order = customer ? await model.findFirst({ where: { id: String(sourceOrderId), customerId: customer.id, paymentStatus: "paid" }, include: { logistics: true } }) : null;
   if (!order) throw Object.assign(new Error("Paid Go order was not found."), { statusCode: 404 });
-  if (!order.logistics?.externalDeliveryId || ![3, 4, 5, 6, 7].includes(Number(order.logistics.externalStatus))) throw Object.assign(new Error("A delivery code is available after a rider has been assigned."), { statusCode: 409 });
-  if (!order.logistics.assignedRiderId) throw Object.assign(new Error("Samka has not provided the assigned rider identity yet."), { statusCode: 409 });
-  const issued = await issueGoVerificationCode({ sourceOrderId: order.id, service, codeType: "delivery", actorId: order.customerId, actorRole: "customer", assignedRiderId: order.logistics.assignedRiderId });
+  if (["delivered", "cancelled", "returned", "refunded"].includes(order.status)) {
+    throw Object.assign(new Error("This order is already completed or closed."), { statusCode: 409 });
+  }
+  const addrField = service === "SHOP" ? "deliveryAddress" : "destinationAddress";
+  const addrObj = order[addrField] && typeof order[addrField] === "object" ? order[addrField] : {};
+  const existingSavedCode = String(addrObj.deliveryConfirmationCode || "");
+  const existingExpiresAt = addrObj.deliveryConfirmationCodeExpiresAt ? new Date(addrObj.deliveryConfirmationCodeExpiresAt) : null;
+  if (/^\d{6}$/.test(existingSavedCode) && existingExpiresAt && existingExpiresAt > new Date()) {
+    const activeRow = await prisma.goVerificationCode.findFirst({
+      where: { sourceOrderId: order.id, service, codeType: "delivery", verifiedAt: null, revokedAt: null, expiresAt: { gt: new Date() } },
+      select: { id: true, expiresAt: true },
+    });
+    if (activeRow) {
+      return { code: existingSavedCode, expiresAt: activeRow.expiresAt };
+    }
+  }
+  const issued = await issueGoVerificationCode({
+    sourceOrderId: order.id,
+    service,
+    codeType: "delivery",
+    actorId: order.customerId,
+    actorRole: "customer",
+    assignedRiderId: null,
+    expiresInMinutes: 1440,
+  });
+  await model.update({
+    where: { id: order.id },
+    data: {
+      [addrField]: {
+        ...addrObj,
+        deliveryConfirmationCode: issued.code,
+        deliveryConfirmationCodeExpiresAt: issued.expiresAt.toISOString(),
+      },
+    },
+  }).catch(() => null);
   return issued;
 }
 
