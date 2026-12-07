@@ -90,7 +90,15 @@ const validateRequestedItems = (items) => {
     const quantity = Number(item.quantity);
     if (!Number.isFinite(quantity) || quantity <= 0 || quantity > 1000) throw Object.assign(new Error(`Item ${index + 1} has an invalid quantity.`), { statusCode: 400 });
     const productId = item.productId ? String(item.productId) : null;
-    if (productId) return { productId, quantity, type: "CATALOGUE", instructions: String(item.instructions || "").slice(0, 1000) };
+    if (productId) {
+      return {
+        productId,
+        variantId: item.variantId ? String(item.variantId).trim().slice(0, 64) : null,
+        quantity,
+        type: "CATALOGUE",
+        instructions: String(item.instructions || "").slice(0, 1000),
+      };
+    }
     const itemName = String(item.itemName || item.name || "").trim();
     if (!itemName || itemName.length > 160) throw Object.assign(new Error(`Custom item ${index + 1} needs a name under 160 characters.`), { statusCode: 400 });
     const maxBudget = kobo(item.maximumBudgetKobo, `Custom item ${index + 1} budget`, { required: true });
@@ -154,10 +162,43 @@ export async function createShoppingOrder({ tokenUserId, body }) {
     if (!branchProduct) throw Object.assign(new Error("One or more catalogue items are not served by the available branches."), { statusCode: 409 });
     const product = productMap.get(item.productId);
     if (branchProduct.availabilityStatus === "unavailable") throw Object.assign(new Error(`${product.name} is currently unavailable at this branch. Remove it or try later.`), { statusCode: 409 });
-    const unitPrice = branchProduct.price;
+
+    const productVariants = Array.isArray(product.variants) ? product.variants : [];
+    let selectedVariant = null;
+    if (item.variantId) {
+      selectedVariant = productVariants.find((v) => String(v?.id) === item.variantId) || null;
+      if (!selectedVariant) {
+        throw Object.assign(new Error(`A selected size/variant for ${product.name} is no longer available.`), { statusCode: 409 });
+      }
+      if (selectedVariant.isAvailable === false) {
+        throw Object.assign(new Error(`${product.name} (${selectedVariant.label}) is currently unavailable.`), { statusCode: 409 });
+      }
+    }
+
+    const unitPrice = selectedVariant?.priceKobo ? BigInt(selectedVariant.priceKobo) : branchProduct.price;
+    const displayName = selectedVariant ? `${product.name} (${selectedVariant.label})` : product.name;
     const rowTotal = unitPrice * BigInt(Math.ceil(item.quantity * 1000)) / 1000n;
     shoppingBudgetKobo += rowTotal;
-    return { productId: product.id, itemName: product.name, description: product.description, preferredBrand: product.brand, requestedQuantity: item.quantity, itemType: item.type, estimatedUnitPrice: unitPrice, customerInstructions: item.instructions, productSnapshot: { name: product.name, description: product.description, image: product.image, unit: product.unit, brand: product.brand, branchPriceKobo: String(unitPrice) }, availabilityStatus: branchProduct.availabilityStatus };
+    return {
+      productId: product.id,
+      itemName: displayName,
+      description: product.description,
+      preferredBrand: product.brand,
+      requestedQuantity: item.quantity,
+      itemType: item.type,
+      estimatedUnitPrice: unitPrice,
+      customerInstructions: item.instructions,
+      productSnapshot: {
+        name: product.name,
+        description: product.description,
+        image: product.image,
+        unit: selectedVariant?.label || product.unit,
+        brand: product.brand,
+        branchPriceKobo: String(unitPrice),
+        ...(selectedVariant ? { variantId: selectedVariant.id, variantLabel: selectedVariant.label, variantPriceKobo: String(selectedVariant.priceKobo) } : {}),
+      },
+      availabilityStatus: branchProduct.availabilityStatus,
+    };
   });
   const quote = await quoteGoDelivery({ service: "SHOP", origin: { latitude: selected.branch.latitude, longitude: selected.branch.longitude }, destination: { latitude: address.latitude, longitude: address.longitude } });
   const id = crypto.randomUUID();

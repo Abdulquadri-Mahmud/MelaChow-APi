@@ -2216,6 +2216,7 @@ model ShoppingProduct {
   categoryId  String   @map("category_id") @db.Uuid
   unit        String
   brand       String?
+  variants    Json     @default("[]")
   isActive    Boolean  @default(true) @map("is_active")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")

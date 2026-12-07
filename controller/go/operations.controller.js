@@ -172,16 +172,118 @@ export const products = async (req, res) => {
   } catch (error) { return fail(res, error); }
 };
 
+const sanitizeProductVariants = (rawVariants) => {
+  if (!Array.isArray(rawVariants)) return [];
+  const seenIds = new Set();
+  return rawVariants
+    .slice(0, 20)
+    .map((v, idx) => {
+      const label = String(v?.label || v?.name || "").trim().slice(0, 60);
+      if (!label) return null;
+      const rawPrice = v?.priceKobo != null
+        ? String(v.priceKobo)
+        : v?.priceNaira != null && Number.isFinite(Number(v.priceNaira))
+          ? String(Math.round(Number(v.priceNaira) * 100))
+          : null;
+      if (!rawPrice || !/^\d+$/.test(rawPrice) || BigInt(rawPrice) <= 0n) return null;
+      let id = String(v?.id || `var_${idx + 1}_${slugify(label) || Date.now()}`).trim().slice(0, 64);
+      while (seenIds.has(id)) id = `${id}_${idx + 1}`;
+      seenIds.add(id);
+      return {
+        id,
+        label,
+        priceKobo: rawPrice,
+        isAvailable: v?.isAvailable !== false,
+      };
+    })
+    .filter(Boolean);
+};
+
 export const saveProduct = async (req, res) => {
   try {
     const body = req.body || {};
     const name = String(body.name || "").trim();
     const slug = slugify(body.slug || name);
-    const unit = String(body.unit ?? "").trim();
-    if (name.length < 2 || name.length > 160 || !slug || !body.categoryId || !unit || unit.length > 40) return res.status(400).json({ success: false, message: "Product details are invalid. Name, category, and unit are required." });
-    const data = { name, slug, description: String(body.description || "").slice(0, 2000), image: String(body.image || "").slice(0, 2000), categoryId: String(body.categoryId), unit, brand: String(body.brand || "").slice(0, 120) || null, isActive: body.isActive !== false };
-    const product = req.params.productId ? await prisma.shoppingProduct.update({ where: { id: req.params.productId }, data }) : await prisma.shoppingProduct.create({ data });
-    return res.status(req.params.productId ? 200 : 201).json({ success: true, product });
+    const variants = sanitizeProductVariants(body.variants);
+    const unit = String(body.unit ?? (variants[0]?.label || "")).trim();
+    if (name.length < 2 || name.length > 160 || !slug || !body.categoryId || !unit || unit.length > 40) {
+      return res.status(400).json({ success: false, message: "Product details are invalid. Name, category, and unit are required." });
+    }
+    const data = {
+      name,
+      slug,
+      description: String(body.description || "").slice(0, 2000),
+      image: String(body.image || "").slice(0, 2000),
+      categoryId: String(body.categoryId),
+      unit,
+      brand: String(body.brand || "").slice(0, 120) || null,
+      variants,
+      isActive: body.isActive !== false,
+    };
+
+    const product = req.params.productId
+      ? await prisma.shoppingProduct.update({ where: { id: req.params.productId }, data })
+      : await prisma.shoppingProduct.create({ data });
+
+    // Optional inline branch pricing when creating/editing a product
+    const availableVariantPrices = variants
+      .filter((v) => v.isAvailable !== false)
+      .map((v) => BigInt(v.priceKobo));
+    const fallbackVariantMinKobo = availableVariantPrices.length > 0
+      ? availableVariantPrices.reduce((min, cur) => (cur < min ? cur : min))
+      : null;
+
+    let inlinePriceKobo = null;
+    if (body.priceKobo != null && String(body.priceKobo).trim() !== "") {
+      inlinePriceKobo = parseKobo(body.priceKobo, "Product price");
+    } else if (body.priceNaira != null && String(body.priceNaira).trim() !== "") {
+      const nairaVal = Number(body.priceNaira);
+      if (!Number.isFinite(nairaVal) || nairaVal < 0) {
+        return res.status(400).json({ success: false, message: "Product price must be a valid amount in Naira." });
+      }
+      inlinePriceKobo = BigInt(Math.round(nairaVal * 100));
+    } else if (fallbackVariantMinKobo !== null) {
+      inlinePriceKobo = fallbackVariantMinKobo;
+    }
+
+    const applyToAllBranches = body.applyToAllBranches === true || body.branchId === "__all__";
+    const targetBranchIds = [];
+    if (applyToAllBranches) {
+      const activeBranches = await prisma.shoppingBranch.findMany({
+        where: { operationalStatus: "active" },
+        select: { id: true },
+      });
+      targetBranchIds.push(...activeBranches.map((b) => b.id));
+    } else if (Array.isArray(body.branchIds) && body.branchIds.length > 0) {
+      targetBranchIds.push(...body.branchIds.map(String).filter(Boolean));
+    } else if (body.branchId && String(body.branchId).trim()) {
+      targetBranchIds.push(String(body.branchId).trim());
+    }
+
+    if (inlinePriceKobo !== null && targetBranchIds.length > 0) {
+      const availabilityStatus = ["available", "limited", "unavailable"].includes(String(body.availabilityStatus || "available"))
+        ? String(body.availabilityStatus || "available")
+        : "available";
+      await Promise.all(
+        [...new Set(targetBranchIds)].map((branchId) =>
+          prisma.branchProduct.upsert({
+            where: { branchId_productId: { branchId, productId: product.id } },
+            create: { branchId, productId: product.id, price: inlinePriceKobo, availabilityStatus },
+            update: { price: inlinePriceKobo, availabilityStatus },
+          })
+        )
+      );
+    }
+
+    const hydrated = await prisma.shoppingProduct.findUnique({
+      where: { id: product.id },
+      include: {
+        category: { select: { id: true, name: true } },
+        branchProducts: { include: { branch: { select: { id: true, name: true } } } },
+      },
+    });
+
+    return res.status(req.params.productId ? 200 : 201).json({ success: true, product: operationsJson(hydrated || product) });
   } catch (error) { return fail(res, error); }
 };
 
