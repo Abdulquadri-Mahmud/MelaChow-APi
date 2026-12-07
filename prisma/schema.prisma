@@ -2242,29 +2242,87 @@ model ShoppingBranch {
   createdAt         DateTime                              @default(now()) @map("created_at")
   updatedAt         DateTime                              @updatedAt @map("updated_at")
 
-  products    BranchProduct[]
-  agents      AgentProfile[]
-  orders      ShoppingOrder[]
-  assignments ShoppingAssignment[]
+  products           BranchProduct[]
+  agents             AgentProfile[]
+  orders             ShoppingOrder[]
+  assignments        ShoppingAssignment[]
+  fulfillmentSources GoFulfillmentSource[]
 
   @@index([operationalStatus])
   @@map("shopping_branches")
 }
 
-model BranchProduct {
-  id                 String               @id @default(uuid()) @db.Uuid
-  branchId           String               @map("branch_id") @db.Uuid
-  productId          String               @map("product_id") @db.Uuid
-  price              BigInt               @map("price_kobo")
-  availabilityStatus GoAvailabilityStatus @default(available) @map("availability_status")
-  availabilityNotes  String?              @map("availability_notes")
-  updatedAt          DateTime             @updatedAt @map("updated_at")
+model GoFulfillmentSource {
+  id                     String   @id @default(uuid()) @db.Uuid
+  branchId               String   @map("branch_id") @db.Uuid
+  name                   String
+  sourceType             String   @default("marketer") @map("source_type")
+  contactName            String   @default("") @map("contact_name")
+  phone                  String   @default("")
+  whatsappPhone          String   @default("") @map("whatsapp_phone")
+  address                String   @default("")
+  latitude               Float?
+  longitude              Float?
+  bankName               String   @default("") @map("bank_name")
+  bankAccountNumber      String   @default("") @map("bank_account_number")
+  bankAccountName        String   @default("") @map("bank_account_name")
+  bankCode               String   @default("") @map("bank_code")
+  pendingBalanceKobo     BigInt   @default(0) @map("pending_balance_kobo")
+  availableBalanceKobo   BigInt   @default(0) @map("available_balance_kobo")
+  totalPaidOutKobo       BigInt   @default(0) @map("total_paid_out_kobo")
+  defaultFulfillmentMode String   @default("ops_marketer") @map("default_fulfillment_mode")
+  isActive               Boolean  @default(true) @map("is_active")
+  notes                  String   @default("")
+  createdAt              DateTime @default(now()) @map("created_at")
+  updatedAt              DateTime @updatedAt @map("updated_at")
 
-  branch  ShoppingBranch  @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  product ShoppingProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+  branch         ShoppingBranch        @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  branchProducts BranchProduct[]
+  pickupOrders   ShoppingOrder[]       @relation("ShoppingOrderPickupSource")
+  ledgerEntries  GoSourceLedgerEntry[]
+
+  @@index([branchId, sourceType, isActive])
+  @@map("go_fulfillment_sources")
+}
+
+model GoSourceLedgerEntry {
+  id              String   @id @default(uuid()) @db.Uuid
+  sourceId        String   @map("source_id") @db.Uuid
+  shoppingOrderId String?  @map("shopping_order_id") @db.Uuid
+  entryType       String   @map("entry_type")
+  amountKobo      BigInt   @map("amount_kobo")
+  status          String   @default("pending")
+  reference       String   @unique
+  notes           String   @default("")
+  createdBy       String?  @map("created_by") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  source        GoFulfillmentSource @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  shoppingOrder ShoppingOrder?      @relation(fields: [shoppingOrderId], references: [id], onDelete: SetNull)
+
+  @@index([sourceId, status, createdAt])
+  @@index([shoppingOrderId, status])
+  @@map("go_source_ledger_entries")
+}
+
+model BranchProduct {
+  id                  String               @id @default(uuid()) @db.Uuid
+  branchId            String               @map("branch_id") @db.Uuid
+  productId           String               @map("product_id") @db.Uuid
+  fulfillmentSourceId String?              @map("fulfillment_source_id") @db.Uuid
+  price               BigInt               @map("price_kobo")
+  availabilityStatus  GoAvailabilityStatus @default(available) @map("availability_status")
+  availabilityNotes   String?              @map("availability_notes")
+  updatedAt           DateTime             @updatedAt @map("updated_at")
+
+  branch            ShoppingBranch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  product           ShoppingProduct      @relation(fields: [productId], references: [id], onDelete: Cascade)
+  fulfillmentSource GoFulfillmentSource? @relation(fields: [fulfillmentSourceId], references: [id], onDelete: SetNull)
 
   @@unique([branchId, productId])
   @@index([branchId, availabilityStatus])
+  @@index([fulfillmentSourceId])
   @@map("branch_products")
 }
 
@@ -2305,28 +2363,34 @@ model ShoppingOrder {
   deliveryAddress          Json                @map("delivery_address")
   customerInstructions     String              @default("") @map("customer_instructions")
   assignedAgentId          String?             @map("assigned_agent_id") @db.Uuid
+  pickupSourceId           String?             @map("pickup_source_id") @db.Uuid
+  pickupPointMode          String              @default("source") @map("pickup_point_mode")
+  fulfillmentMode          String              @default("ops_marketer") @map("fulfillment_mode")
   logisticsDeliveryId      String?             @map("logistics_delivery_id") @db.Uuid
   pickupVerifiedAt         DateTime?           @map("pickup_verified_at")
   deliveryVerifiedAt       DateTime?           @map("delivery_verified_at")
   createdAt                DateTime            @default(now()) @map("created_at")
   updatedAt                DateTime            @updatedAt @map("updated_at")
 
-  customer         User                  @relation(fields: [customerId], references: [id], onDelete: Restrict)
-  branch           ShoppingBranch?       @relation(fields: [branchId], references: [id], onDelete: SetNull)
-  assignedAgent    Admin?                @relation("ShoppingOrderAssignedAgent", fields: [assignedAgentId], references: [id], onDelete: SetNull)
-  items            ShoppingOrderItem[]
-  assignments      ShoppingAssignment[]
-  approvals        ShoppingApproval[]
-  receipts         ShoppingReceipt[]
-  transactions     ShoppingTransaction[]
-  paymentAttempts  PaymentAttempt[]
-  financialEntries Transaction[]
-  logistics        GoLogisticsDelivery?
-  floats           ShoppingFloat[]
+  customer            User                  @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  branch              ShoppingBranch?       @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  assignedAgent       Admin?                @relation("ShoppingOrderAssignedAgent", fields: [assignedAgentId], references: [id], onDelete: SetNull)
+  pickupSource        GoFulfillmentSource?  @relation("ShoppingOrderPickupSource", fields: [pickupSourceId], references: [id], onDelete: SetNull)
+  items               ShoppingOrderItem[]
+  assignments         ShoppingAssignment[]
+  approvals           ShoppingApproval[]
+  receipts            ShoppingReceipt[]
+  transactions        ShoppingTransaction[]
+  paymentAttempts     PaymentAttempt[]
+  financialEntries    Transaction[]
+  logistics           GoLogisticsDelivery?
+  floats              ShoppingFloat[]
+  sourceLedgerEntries GoSourceLedgerEntry[]
 
   @@index([customerId, createdAt])
   @@index([branchId, status])
   @@index([assignedAgentId, status])
+  @@index([pickupSourceId, status])
   @@map("shopping_orders")
 }
 

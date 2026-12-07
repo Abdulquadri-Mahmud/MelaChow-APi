@@ -4,8 +4,9 @@ import prisma from "../../config/prisma.js";
 import { getPlatformConfig } from "../platformConfig.service.js";
 import { getPostgisBranchDistancesFromAddress } from "../postgres/geography.js";
 import { quoteGoDelivery } from "./pricing.service.js";
-import { ensureGoProductVariantsColumn } from "./goSchemaEnsure.js";
+import { ensureGoFulfillmentSchema, ensureGoProductVariantsColumn } from "./goSchemaEnsure.js";
 import { recordGoDemandBlocker } from "./demandTracking.service.js";
+import { syncPendingSourceCreditsForOrder } from "./fulfillmentSource.service.js";
 import { sendNotification } from "../notification.service.js";
 import { idOrLegacyWhere } from "./identity.util.js";
 
@@ -102,11 +103,22 @@ const ownedAddress = async (customerId, addressId) => {
 };
 
 async function selectBranch(address, items, customer = null) {
+  await ensureGoFulfillmentSchema();
   const branches = await prisma.shoppingBranch.findMany({
     where: { operationalStatus: "active" },
     include: {
       agents: { where: { accountStatus: "active", admin: { isActive: true } }, select: { id: true } },
-      products: { where: { product: { isActive: true } }, select: { productId: true, availabilityStatus: true, price: true } },
+      fulfillmentSources: { where: { isActive: true }, select: { id: true, name: true, sourceType: true, defaultFulfillmentMode: true } },
+      products: {
+        where: { product: { isActive: true } },
+        select: {
+          productId: true,
+          availabilityStatus: true,
+          price: true,
+          fulfillmentSourceId: true,
+          fulfillmentSource: { select: { id: true, name: true, sourceType: true, defaultFulfillmentMode: true } },
+        },
+      },
     },
   });
   if (!branches.length) {
@@ -141,7 +153,7 @@ async function selectBranch(address, items, customer = null) {
       skipReasons.outOfRange += 1;
       continue;
     }
-    if (branch.agents.length === 0) {
+    if (branch.agents.length === 0 && (branch.fulfillmentSources || []).length === 0) {
       skipReasons.noAgent += 1;
       if (!nearestNoAgent || distanceMeters < nearestNoAgent.distanceMeters) nearestNoAgent = branchSummary;
       continue;
@@ -348,6 +360,7 @@ export async function createShoppingOrder({ tokenUserId, body }) {
     const displayName = selectedVariant ? `${product.name} (${selectedVariant.label})` : product.name;
     const rowTotal = unitPrice * BigInt(Math.ceil(item.quantity * 1000)) / 1000n;
     shoppingBudgetKobo += rowTotal;
+    const src = branchProduct.fulfillmentSource || null;
     return {
       productId: product.id,
       itemName: displayName,
@@ -364,11 +377,32 @@ export async function createShoppingOrder({ tokenUserId, body }) {
         unit: selectedVariant?.label || product.unit,
         brand: product.brand,
         branchPriceKobo: String(unitPrice),
+        ...(src ? { fulfillmentSourceId: src.id, fulfillmentSourceName: src.name, fulfillmentSourceType: src.sourceType } : {}),
         ...(selectedVariant ? { variantId: selectedVariant.id, variantLabel: selectedVariant.label, variantPriceKobo: String(selectedVariant.priceKobo) } : {}),
       },
       availabilityStatus: branchProduct.availabilityStatus,
     };
   });
+  // Determine primary pickup source (most items in order) so riders route straight to the marketer/warehouse
+  const sourceCounts = new Map();
+  for (const row of itemRows) {
+    const sid = row.productSnapshot?.fulfillmentSourceId;
+    if (sid) sourceCounts.set(sid, (sourceCounts.get(sid) || 0) + 1);
+  }
+  let primarySourceId = null;
+  let primarySourceCount = 0;
+  for (const [sid, count] of sourceCounts.entries()) {
+    if (count > primarySourceCount) {
+      primarySourceId = sid;
+      primarySourceCount = count;
+    }
+  }
+  const primarySourceObj = primarySourceId
+    ? (selected.branch.fulfillmentSources || []).find((s) => s.id === primarySourceId) || null
+    : null;
+  const defaultFulfillmentMode = primarySourceObj?.defaultFulfillmentMode || (primarySourceId ? "ops_marketer" : "mobile_agent");
+  const defaultPickupPointMode = primarySourceId ? "source" : "branch";
+
   const quote = await quoteGoDelivery({ service: "SHOP", origin: { latitude: selected.branch.latitude, longitude: selected.branch.longitude }, destination: { latitude: address.latitude, longitude: address.longitude } });
   const id = crypto.randomUUID();
   const orderReference = `SHOP-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
@@ -382,6 +416,9 @@ export async function createShoppingOrder({ tokenUserId, body }) {
         id,
         customerId: customer.id,
         branchId: selected.branch.id,
+        pickupSourceId: primarySourceId,
+        pickupPointMode: defaultPickupPointMode,
+        fulfillmentMode: defaultFulfillmentMode,
         orderReference,
         idempotencyKey,
         status: "pending_payment",
@@ -593,6 +630,7 @@ async function finalizeShoppingPayment(reference, payData, source = "customer_ve
     }
     await tx.transaction.upsert({ where: { reference }, create: { userId: order.customerId, shoppingOrderId: order.id, reference, amount: expected, type: "melachow_go_shop_payment", status: "success", provider: "paystack", metadata: { feeBearer, authorisedShoppingBudgetKobo: String(order.authorisedShoppingBudget), serviceFeeKobo: String(order.serviceFee), deliveryFeeKobo: String(order.deliveryFee), source } }, update: {} });
     await tx.goAuditEvent.create({ data: { actorId: order.customerId, actorRole: "system", action: "shopping.payment.confirmed", entityType: "ShoppingOrder", entityId: order.id, details: { reference, amountKobo: String(expected) } } });
+    await syncPendingSourceCreditsForOrder(tx, order.id);
     return updated;
   }).then((confirmedOrder) => {
     // Non-blocking broadcast to all active agents in this branch when dispatchMode is broadcast

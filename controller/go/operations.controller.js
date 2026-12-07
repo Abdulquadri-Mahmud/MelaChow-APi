@@ -4,6 +4,7 @@ import prisma from "../../config/prisma.js";
 import {
   allocateShoppingFloat,
   assignShoppingOrder,
+  bulkCompleteShoppingOrders,
   completeShoppingOrder,
   createShoppingBranch,
   getAgentIdentity,
@@ -12,22 +13,32 @@ import {
   listOperationsOrders,
   listOperationsParcels,
   issueAgentPickupCode,
+  issueMarketerPickupCode,
   listShoppingBranches,
   operationsJson,
   acceptAgentAssignment,
   assertReceiptUploadAllowed,
   batchClaimBranchOrders,
   listShoppingReceipts,
+  sendPickupCodeToAssignedRider,
+  updateOrderPickupConfig,
   updateShoppingItem,
   uploadShoppingReceipt,
   upsertAgentProfile,
 } from "../../services/go/operations.service.js";
 import { syncShoppingBranchPoint } from "../../services/postgres/geography.js";
 import { listGoDeliveryIssues, resolveGoDeliveryIssue } from "../../services/go/deliveryIssue.service.js";
-import { ensureGoProductVariantsColumn } from "../../services/go/goSchemaEnsure.js";
+import { ensureGoFulfillmentSchema, ensureGoProductVariantsColumn } from "../../services/go/goSchemaEnsure.js";
 import { listGoDemandAlerts } from "../../services/go/demandTracking.service.js";
 import { adminReconcileShoppingPayment } from "../../services/go/shopping.service.js";
 import { adminReconcileParcelPayment } from "../../services/go/parcel.service.js";
+import {
+  bulkAssignProductsToSource,
+  listFulfillmentSources,
+  listSourceLedger,
+  saveFulfillmentSource,
+  settleSourcePayout,
+} from "../../services/go/fulfillmentSource.service.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const safeUuid = (value) => (value && UUID_REGEX.test(String(value)) ? String(value) : null);
@@ -72,6 +83,27 @@ export const batchClaimOrders = async (req, res) => {
 export const pickupCode = async (req, res) => {
   try { return res.json({ success: true, ...(await issueAgentPickupCode(req.admin, req.params.orderId)) }); }
   catch (error) { return fail(res, error); }
+};
+
+export const marketerPickupCode = async (req, res) => {
+  try { return res.json({ success: true, ...(await issueMarketerPickupCode(req.admin, req.params.orderId)) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const sendPickupCodeToRider = async (req, res) => {
+  try { return res.json({ success: true, ...(await sendPickupCodeToAssignedRider(req.admin, req.params.orderId)) }); }
+  catch (error) { return fail(res, error); }
+};
+
+export const bulkCompleteOrders = async (req, res) => {
+  try {
+    const orderIds = Array.isArray(req.body?.orderIds) ? req.body.orderIds : [];
+    const result = await bulkCompleteShoppingOrders(req.admin, orderIds);
+    for (const order of result.completed || []) {
+      import("../../services/go/samkaGoDelivery.service.js").then(({ queueGoSamkaDelivery }) => queueGoSamkaDelivery("SHOP", order.id)).catch(() => null);
+    }
+    return res.json({ success: true, ...operationsJson(result) });
+  } catch (error) { return fail(res, error); }
 };
 
 export const updateItem = async (req, res) => {
@@ -189,8 +221,20 @@ export const saveCategory = async (req, res) => {
 
 export const products = async (req, res) => {
   try {
-    await ensureGoProductVariantsColumn();
-    const rows = await prisma.shoppingProduct.findMany({ include: { category: { select: { id: true, name: true } }, branchProducts: { include: { branch: { select: { id: true, name: true } } } } }, orderBy: { createdAt: "desc" }, take: 250 });
+    await ensureGoFulfillmentSchema();
+    const rows = await prisma.shoppingProduct.findMany({
+      include: {
+        category: { select: { id: true, name: true } },
+        branchProducts: {
+          include: {
+            branch: { select: { id: true, name: true } },
+            fulfillmentSource: { select: { id: true, name: true, sourceType: true, phone: true, whatsappPhone: true, address: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: "desc" },
+      take: 250,
+    });
     return res.json({ success: true, products: operationsJson(rows) });
   } catch (error) { return fail(res, error); }
 };
@@ -288,12 +332,13 @@ export const saveProduct = async (req, res) => {
       const availabilityStatus = ["available", "limited", "unavailable"].includes(String(body.availabilityStatus || "available"))
         ? String(body.availabilityStatus || "available")
         : "available";
+      const fulfillmentSourceId = safeUuid(body.fulfillmentSourceId);
       await Promise.all(
         [...new Set(targetBranchIds)].map((branchId) =>
           prisma.branchProduct.upsert({
             where: { branchId_productId: { branchId, productId: product.id } },
-            create: { branchId, productId: product.id, price: inlinePriceKobo, availabilityStatus },
-            update: { price: inlinePriceKobo, availabilityStatus },
+            create: { branchId, productId: product.id, price: inlinePriceKobo, availabilityStatus, ...(fulfillmentSourceId ? { fulfillmentSourceId } : {}) },
+            update: { price: inlinePriceKobo, availabilityStatus, ...(body.fulfillmentSourceId !== undefined ? { fulfillmentSourceId } : {}) },
           })
         )
       );
@@ -303,7 +348,12 @@ export const saveProduct = async (req, res) => {
       where: { id: product.id },
       include: {
         category: { select: { id: true, name: true } },
-        branchProducts: { include: { branch: { select: { id: true, name: true } } } },
+        branchProducts: {
+          include: {
+            branch: { select: { id: true, name: true } },
+            fulfillmentSource: { select: { id: true, name: true, sourceType: true } },
+          },
+        },
       },
     });
 
@@ -313,12 +363,20 @@ export const saveProduct = async (req, res) => {
 
 export const saveBranchProduct = async (req, res) => {
   try {
+    await ensureGoFulfillmentSchema();
     const { branchId, productId } = req.params;
     const price = parseKobo(req.body?.priceKobo, "Product price");
     const availabilityStatus = String(req.body?.availabilityStatus || "available");
     if (!new Set(["available", "limited", "unavailable"]).has(availabilityStatus)) return res.status(400).json({ success: false, message: "Availability status is invalid." });
-    const row = await prisma.branchProduct.upsert({ where: { branchId_productId: { branchId, productId } }, create: { branchId, productId, price, availabilityStatus, availabilityNotes: String(req.body?.availabilityNotes || "").slice(0, 500) || null }, update: { price, availabilityStatus, availabilityNotes: String(req.body?.availabilityNotes || "").slice(0, 500) || null } });
-    await prisma.goAuditEvent.create({ data: { actorId: req.postgresAdminId || null, actorRole: req.admin.role, action: "shopping.branch_product.updated", entityType: "BranchProduct", entityId: row.id, details: { branchId, productId, priceKobo: String(price), availabilityStatus } } });
+    const hasSourceField = Object.prototype.hasOwnProperty.call(req.body || {}, "fulfillmentSourceId");
+    const fulfillmentSourceId = hasSourceField ? safeUuid(req.body?.fulfillmentSourceId) : undefined;
+    const row = await prisma.branchProduct.upsert({
+      where: { branchId_productId: { branchId, productId } },
+      create: { branchId, productId, price, availabilityStatus, availabilityNotes: String(req.body?.availabilityNotes || "").slice(0, 500) || null, ...(fulfillmentSourceId !== undefined ? { fulfillmentSourceId } : {}) },
+      update: { price, availabilityStatus, availabilityNotes: String(req.body?.availabilityNotes || "").slice(0, 500) || null, ...(fulfillmentSourceId !== undefined ? { fulfillmentSourceId } : {}) },
+      include: { fulfillmentSource: { select: { id: true, name: true, sourceType: true } } },
+    });
+    await prisma.goAuditEvent.create({ data: { actorId: req.postgresAdminId || null, actorRole: req.admin.role, action: "shopping.branch_product.updated", entityType: "BranchProduct", entityId: row.id, details: { branchId, productId, priceKobo: String(price), availabilityStatus, fulfillmentSourceId: row.fulfillmentSourceId || null } } });
     return res.json({ success: true, branchProduct: operationsJson(row) });
   } catch (error) { return fail(res, error); }
 };
@@ -417,5 +475,51 @@ export const verifyOrderPayment = async (req, res) => {
         ? await adminReconcileParcelPayment(req.params.orderId)
         : await adminReconcileShoppingPayment(req.params.orderId);
     return res.json({ success: true, ...operationsJson(result) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const fulfillmentSources = async (req, res) => {
+  try {
+    const sources = await listFulfillmentSources({
+      branchId: req.query?.branchId || null,
+      sourceType: req.query?.sourceType || null,
+      includeInactive: req.query?.includeInactive !== "false",
+    });
+    return res.json({ success: true, sources: operationsJson(sources) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const saveFulfillmentSourceHandler = async (req, res) => {
+  try {
+    const saved = await saveFulfillmentSource(req.admin, req.params.sourceId || null, req.body || {});
+    return res.status(req.params.sourceId ? 200 : 201).json({ success: true, source: operationsJson(saved) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const bulkAssignSourceProducts = async (req, res) => {
+  try {
+    const result = await bulkAssignProductsToSource(req.admin, req.body || {});
+    return res.json({ success: true, ...operationsJson(result) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const fulfillmentSourceLedger = async (req, res) => {
+  try {
+    const data = await listSourceLedger(req.params.sourceId, req.query?.limit);
+    return res.json({ success: true, ...operationsJson(data) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const settleFulfillmentSourcePayout = async (req, res) => {
+  try {
+    const data = await settleSourcePayout(req.admin, req.params.sourceId, req.body || {});
+    return res.json({ success: true, ...operationsJson(data) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const updateOrderPickupSource = async (req, res) => {
+  try {
+    const order = await updateOrderPickupConfig(req.admin, req.params.orderId, req.body || {});
+    return res.json({ success: true, order: operationsJson(order) });
   } catch (error) { return fail(res, error); }
 };

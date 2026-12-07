@@ -1,15 +1,17 @@
 import crypto from "crypto";
 import prisma from "../../config/prisma.js";
 import { idOrLegacyWhere } from "./identity.util.js";
+import { releasePendingSourceCreditsForOrder } from "./fulfillmentSource.service.js";
 
 const digest = (sourceOrderId, codeType, code) => crypto.createHash("sha256").update(`${process.env.GO_VERIFICATION_PEPPER || process.env.SAMKA_LOGISTICS_CALLBACK_SIGNING_SECRET || ""}:${sourceOrderId}:${codeType}:${code}`).digest("hex");
 const code = () => crypto.randomInt(0, 1_000_000).toString().padStart(6, "0");
 
-export async function issueGoVerificationCode({ sourceOrderId, service, codeType, actorId = null, actorRole = "system", assignedRiderId = null }) {
+export async function issueGoVerificationCode({ sourceOrderId, service, codeType, actorId = null, actorRole = "system", assignedRiderId = null, expiresInMinutes = 30 }) {
   if (!process.env.GO_VERIFICATION_PEPPER && !process.env.SAMKA_LOGISTICS_CALLBACK_SIGNING_SECRET) throw Object.assign(new Error("Go verification code signing secret is not configured."), { statusCode: 503 });
   const id = String(sourceOrderId);
   const generated = code();
-  const expiresAt = new Date(Date.now() + 30 * 60_000);
+  const ttlMin = Math.min(480, Math.max(5, Number(expiresInMinutes) || 30));
+  const expiresAt = new Date(Date.now() + ttlMin * 60_000);
   await prisma.$transaction(async (tx) => {
     if (service === "SHOP") await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${id}::uuid FOR UPDATE`;
     else await tx.$queryRaw`SELECT id FROM "parcel_orders" WHERE id = ${id}::uuid FOR UPDATE`;
@@ -60,6 +62,9 @@ export async function verifyGoCode({ sourceOrderId, codeType, code, assignedRide
     }
     if (codeType === "pickup") {
       await model.update({ where: { id }, data: { pickupVerifiedAt: new Date(), status: "picked_up" } });
+      if (service === "SHOP") {
+        await releasePendingSourceCreditsForOrder(tx, id);
+      }
     } else {
       await model.update({ where: { id }, data: { deliveryVerifiedAt: new Date(), status: "delivered" } });
     }
@@ -85,6 +90,9 @@ export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId
       const code = await tx.goVerificationCode.findFirst({ where: { sourceOrderId: orderId, codeType: "pickup", verifiedAt: null, revokedAt: null, validationAt: { not: null }, expiresAt: { gt: new Date() } }, orderBy: { issuedAt: "desc" } });
       if (!code) throw Object.assign(new Error("Pickup code must validate before Samka confirms collection."), { statusCode: 409 });
       const updated = await (service === "SHOP" ? tx.shoppingOrder : tx.parcelOrder).update({ where: { id: orderId }, data: { pickupVerifiedAt: new Date(), status: "picked_up" } });
+      if (service === "SHOP") {
+        await releasePendingSourceCreditsForOrder(tx, orderId);
+      }
       await tx.goVerificationCode.update({ where: { id: code.id }, data: { verifiedAt: new Date() } });
       await tx.goAuditEvent.create({ data: { actorRole: "system", action: "go.pickup_code.verified", entityType: service === "SHOP" ? "ShoppingOrder" : "ParcelOrder", entityId: orderId, details: { codeId: code.id, externalDeliveryId } } });
       return updated;

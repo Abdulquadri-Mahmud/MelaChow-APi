@@ -1,0 +1,397 @@
+import crypto from "crypto";
+import prisma from "../../config/prisma.js";
+import { ensureGoFulfillmentSchema } from "./goSchemaEnsure.js";
+
+const VALID_SOURCE_TYPES = new Set(["marketer", "warehouse", "supermarket"]);
+const VALID_FULFILLMENT_MODES = new Set(["ops_marketer", "stationed_agent", "mobile_agent", "warehouse"]);
+const PAYABLE_SOURCE_TYPES = new Set(["marketer", "supermarket"]);
+
+const resolveAdminId = async (identity) => {
+  const id = String(identity?.id || identity?._id || "");
+  if (!id) return null;
+  const admin = await prisma.admin.findUnique({ where: { id }, select: { id: true } }).catch(() => null);
+  return admin?.id || null;
+};
+
+const cleanPhone = (value) => String(value || "").trim().slice(0, 32);
+
+export async function listFulfillmentSources({ branchId = null, sourceType = null, includeInactive = true } = {}) {
+  await ensureGoFulfillmentSchema();
+  const where = {
+    ...(branchId ? { branchId: String(branchId) } : {}),
+    ...(sourceType && VALID_SOURCE_TYPES.has(String(sourceType)) ? { sourceType: String(sourceType) } : {}),
+    ...(!includeInactive ? { isActive: true } : {}),
+  };
+  return prisma.goFulfillmentSource.findMany({
+    where,
+    include: {
+      branch: { select: { id: true, name: true, address: true } },
+      _count: { select: { branchProducts: true, pickupOrders: true } },
+    },
+    orderBy: [{ isActive: "desc" }, { sourceType: "asc" }, { name: "asc" }],
+  });
+}
+
+export async function saveFulfillmentSource(identity, sourceId, body = {}) {
+  await ensureGoFulfillmentSchema();
+  const actorId = await resolveAdminId(identity);
+  const existing = sourceId
+    ? await prisma.goFulfillmentSource.findUnique({ where: { id: String(sourceId) } })
+    : null;
+  if (sourceId && !existing) {
+    throw Object.assign(new Error("Fulfillment source was not found."), { statusCode: 404 });
+  }
+
+  const branchId = String(body.branchId || existing?.branchId || "").trim();
+  if (!branchId) throw Object.assign(new Error("Select a branch for this marketer or warehouse."), { statusCode: 400 });
+  const branch = await prisma.shoppingBranch.findUnique({ where: { id: branchId }, select: { id: true, latitude: true, longitude: true } });
+  if (!branch) throw Object.assign(new Error("Selected branch does not exist."), { statusCode: 404 });
+
+  const name = String(body.name ?? existing?.name ?? "").trim().slice(0, 160);
+  if (!name) throw Object.assign(new Error("Name is required."), { statusCode: 400 });
+
+  const sourceType = String(body.sourceType ?? existing?.sourceType ?? "marketer").trim().toLowerCase();
+  if (!VALID_SOURCE_TYPES.has(sourceType)) {
+    throw Object.assign(new Error("Source type must be marketer, warehouse, or supermarket."), { statusCode: 400 });
+  }
+
+  const defaultFulfillmentMode = String(
+    body.defaultFulfillmentMode ?? existing?.defaultFulfillmentMode ?? (sourceType === "warehouse" ? "warehouse" : "ops_marketer")
+  ).trim();
+  if (!VALID_FULFILLMENT_MODES.has(defaultFulfillmentMode)) {
+    throw Object.assign(new Error("Invalid default fulfillment mode."), { statusCode: 400 });
+  }
+
+  const latRaw = body.latitude !== undefined && body.latitude !== "" && body.latitude !== null ? Number(body.latitude) : existing?.latitude ?? null;
+  const lngRaw = body.longitude !== undefined && body.longitude !== "" && body.longitude !== null ? Number(body.longitude) : existing?.longitude ?? null;
+  if ((latRaw !== null && (!Number.isFinite(latRaw) || latRaw < -90 || latRaw > 90)) || (lngRaw !== null && (!Number.isFinite(lngRaw) || lngRaw < -180 || lngRaw > 180))) {
+    throw Object.assign(new Error("Latitude and longitude must be valid GPS coordinates."), { statusCode: 400 });
+  }
+
+  const data = {
+    branchId,
+    name,
+    sourceType,
+    contactName: String(body.contactName ?? existing?.contactName ?? "").trim().slice(0, 140),
+    phone: cleanPhone(body.phone ?? existing?.phone ?? ""),
+    whatsappPhone: cleanPhone(body.whatsappPhone ?? body.phone ?? existing?.whatsappPhone ?? ""),
+    address: String(body.address ?? existing?.address ?? "").trim().slice(0, 400),
+    latitude: latRaw,
+    longitude: lngRaw,
+    bankName: String(body.bankName ?? existing?.bankName ?? "").trim().slice(0, 120),
+    bankAccountNumber: String(body.bankAccountNumber ?? existing?.bankAccountNumber ?? "").trim().slice(0, 32),
+    bankAccountName: String(body.bankAccountName ?? existing?.bankAccountName ?? "").trim().slice(0, 160),
+    bankCode: String(body.bankCode ?? existing?.bankCode ?? "").trim().slice(0, 24),
+    defaultFulfillmentMode,
+    isActive: body.isActive !== undefined ? Boolean(body.isActive) : (existing?.isActive ?? true),
+    notes: String(body.notes ?? existing?.notes ?? "").trim().slice(0, 1000),
+  };
+
+  const saved = existing
+    ? await prisma.goFulfillmentSource.update({
+        where: { id: existing.id },
+        data,
+        include: { branch: { select: { id: true, name: true } }, _count: { select: { branchProducts: true, pickupOrders: true } } },
+      })
+    : await prisma.goFulfillmentSource.create({
+        data,
+        include: { branch: { select: { id: true, name: true } }, _count: { select: { branchProducts: true, pickupOrders: true } } },
+      });
+
+  await prisma.goAuditEvent.create({
+    data: {
+      actorId,
+      actorRole: String(identity?.role || "admin"),
+      action: existing ? "go.fulfillment_source.updated" : "go.fulfillment_source.created",
+      entityType: "GoFulfillmentSource",
+      entityId: saved.id,
+      details: { branchId, name, sourceType, defaultFulfillmentMode },
+    },
+  }).catch(() => null);
+
+  return saved;
+}
+
+/**
+ * 1-click warehouse migration / bulk product source reassignment.
+ */
+export async function bulkAssignProductsToSource(identity, { branchId, fulfillmentSourceId = null, productIds = [], fromSourceId = null } = {}) {
+  await ensureGoFulfillmentSchema();
+  const actorId = await resolveAdminId(identity);
+  if (!branchId) throw Object.assign(new Error("branchId is required."), { statusCode: 400 });
+
+  let targetSource = null;
+  if (fulfillmentSourceId) {
+    targetSource = await prisma.goFulfillmentSource.findFirst({
+      where: { id: String(fulfillmentSourceId), branchId: String(branchId) },
+    });
+    if (!targetSource) throw Object.assign(new Error("Target marketer/warehouse was not found in this branch."), { statusCode: 404 });
+  }
+
+  const where = { branchId: String(branchId) };
+  if (Array.isArray(productIds) && productIds.length > 0) {
+    where.productId = { in: productIds.map(String) };
+  } else if (fromSourceId) {
+    where.fulfillmentSourceId = String(fromSourceId);
+  } else {
+    throw Object.assign(new Error("Select at least one product or specify a source to migrate from."), { statusCode: 400 });
+  }
+
+  const result = await prisma.branchProduct.updateMany({
+    where,
+    data: { fulfillmentSourceId: targetSource ? targetSource.id : null },
+  });
+
+  await prisma.goAuditEvent.create({
+    data: {
+      actorId,
+      actorRole: String(identity?.role || "admin"),
+      action: "go.fulfillment_source.bulk_reassign_products",
+      entityType: "GoFulfillmentSource",
+      entityId: targetSource?.id || String(branchId),
+      details: {
+        branchId,
+        targetSourceId: targetSource?.id || null,
+        targetSourceName: targetSource?.name || "Unassigned",
+        fromSourceId: fromSourceId || null,
+        updatedCount: result.count,
+      },
+    },
+  }).catch(() => null);
+
+  return { updatedCount: result.count, targetSource };
+}
+
+export async function listSourceLedger(sourceId, limit = 60) {
+  await ensureGoFulfillmentSchema();
+  const source = await prisma.goFulfillmentSource.findUnique({
+    where: { id: String(sourceId) },
+    include: { branch: { select: { id: true, name: true } } },
+  });
+  if (!source) throw Object.assign(new Error("Fulfillment source not found."), { statusCode: 404 });
+  const entries = await prisma.goSourceLedgerEntry.findMany({
+    where: { sourceId: source.id },
+    include: { shoppingOrder: { select: { id: true, orderReference: true, status: true, createdAt: true } } },
+    orderBy: { createdAt: "desc" },
+    take: Math.min(200, Math.max(1, Number(limit) || 60)),
+  });
+  return { source, entries };
+}
+
+export async function settleSourcePayout(identity, sourceId, { amountKobo = null, reference = "", notes = "" } = {}) {
+  await ensureGoFulfillmentSchema();
+  const actorId = await resolveAdminId(identity);
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "go_fulfillment_sources" WHERE id = ${String(sourceId)}::uuid FOR UPDATE`;
+    const source = await tx.goFulfillmentSource.findUnique({ where: { id: String(sourceId) } });
+    if (!source) throw Object.assign(new Error("Fulfillment source not found."), { statusCode: 404 });
+    if (!PAYABLE_SOURCE_TYPES.has(source.sourceType)) {
+      throw Object.assign(new Error("Internal warehouses do not require external payouts."), { statusCode: 409 });
+    }
+    const available = source.availableBalanceKobo || 0n;
+    if (available <= 0n) {
+      throw Object.assign(new Error("No available balance to settle for this marketer."), { statusCode: 409 });
+    }
+    const payoutAmount = amountKobo !== null && amountKobo !== undefined && amountKobo !== ""
+      ? BigInt(String(amountKobo))
+      : available;
+    if (payoutAmount <= 0n || payoutAmount > available) {
+      throw Object.assign(new Error("Payout amount must be between ₦1 and the available balance."), { statusCode: 400 });
+    }
+
+    const ref = String(reference || "").trim() || `SRC_PAYOUT_${source.id.slice(0, 8).toUpperCase()}_${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+    const updatedSource = await tx.goFulfillmentSource.update({
+      where: { id: source.id },
+      data: {
+        availableBalanceKobo: { decrement: payoutAmount },
+        totalPaidOutKobo: { increment: payoutAmount },
+      },
+    });
+    const entry = await tx.goSourceLedgerEntry.create({
+      data: {
+        sourceId: source.id,
+        entryType: "payout_settled",
+        amountKobo: payoutAmount,
+        status: "settled",
+        reference: ref,
+        notes: String(notes || `Bank settlement to ${source.bankName || "marketer bank"} ${source.bankAccountNumber || ""}`).trim().slice(0, 500),
+        createdBy: actorId,
+      },
+    });
+    await tx.goAuditEvent.create({
+      data: {
+        actorId,
+        actorRole: String(identity?.role || "admin"),
+        action: "go.fulfillment_source.payout_settled",
+        entityType: "GoFulfillmentSource",
+        entityId: source.id,
+        details: { payoutAmountKobo: String(payoutAmount), reference: ref, remainingAvailableKobo: String(updatedSource.availableBalanceKobo) },
+      },
+    });
+    return { source: updatedSource, entry };
+  }, { isolationLevel: "Serializable" });
+}
+
+/**
+ * Computes per-source kobo totals for an order's items.
+ * Uses actualTotal when recorded, otherwise estimatedUnitPrice * requestedQuantity.
+ */
+function computeSourceTotalsForItems(items = [], fallbackPickupSourceId = null, fallbackPickupSourceType = null) {
+  const totals = new Map();
+  for (const item of items) {
+    const snap = item.productSnapshot && typeof item.productSnapshot === "object" ? item.productSnapshot : {};
+    if (snap.customerRejected === true) continue;
+    if (item.availabilityStatus === "unavailable" && Number(item.purchasedQuantity ?? 0) === 0) continue;
+
+    const sourceId = snap.fulfillmentSourceId || fallbackPickupSourceId || null;
+    const sourceType = snap.fulfillmentSourceType || fallbackPickupSourceType || null;
+    if (!sourceId) continue;
+    if (sourceType && !PAYABLE_SOURCE_TYPES.has(String(sourceType))) continue;
+
+    let amount = 0n;
+    if (item.actualTotal !== null && item.actualTotal !== undefined) {
+      amount = BigInt(item.actualTotal);
+    } else if (item.estimatedUnitPrice !== null && item.estimatedUnitPrice !== undefined) {
+      const qty = Number(item.purchasedQuantity ?? item.requestedQuantity ?? 0);
+      amount = BigInt(item.estimatedUnitPrice) * BigInt(Math.max(0, Math.round(qty * 1000))) / 1000n;
+    }
+    if (amount <= 0n) continue;
+    totals.set(sourceId, (totals.get(sourceId) || 0n) + amount);
+  }
+  return totals;
+}
+
+/**
+ * Creates or reconciles pending ledger credits for marketer/supermarket sources on a paid order.
+ * Safe to call multiple times (idempotent per order+source).
+ */
+export async function syncPendingSourceCreditsForOrder(tx, orderId) {
+  const order = await tx.shoppingOrder.findUnique({
+    where: { id: String(orderId) },
+    include: { items: true, pickupSource: true },
+  });
+  if (!order) return;
+
+  const sourceTotals = computeSourceTotalsForItems(
+    order.items,
+    order.pickupSourceId,
+    order.pickupSource?.sourceType || null
+  );
+
+  // Verify source types from DB for any sources in sourceTotals
+  const sourceIds = [...sourceTotals.keys()];
+  const sources = sourceIds.length
+    ? await tx.goFulfillmentSource.findMany({ where: { id: { in: sourceIds } } })
+    : [];
+  const payableIds = new Set(sources.filter((s) => PAYABLE_SOURCE_TYPES.has(s.sourceType)).map((s) => s.id));
+
+  const existingEntries = await tx.goSourceLedgerEntry.findMany({
+    where: { shoppingOrderId: order.id, entryType: "order_pending" },
+  });
+  const existingBySource = new Map(existingEntries.map((e) => [e.sourceId, e]));
+
+  // Update or create entries for payable sources
+  for (const [sourceId, newAmount] of sourceTotals.entries()) {
+    if (!payableIds.has(sourceId)) continue;
+    const existing = existingBySource.get(sourceId);
+    if (!existing) {
+      await tx.goSourceLedgerEntry.create({
+        data: {
+          sourceId,
+          shoppingOrderId: order.id,
+          entryType: "order_pending",
+          amountKobo: newAmount,
+          status: "pending",
+          reference: `GO_SRC_PENDING_${order.id}_${sourceId}`,
+          notes: `Pending marketer credit for ${order.orderReference} (releases on rider pickup).`,
+        },
+      });
+      await tx.goFulfillmentSource.update({
+        where: { id: sourceId },
+        data: { pendingBalanceKobo: { increment: newAmount } },
+      });
+    } else if (existing.status === "pending" && existing.amountKobo !== newAmount) {
+      const diff = newAmount - existing.amountKobo;
+      await tx.goSourceLedgerEntry.update({
+        where: { id: existing.id },
+        data: { amountKobo: newAmount },
+      });
+      if (diff !== 0n) {
+        await tx.goFulfillmentSource.update({
+          where: { id: sourceId },
+          data: { pendingBalanceKobo: diff > 0n ? { increment: diff } : { decrement: -diff } },
+        });
+      }
+    }
+  }
+
+  // Zero out any existing pending entry whose items were all rejected
+  for (const existing of existingEntries) {
+    if (existing.status === "pending" && !sourceTotals.has(existing.sourceId)) {
+      const oldAmount = existing.amountKobo;
+      await tx.goSourceLedgerEntry.update({
+        where: { id: existing.id },
+        data: { status: "reversed", amountKobo: 0n, notes: "Reversed because items were skipped or rejected." },
+      });
+      if (oldAmount > 0n) {
+        await tx.goFulfillmentSource.update({
+          where: { id: existing.sourceId },
+          data: { pendingBalanceKobo: { decrement: oldAmount } },
+        });
+      }
+    }
+  }
+}
+
+/**
+ * Promotes all pending source credits for an order to Available Balance when the rider confirms pickup.
+ */
+export async function releasePendingSourceCreditsForOrder(tx, orderId) {
+  const pendingEntries = await tx.goSourceLedgerEntry.findMany({
+    where: { shoppingOrderId: String(orderId), entryType: "order_pending", status: "pending" },
+  });
+  for (const entry of pendingEntries) {
+    await tx.goSourceLedgerEntry.update({
+      where: { id: entry.id },
+      data: {
+        status: "available",
+        notes: `${entry.notes} Released to available balance on rider pickup.`,
+      },
+    });
+    if (entry.amountKobo > 0n) {
+      await tx.goFulfillmentSource.update({
+        where: { id: entry.sourceId },
+        data: {
+          pendingBalanceKobo: { decrement: entry.amountKobo },
+          availableBalanceKobo: { increment: entry.amountKobo },
+        },
+      });
+    }
+  }
+}
+
+/**
+ * Reverses pending source credits when an order is cancelled or closed (e.g., Action of Customer).
+ */
+export async function reversePendingSourceCreditsForOrder(tx, orderId, reason = "Order cancelled") {
+  const pendingEntries = await tx.goSourceLedgerEntry.findMany({
+    where: { shoppingOrderId: String(orderId), entryType: "order_pending", status: "pending" },
+  });
+  for (const entry of pendingEntries) {
+    await tx.goSourceLedgerEntry.update({
+      where: { id: entry.id },
+      data: {
+        status: "reversed",
+        notes: `Reversed: ${reason}`,
+      },
+    });
+    if (entry.amountKobo > 0n) {
+      await tx.goFulfillmentSource.update({
+        where: { id: entry.sourceId },
+        data: {
+          pendingBalanceKobo: { decrement: entry.amountKobo },
+        },
+      });
+    }
+  }
+}

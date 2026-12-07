@@ -4,6 +4,7 @@ import { getCustomerGoVerificationCode } from "../../services/go/verification.se
 import { cancelCustomerGoOrder } from "../../services/go/cancellation.service.js";
 import { verifyParcelPayment } from "../../services/go/parcel.service.js";
 import { sendNotification } from "../../services/notification.service.js";
+import { reversePendingSourceCreditsForOrder } from "../../services/go/fulfillmentSource.service.js";
 import {
   adminReconcileShoppingPayment,
   createShoppingOrder,
@@ -266,6 +267,8 @@ export const respondToApproval = async (req, res) => {
               },
             },
           });
+
+          await reversePendingSourceCreditsForOrder(tx, current.shoppingOrderId, "Action of Customer: all updated items rejected");
 
           for (const float of (current.shoppingOrder.floats || []).filter((f) => f.status === "allocated")) {
             await tx.shoppingFloat.update({
