@@ -302,10 +302,16 @@ export async function issueMarketerPickupCode(identity, orderId, { forceReissue 
   }
   const existingAddr = order.deliveryAddress && typeof order.deliveryAddress === "object" ? order.deliveryAddress : {};
   if (existingAddr.marketerDispatchedAt && !forceReissue) {
-    throw Object.assign(
-      new Error("This order and its pickup code were already sent to the marketer. Avoid re-sending so the marketer does not pack twice or use a revoked code."),
-      { statusCode: 409, code: "ALREADY_SENT_TO_MARKETER" }
-    );
+    const activeCode = await prisma.goVerificationCode.findFirst({
+      where: { sourceOrderId: order.id, service: "SHOP", codeType: "pickup", verifiedAt: null, revokedAt: null, expiresAt: { gt: new Date() } },
+      select: { id: true },
+    });
+    if (activeCode) {
+      throw Object.assign(
+        new Error("This order already has an active pickup code sent to the marketer. Use 'Reissue Code' in Breakdown only if the code expired or was lost."),
+        { statusCode: 409, code: "ALREADY_SENT_TO_MARKETER" }
+      );
+    }
   }
   const issued = await issueGoVerificationCode({
     sourceOrderId: order.id,

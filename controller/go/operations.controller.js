@@ -86,8 +86,10 @@ export const pickupCode = async (req, res) => {
 };
 
 export const marketerPickupCode = async (req, res) => {
-  try { return res.json({ success: true, ...(await issueMarketerPickupCode(req.admin, req.params.orderId)) }); }
-  catch (error) { return fail(res, error); }
+  try {
+    const forceReissue = req.body?.forceReissue === true;
+    return res.json({ success: true, ...(await issueMarketerPickupCode(req.admin, req.params.orderId, { forceReissue })) });
+  } catch (error) { return fail(res, error); }
 };
 
 export const sendPickupCodeToRider = async (req, res) => {
