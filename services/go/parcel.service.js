@@ -198,7 +198,7 @@ export async function processParcelPaymentWebhook(payData) {
 
 export async function getCustomerParcelOrders(tokenUserId) {
   const customer = await customerIdentity(tokenUserId);
-  return prisma.parcelOrder.findMany({ where: { customerId: customer.id }, orderBy: { createdAt: "desc" } });
+  return prisma.parcelOrder.findMany({ where: { customerId: customer.id, status: { not: "pending_payment" } }, orderBy: { createdAt: "desc" } });
 }
 
 export async function getCustomerParcelOrder(tokenUserId, orderId) {

@@ -54,8 +54,21 @@ const kobo = (value, label, { required = false } = {}) => {
 
 export const toGoJson = (value) => {
   if (typeof value === "bigint") return value.toString();
+  if (value === null || value === undefined) return value;
   if (Array.isArray(value)) return value.map(toGoJson);
-  if (value && typeof value === "object" && !(value instanceof Date)) {
+  if (value instanceof Date) return value;
+  if (typeof value === "object") {
+    // Convert Prisma Decimal / decimal.js instances ({ s, e, d }) cleanly to numbers
+    if (
+      typeof value.toNumber === "function" &&
+      typeof value.toFixed === "function" &&
+      Array.isArray(value.d)
+    ) {
+      return Number(value.toString());
+    }
+    if (typeof value.toJSON === "function") {
+      return toGoJson(value.toJSON());
+    }
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, toGoJson(item)]));
   }
   return value;
@@ -235,6 +248,57 @@ export async function listShoppingProducts({ q = "", categoryId = null, branchId
     include: { category: { select: { id: true, name: true, slug: true } }, branchProducts: { where: { ...(branchId ? { branchId: String(branchId) } : {}), branch: { operationalStatus: "active" } }, include: { branch: { select: { id: true, name: true } } } } },
     orderBy: { name: "asc" }, take, ...(cursor ? { cursor: { id: String(cursor) }, skip: 1 } : {}),
   });
+}
+
+export async function quoteShoppingOrder({ tokenUserId, body }) {
+  await ensureGoProductVariantsColumn();
+  const customer = await customerIdentity(tokenUserId);
+  const address = await ownedAddress(customer.id, body.addressId);
+  const items = validateRequestedItems(body.items);
+  const selected = await selectBranch(address, items, customer);
+  const byId = new Map();
+  for (const item of items) if (item.productId) byId.set(item.productId, item);
+  const products = byId.size ? await prisma.shoppingProduct.findMany({ where: { id: { in: [...byId.keys()] }, isActive: true } }) : [];
+  if (products.length !== byId.size) throw Object.assign(new Error("A selected catalogue product is no longer active."), { statusCode: 409 });
+  const productMap = new Map(products.map((product) => [product.id, product]));
+
+  let shoppingBudgetKobo = 0n;
+  for (const item of items) {
+    if (item.type === "CUSTOM_REQUEST") {
+      shoppingBudgetKobo += item.maximumBudgetKobo;
+      continue;
+    }
+    const branchProduct = selected.prices.get(item.productId);
+    if (!branchProduct) throw Object.assign(new Error("One or more catalogue items are not served by the available branches."), { statusCode: 409 });
+    const product = productMap.get(item.productId);
+    if (branchProduct.availabilityStatus === "unavailable") throw Object.assign(new Error(`${product.name} is currently unavailable at this branch. Remove it or try later.`), { statusCode: 409 });
+    const productVariants = Array.isArray(product.variants) ? product.variants : [];
+    let selectedVariant = null;
+    if (item.variantId) {
+      selectedVariant = productVariants.find((v) => String(v?.id) === item.variantId) || null;
+      if (!selectedVariant) throw Object.assign(new Error(`A selected size/variant for ${product.name} is no longer available.`), { statusCode: 409 });
+      if (selectedVariant.isAvailable === false) throw Object.assign(new Error(`${product.name} (${selectedVariant.label}) is currently unavailable.`), { statusCode: 409 });
+    }
+    const unitPrice = selectedVariant?.priceKobo ? BigInt(selectedVariant.priceKobo) : branchProduct.price;
+    shoppingBudgetKobo += unitPrice * BigInt(Math.ceil(item.quantity * 1000)) / 1000n;
+  }
+
+  const quote = await quoteGoDelivery({
+    service: "SHOP",
+    origin: { latitude: selected.branch.latitude, longitude: selected.branch.longitude },
+    destination: { latitude: address.latitude, longitude: address.longitude },
+  });
+  const totalKobo = shoppingBudgetKobo + quote.serviceFeeKobo + quote.deliveryFeeKobo;
+  return {
+    order: {
+      branch: { id: selected.branch.id, name: selected.branch.name },
+      authorisedShoppingBudget: shoppingBudgetKobo,
+      serviceFee: quote.serviceFeeKobo,
+      deliveryFee: quote.deliveryFeeKobo,
+    },
+    totalKobo,
+    quote,
+  };
 }
 
 export async function createShoppingOrder({ tokenUserId, body }) {
@@ -552,7 +616,11 @@ export async function processShoppingPaymentWebhook(payData) {
 
 export async function getCustomerShoppingOrders(tokenUserId) {
   const customer = await customerIdentity(tokenUserId);
-  return prisma.shoppingOrder.findMany({ where: { customerId: customer.id }, include: { items: true, branch: { select: { name: true } }, approvals: { where: { customerDecision: "pending" } } }, orderBy: { createdAt: "desc" } });
+  return prisma.shoppingOrder.findMany({
+    where: { customerId: customer.id, status: { not: "pending_payment" } },
+    include: { items: true, branch: { select: { name: true } }, approvals: { where: { customerDecision: "pending" } } },
+    orderBy: { createdAt: "desc" },
+  });
 }
 
 export async function getCustomerShoppingOrder(tokenUserId, orderId) {

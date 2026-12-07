@@ -11,6 +11,7 @@ import {
   initializeShoppingApprovalTopUp,
   listShoppingCategories,
   listShoppingProducts,
+  quoteShoppingOrder,
   resolveGoCallbackUrl,
   toGoJson,
   verifyShoppingPayment,
@@ -27,6 +28,13 @@ export const getProducts = async (req, res) => {
   try {
     const products = await listShoppingProducts({ q: req.query.q || "", categoryId: req.query.categoryId || null, branchId: req.query.branchId || null, limit: req.query.limit, cursor: req.query.cursor || null });
     return res.json({ success: true, products: toGoJson(products) });
+  } catch (error) { return respondError(res, error); }
+};
+
+export const quoteOrder = async (req, res) => {
+  try {
+    const result = await quoteShoppingOrder({ tokenUserId: req.userId, body: req.body || {} });
+    return res.json({ success: true, order: toGoJson(result.order), totalKobo: String(result.totalKobo), quote: toGoJson(result.quote) });
   } catch (error) { return respondError(res, error); }
 };
 

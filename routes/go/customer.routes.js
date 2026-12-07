@@ -7,6 +7,7 @@ const router = express.Router();
 
 router.get("/shop/categories", shopping.getCategories);
 router.get("/shop/products", shopping.getProducts);
+router.post("/shop/quote", auth, shopping.quoteOrder);
 router.post("/shop/orders", auth, shopping.createOrder);
 router.get("/shop/orders", auth, shopping.listOrders);
 router.get("/shop/orders/:orderId", auth, shopping.getOrder);
