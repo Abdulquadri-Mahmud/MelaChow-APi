@@ -720,6 +720,7 @@ export async function processShoppingPaymentWebhook(payData) {
 }
 
 export async function getCustomerShoppingOrders(tokenUserId) {
+  await ensureGoFulfillmentSchema();
   const customer = await customerIdentity(tokenUserId);
   return prisma.shoppingOrder.findMany({
     where: { customerId: customer.id, status: { not: "pending_payment" } },
@@ -729,6 +730,7 @@ export async function getCustomerShoppingOrders(tokenUserId) {
 }
 
 export async function getCustomerShoppingOrder(tokenUserId, orderId) {
+  await ensureGoFulfillmentSchema();
   const customer = await customerIdentity(tokenUserId);
   const order = await prisma.shoppingOrder.findFirst({ where: { id: String(orderId), customerId: customer.id }, include: { items: true, branch: { select: { name: true } }, approvals: true, logistics: { select: { dispatchStatus: true, externalStatus: true } } } });
   if (!order) throw Object.assign(new Error("Shopping order not found."), { statusCode: 404 });
