@@ -751,23 +751,25 @@ export async function listPublicGoMarkets({ storeCategory = null, q = "" } = {})
 
   const deliveryFeeFromKobo = Number(shopPolicy?.minimumFee || shopPolicy?.baseFee || 100000);
 
-  return sources.map((s) => {
-    const openStatus = evaluateStoreOpenStatus(s);
-    return {
-      id: s.id,
-      branchId: s.branchId,
-      branchName: s.branch?.name || "",
-      name: s.name,
-      sourceType: s.sourceType,
-      storeCategory: s.storeCategory || "local_market",
-      coverImage: s.coverImage || "",
-      logoImage: s.logoImage || "",
-      address: s.address || s.branch?.address || "",
-      prepTimeLabel: s.prepTimeLabel || "25 - 35 min",
-      deliveryFeeFromKobo,
-      productCount: s._count?.branchProducts || 0,
-      isVerified: true,
-      ...openStatus,
-    };
-  });
+  return sources
+    .map((s) => {
+      const openStatus = evaluateStoreOpenStatus(s);
+      return {
+        id: s.id,
+        branchId: s.branchId,
+        branchName: s.branch?.name || "",
+        name: s.name,
+        sourceType: s.sourceType,
+        storeCategory: s.storeCategory || "local_market",
+        coverImage: s.coverImage || "",
+        logoImage: s.logoImage || "",
+        address: s.address || s.branch?.address || "",
+        prepTimeLabel: s.prepTimeLabel || "25 - 35 min",
+        deliveryFeeFromKobo,
+        productCount: s._count?.branchProducts || 0,
+        isVerified: true,
+        ...openStatus,
+      };
+    })
+    .sort((a, b) => Number(Boolean(b.isOpen)) - Number(Boolean(a.isOpen)));
 }
