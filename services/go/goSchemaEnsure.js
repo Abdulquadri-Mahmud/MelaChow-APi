@@ -121,6 +121,14 @@ export function ensureGoFulfillmentSchema() {
         ON "go_source_ledger_entries"("shopping_order_id", "status");
       `);
       await prisma.$executeRawUnsafe(`
+        ALTER TABLE "shopping_categories"
+        ADD COLUMN IF NOT EXISTS "store_category" TEXT NOT NULL DEFAULT 'local_market';
+      `);
+      await prisma.$executeRawUnsafe(`
+        CREATE INDEX IF NOT EXISTS "shopping_categories_store_category_sort_order_idx"
+        ON "shopping_categories"("store_category", "sort_order");
+      `);
+      await prisma.$executeRawUnsafe(`
         ALTER TABLE "branch_products"
         ADD COLUMN IF NOT EXISTS "fulfillment_source_id" UUID;
       `);

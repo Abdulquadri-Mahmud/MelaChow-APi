@@ -268,8 +268,38 @@ const validateRequestedItems = (items) => {
   });
 };
 
-export async function listShoppingCategories() {
-  return prisma.shoppingCategory.findMany({ where: { isActive: true }, orderBy: [{ sortOrder: "asc" }, { name: "asc" }] });
+export async function listShoppingCategories({ sourceId = null, storeCategory = null } = {}) {
+  await ensureGoFulfillmentSchema();
+  let matchingSourceIds = null;
+  if (sourceId) {
+    const children = await prisma.goFulfillmentSource.findMany({
+      where: { parentSourceId: String(sourceId), isActive: true },
+      select: { id: true },
+    });
+    matchingSourceIds = [String(sourceId), ...children.map((c) => c.id)];
+  }
+  return prisma.shoppingCategory.findMany({
+    where: {
+      isActive: true,
+      ...(storeCategory ? { storeCategory: String(storeCategory).trim() } : {}),
+      products: {
+        some: {
+          isActive: true,
+          ...(matchingSourceIds
+            ? {
+                branchProducts: {
+                  some: {
+                    fulfillmentSourceId: { in: matchingSourceIds },
+                    branch: { operationalStatus: "active" },
+                  },
+                },
+              }
+            : {}),
+        },
+      },
+    },
+    orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
+  });
 }
 
 export async function listShoppingProducts({ q = "", categoryId = null, branchId = null, sourceId = null, limit = 100, cursor = null } = {}) {

@@ -214,18 +214,50 @@ export const updateBranch = async (req, res) => {
   } catch (error) { return fail(res, error); }
 };
 
+const ALLOWED_STORE_CATEGORIES = new Set([
+  "local_market",
+  "groceries",
+  "supermarket",
+  "pharmacy",
+  "gadgets",
+  "warehouse",
+  "other",
+]);
+
+const normalizeStoreCategory = (val) => {
+  const s = String(val || "local_market").trim().toLowerCase();
+  return ALLOWED_STORE_CATEGORIES.has(s) ? s : "local_market";
+};
+
 export const categories = async (_req, res) => {
-  try { return res.json({ success: true, categories: await prisma.shoppingCategory.findMany({ orderBy: [{ sortOrder: "asc" }, { name: "asc" }] }) }); }
+  try {
+    await ensureGoFulfillmentSchema();
+    const rows = await prisma.shoppingCategory.findMany({
+      orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
+      include: { _count: { select: { products: true } } },
+    });
+    return res.json({ success: true, categories: rows });
+  }
   catch (error) { return fail(res, error); }
 };
 
 export const saveCategory = async (req, res) => {
   try {
+    await ensureGoFulfillmentSchema();
     const body = req.body || {};
     const name = String(body.name || "").trim();
     const slug = slugify(body.slug || name);
     if (name.length < 2 || name.length > 120 || !slug) return res.status(400).json({ success: false, message: "Category name is invalid." });
-    const data = { name, slug, description: String(body.description || "").slice(0, 1000), image: String(body.image || "").slice(0, 2000), parentCategoryId: body.parentCategoryId || null, isActive: body.isActive !== false, sortOrder: Number.isInteger(Number(body.sortOrder)) ? Number(body.sortOrder) : 0 };
+    const data = {
+      name,
+      slug,
+      description: String(body.description || "").slice(0, 1000),
+      image: String(body.image || "").slice(0, 2000),
+      storeCategory: normalizeStoreCategory(body.storeCategory),
+      parentCategoryId: body.parentCategoryId || null,
+      isActive: body.isActive !== false,
+      sortOrder: Number.isInteger(Number(body.sortOrder)) ? Number(body.sortOrder) : 0,
+    };
     const category = req.params.categoryId
       ? await prisma.shoppingCategory.update({ where: { id: req.params.categoryId }, data })
       : await prisma.shoppingCategory.create({ data });
@@ -238,11 +270,22 @@ export const products = async (req, res) => {
     await ensureGoFulfillmentSchema();
     const rows = await prisma.shoppingProduct.findMany({
       include: {
-        category: { select: { id: true, name: true } },
+        category: { select: { id: true, name: true, storeCategory: true } },
         branchProducts: {
           include: {
             branch: { select: { id: true, name: true } },
-            fulfillmentSource: { select: { id: true, name: true, sourceType: true, phone: true, whatsappPhone: true, address: true } },
+            fulfillmentSource: {
+              select: {
+                id: true,
+                name: true,
+                sourceType: true,
+                storeCategory: true,
+                parentSourceId: true,
+                phone: true,
+                whatsappPhone: true,
+                address: true,
+              },
+            },
           },
         },
       },
@@ -282,7 +325,7 @@ const sanitizeProductVariants = (rawVariants) => {
 
 export const saveProduct = async (req, res) => {
   try {
-    await ensureGoProductVariantsColumn();
+    await ensureGoFulfillmentSchema();
     const body = req.body || {};
     const name = String(body.name || "").trim();
     const slug = slugify(body.slug || name);
@@ -328,6 +371,19 @@ export const saveProduct = async (req, res) => {
       inlinePriceKobo = fallbackVariantMinKobo;
     }
 
+    const fulfillmentSourceId = safeUuid(body.fulfillmentSourceId);
+    let resolvedSourceBranchId = null;
+    if (fulfillmentSourceId) {
+      const src = await prisma.goFulfillmentSource.findUnique({
+        where: { id: fulfillmentSourceId },
+        select: { id: true, branchId: true },
+      });
+      if (!src) {
+        return res.status(400).json({ success: false, message: "Selected seller or store was not found." });
+      }
+      resolvedSourceBranchId = src.branchId;
+    }
+
     const applyToAllBranches = body.applyToAllBranches === true || body.branchId === "__all__";
     const targetBranchIds = [];
     if (applyToAllBranches) {
@@ -340,32 +396,49 @@ export const saveProduct = async (req, res) => {
       targetBranchIds.push(...body.branchIds.map(String).filter(Boolean));
     } else if (body.branchId && String(body.branchId).trim()) {
       targetBranchIds.push(String(body.branchId).trim());
+    } else if (resolvedSourceBranchId) {
+      targetBranchIds.push(resolvedSourceBranchId);
     }
 
     if (inlinePriceKobo !== null && targetBranchIds.length > 0) {
       const availabilityStatus = ["available", "limited", "unavailable"].includes(String(body.availabilityStatus || "available"))
         ? String(body.availabilityStatus || "available")
         : "available";
-      const fulfillmentSourceId = safeUuid(body.fulfillmentSourceId);
       await Promise.all(
-        [...new Set(targetBranchIds)].map((branchId) =>
-          prisma.branchProduct.upsert({
+        [...new Set(targetBranchIds)].map((branchId) => {
+          const sourceForBranch =
+            fulfillmentSourceId && (!resolvedSourceBranchId || resolvedSourceBranchId === branchId)
+              ? fulfillmentSourceId
+              : body.fulfillmentSourceId === null || body.fulfillmentSourceId === ""
+                ? null
+                : undefined;
+          return prisma.branchProduct.upsert({
             where: { branchId_productId: { branchId, productId: product.id } },
-            create: { branchId, productId: product.id, price: inlinePriceKobo, availabilityStatus, ...(fulfillmentSourceId ? { fulfillmentSourceId } : {}) },
-            update: { price: inlinePriceKobo, availabilityStatus, ...(body.fulfillmentSourceId !== undefined ? { fulfillmentSourceId } : {}) },
-          })
-        )
+            create: {
+              branchId,
+              productId: product.id,
+              price: inlinePriceKobo,
+              availabilityStatus,
+              ...(sourceForBranch ? { fulfillmentSourceId: sourceForBranch } : {}),
+            },
+            update: {
+              price: inlinePriceKobo,
+              availabilityStatus,
+              ...(sourceForBranch !== undefined ? { fulfillmentSourceId: sourceForBranch } : {}),
+            },
+          });
+        })
       );
     }
 
     const hydrated = await prisma.shoppingProduct.findUnique({
       where: { id: product.id },
       include: {
-        category: { select: { id: true, name: true } },
+        category: { select: { id: true, name: true, storeCategory: true } },
         branchProducts: {
           include: {
             branch: { select: { id: true, name: true } },
-            fulfillmentSource: { select: { id: true, name: true, sourceType: true } },
+            fulfillmentSource: { select: { id: true, name: true, sourceType: true, storeCategory: true, parentSourceId: true } },
           },
         },
       },

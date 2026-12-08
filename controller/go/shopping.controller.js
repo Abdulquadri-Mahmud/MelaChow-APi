@@ -22,9 +22,18 @@ import {
 
 const respondError = (res, error) => res.status(error.statusCode || 500).json({ success: false, message: error.message || "MelaChow Go request failed." });
 
-export const getCategories = async (_req, res) => {
-  try { return res.json({ success: true, categories: await listShoppingCategories() }); }
-  catch (error) { return respondError(res, error); }
+export const getCategories = async (req, res) => {
+  try {
+    return res.json({
+      success: true,
+      categories: await listShoppingCategories({
+        sourceId: req.query.sourceId || null,
+        storeCategory: req.query.storeCategory || null,
+      }),
+    });
+  } catch (error) {
+    return respondError(res, error);
+  }
 };
 
 export const getMarkets = async (req, res) => {

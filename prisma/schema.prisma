@@ -2193,6 +2193,7 @@ model ShoppingCategory {
   slug             String   @unique
   description      String   @default("")
   image            String   @default("")
+  storeCategory    String   @default("local_market") @map("store_category")
   parentCategoryId String?  @map("parent_category_id") @db.Uuid
   isActive         Boolean  @default(true) @map("is_active")
   sortOrder        Int      @default(0) @map("sort_order")
@@ -2204,6 +2205,7 @@ model ShoppingCategory {
   products ShoppingProduct[]
 
   @@index([parentCategoryId, sortOrder])
+  @@index([storeCategory, sortOrder])
   @@map("shopping_categories")
 }
 
