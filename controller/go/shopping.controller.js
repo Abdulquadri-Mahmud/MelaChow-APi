@@ -200,6 +200,7 @@ export const respondToApproval = async (req, res) => {
                 create: { ownerId: customer.id, ownerModel: "User", balance: Number(refundedKobo), totalEarned: 0, totalWithdrawn: 0 },
                 update: { balance: { increment: Number(refundedKobo) } },
               });
+              await tx.user.update({ where: { id: customer.id }, data: { walletBalance: wallet.balance } }).catch(() => null);
               const reference = `GO_REJECT_REFUND_${current.shoppingOrderId.replaceAll("-", "")}`;
               await tx.walletTransaction.create({
                 data: {

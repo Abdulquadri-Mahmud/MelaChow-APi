@@ -630,7 +630,8 @@ export async function completeShoppingOrder(identity, orderId) {
   const admin = await resolveAdminId(identity);
   const role = String(identity?.role || "");
   const isOps = ["admin", "super-admin"].includes(role);
-  return prisma.$transaction(async (tx) => {
+  let walletRefundNotification = null;
+  const completedOrder = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${String(orderId)}::uuid FOR UPDATE`;
     const order = await tx.shoppingOrder.findUnique({ where: { id: String(orderId) }, include: { items: true, receipts: true, floats: { where: { status: "allocated" } }, pickupSource: true } });
     if (!order) throw Object.assign(new Error("Shopping order not found."), { statusCode: 404 });
@@ -644,14 +645,24 @@ export async function completeShoppingOrder(identity, orderId) {
     if (pendingApprovals) throw Object.assign(new Error("Customer approval is still required."), { statusCode: 409 });
     if (!order.items.length) throw Object.assign(new Error("Order has no items."), { statusCode: 409 });
 
+    const rejectedApprovals = await tx.shoppingApproval.findMany({
+      where: { shoppingOrderId: order.id, customerDecision: "rejected", shoppingOrderItemId: { not: null } },
+      select: { shoppingOrderItemId: true },
+    });
+    const rejectedItemIds = new Set(rejectedApprovals.map((a) => a.shoppingOrderItemId));
+
     const isSourceFulfilled = Boolean(order.pickupSourceId) || ["ops_marketer", "warehouse", "stationed_agent"].includes(order.fulfillmentMode);
 
     // Auto-confirm unedited items at their estimated unit price when Ops/Source marks ready directly
     const resolvedItems = [];
     for (const item of order.items) {
       const snap = item.productSnapshot && typeof item.productSnapshot === "object" ? item.productSnapshot : {};
-      if (snap.customerRejected === true) {
-        resolvedItems.push({ ...item, actualUnitPrice: item.actualUnitPrice ?? 0n, purchasedQuantity: 0, actualTotal: 0n });
+      if (snap.customerRejected === true || rejectedItemIds.has(item.id)) {
+        const zeroed = await tx.shoppingOrderItem.update({
+          where: { id: item.id },
+          data: { availabilityStatus: "unavailable", purchasedQuantity: 0, actualTotal: 0n },
+        });
+        resolvedItems.push(zeroed);
         continue;
       }
       if (item.actualTotal !== null && item.actualUnitPrice !== null && item.purchasedQuantity !== null) {
@@ -717,15 +728,41 @@ export async function completeShoppingOrder(identity, orderId) {
       const existingRefund = await tx.walletTransaction.findUnique({ where: { idempotencyKey: refundKey }, select: { id: true } });
       if (!existingRefund) {
         const wallet = await tx.wallet.upsert({ where: { ownerId_ownerModel: { ownerId: order.customerId, ownerModel: "User" } }, create: { ownerId: order.customerId, ownerModel: "User", balance: Number(unused), totalEarned: 0, totalWithdrawn: 0 }, update: { balance: { increment: Number(unused) } } });
+        await tx.user.update({ where: { id: order.customerId }, data: { walletBalance: wallet.balance } }).catch(() => null);
         await tx.walletTransaction.create({ data: { walletId: wallet.id, type: "credit", amount: Number(unused), transactionType: "refund", reference: `GO_SHOP_REFUND_${order.id}`, idempotencyKey: refundKey, description: `Unused shopping budget refunded for ${order.orderReference}.`, metadata: { source: "melachow_go_shopping", shoppingOrderId: order.id, amountKobo: String(unused) } } });
         await tx.refund.create({ data: { userId: order.customerId, amount: unused, reason: "Unused authorised shopping budget", status: "completed", idempotencyKey: refundKey, paymentReference: `GO_SHOP_${order.id}`, refundChannel: "wallet", walletAmountKobo: unused, externalAmountKobo: 0n, reconciliationStatus: "reconciled", reconciledAt: new Date(), completedAt: new Date(), metadata: { shoppingOrderId: order.id, orderReference: order.orderReference } } });
         await tx.shoppingTransaction.upsert({ where: { reference: `${purchaseReference}:refund` }, create: { shoppingOrderId: order.id, agentId: admin.id, transactionType: "unused_budget_refund", amount: unused, direction: "debit", reference: `${purchaseReference}:refund`, paymentMethod: "wallet", description: "Unused customer-authorised shopping funds returned to the customer wallet.", createdBy: admin.id }, update: {} });
         await tx.transaction.upsert({ where: { reference: `GO_SHOP_REFUND_${order.id}` }, create: { userId: order.customerId, shoppingOrderId: order.id, reference: `GO_SHOP_REFUND_${order.id}`, amount: unused, type: "melachow_go_unused_budget_refund", status: "success", provider: "wallet", metadata: { orderReference: order.orderReference } }, update: {} });
+        walletRefundNotification = {
+          customerId: order.customerId,
+          orderId: order.id,
+          orderReference: order.orderReference,
+          amountKobo: unused,
+        };
       }
     }
     await tx.goAuditEvent.create({ data: { actorId: admin.id, actorRole: identity.role, action: "shopping.order.completed", entityType: "ShoppingOrder", entityId: order.id, details: { actualPurchaseAmountKobo: String(actualPurchaseAmount), unusedBudgetRefundKobo: String(unused), receiptAmountKobo: String(receiptAmount), isSourceFulfilled } } });
     return updated;
   }, { isolationLevel: "Serializable", maxWait: 10000, timeout: 25000 });
+
+  if (walletRefundNotification) {
+    setImmediate(() => {
+      const nairaText = `₦${Math.round(Number(walletRefundNotification.amountKobo || 0n) / 100).toLocaleString("en-NG")}`;
+      sendNotification(
+        walletRefundNotification.customerId,
+        "general",
+        {
+          title: `Wallet Refund Credited · ${walletRefundNotification.orderReference}`,
+          body: `${nairaText} from unused shopping budget / rejected items on ${walletRefundNotification.orderReference} has been credited to your MelaChow Wallet.`,
+          url: "/profile/wallet",
+          orderId: walletRefundNotification.orderId,
+        },
+        "user"
+      ).catch(() => null);
+    });
+  }
+
+  return completedOrder;
 }
 
 export async function bulkCompleteShoppingOrders(identity, orderIds = []) {
