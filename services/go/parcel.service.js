@@ -68,16 +68,25 @@ export async function quoteParcel({ body }) {
   return { quote: { distanceMeters: quote.distanceMeters, deliveryFeeKobo: String(quote.deliveryFeeKobo), serviceFeeKobo: String(quote.serviceFeeKobo), totalKobo: String(quote.totalKobo), breakdown: quote.breakdown, policyVersion: quote.policyVersion, restrictionsPolicyVersion: policy.restrictionsPolicyVersion }, parcel: { pickup, destination, description, weightGrams, parcelSize, dimensions } };
 }
 
+const normalizeNigerianPhone = (raw) => {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (digits.startsWith("234") && digits.length === 13) return `0${digits.slice(3)}`;
+  if (digits.startsWith("2340") && digits.length === 14) return digits.slice(3);
+  if (/^[789][01]\d{8}$/.test(digits)) return `0${digits}`;
+  return digits;
+};
+const NG_PHONE_REGEX = /^0[789][01]\d{8}$/;
+
 export async function createParcelOrder({ tokenUserId, body }) {
   const customer = await customerIdentity(tokenUserId);
   const quoted = await quoteParcel({ body });
   const senderName = String(body.senderName || "").trim();
-  const senderPhone = String(body.senderPhone || "").trim();
+  const senderPhone = normalizeNigerianPhone(body.senderPhone);
   const recipientName = String(body.recipientName || "").trim();
-  const recipientPhone = String(body.recipientPhone || "").trim();
-  const phonePattern = /^\+?[0-9 ()-]{7,20}$/;
+  const recipientPhone = normalizeNigerianPhone(body.recipientPhone);
   if (!senderName || senderName.length > 120 || !recipientName || recipientName.length > 120) throw Object.assign(new Error("Enter valid sender and recipient names."), { statusCode: 400 });
-  if (!phonePattern.test(senderPhone) || !phonePattern.test(recipientPhone)) throw Object.assign(new Error("Enter valid sender and recipient phone numbers."), { statusCode: 400 });
+  if (!NG_PHONE_REGEX.test(senderPhone)) throw Object.assign(new Error("Enter a valid 11-digit Nigerian sender phone number (e.g. 08012345678)."), { statusCode: 400 });
+  if (!NG_PHONE_REGEX.test(recipientPhone)) throw Object.assign(new Error("Enter a valid 11-digit Nigerian recipient phone number (e.g. 08012345678)."), { statusCode: 400 });
   const id = crypto.randomUUID();
   const orderReference = `SEND-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
   let storedImage = String(body.image || "").trim();
