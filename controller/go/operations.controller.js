@@ -323,6 +323,43 @@ const sanitizeProductVariants = (rawVariants) => {
     .filter(Boolean);
 };
 
+const resolveProductImages = async (rawImages, fallbackSingleImage = "") => {
+  const candidates = [];
+  if (Array.isArray(rawImages)) {
+    for (const entry of rawImages) {
+      const s = String(entry || "").trim();
+      if (s) candidates.push(s);
+    }
+  }
+  const single = String(fallbackSingleImage || "").trim();
+  if (candidates.length === 0 && single) {
+    candidates.push(single);
+  }
+  const uniqueRaw = [...new Set(candidates)].slice(0, 8);
+  const uploaded = await Promise.all(
+    uniqueRaw.map(async (item) => {
+      if (item.startsWith("data:image/")) {
+        try {
+          const res = await cloudinary.uploader.upload(item, {
+            folder: "melachow/go/products",
+            resource_type: "image",
+            transformation: [{ width: 1200, height: 1200, crop: "limit", quality: "auto:good" }],
+          });
+          if (res?.secure_url) return res.secure_url;
+        } catch (err) {
+          console.warn("[GoCatalogue] Cloudinary product image upload failed:", err?.message);
+        }
+        return item.slice(0, 400000);
+      }
+      if (/^https?:\/\//i.test(item) || item.startsWith("/")) {
+        return item.slice(0, 2000);
+      }
+      return null;
+    })
+  );
+  return [...new Set(uploaded.filter(Boolean))];
+};
+
 export const saveProduct = async (req, res) => {
   try {
     await ensureGoFulfillmentSchema();
@@ -334,11 +371,13 @@ export const saveProduct = async (req, res) => {
     if (name.length < 2 || name.length > 160 || !slug || !body.categoryId || !unit || unit.length > 40) {
       return res.status(400).json({ success: false, message: "Product details are invalid. Name, category, and unit are required." });
     }
+    const resolvedImages = await resolveProductImages(body.images, body.image);
     const data = {
       name,
       slug,
       description: String(body.description || "").slice(0, 2000),
-      image: String(body.image || "").slice(0, 2000),
+      image: resolvedImages[0] || "",
+      images: resolvedImages,
       categoryId: String(body.categoryId),
       unit,
       brand: String(body.brand || "").slice(0, 120) || null,

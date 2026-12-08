@@ -2215,6 +2215,7 @@ model ShoppingProduct {
   slug        String   @unique
   description String   @default("")
   image       String   @default("")
+  images      Json     @default("[]")
   categoryId  String   @map("category_id") @db.Uuid
   unit        String
   brand       String?

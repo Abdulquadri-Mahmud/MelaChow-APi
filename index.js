@@ -228,7 +228,7 @@ app.use((req, res, next) => {
     const isOrderRoute =
         req.path.startsWith('/api/orders') ||
         req.path.startsWith('/v1/cart');
-    const limit = isGoRoute ? '5mb' : isOrderRoute ? '100kb' : '10kb';
+    const limit = isGoRoute ? '12mb' : isOrderRoute ? '100kb' : '10kb';
     express.json({ limit })(req, res, next);
 });
 app.use((req, res, next) => {
@@ -237,7 +237,7 @@ app.use((req, res, next) => {
     const isOrderRoute =
         req.path.startsWith('/api/orders') ||
         req.path.startsWith('/v1/cart');
-    const limit = isGoRoute ? '5mb' : isOrderRoute ? '100kb' : '10kb';
+    const limit = isGoRoute ? '12mb' : isOrderRoute ? '100kb' : '10kb';
     express.urlencoded({ extended: true, limit })(req, res, next);
 });
 app.use(cookieParser()); // Parse cookies

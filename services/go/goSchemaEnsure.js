@@ -9,14 +9,17 @@ let fulfillmentSchemaReadyPromise = null;
  */
 export function ensureGoProductVariantsColumn() {
   if (!variantsColumnReadyPromise) {
-    variantsColumnReadyPromise = prisma
-      .$executeRawUnsafe(
+    variantsColumnReadyPromise = (async () => {
+      await prisma.$executeRawUnsafe(
         `ALTER TABLE "shopping_products" ADD COLUMN IF NOT EXISTS "variants" JSONB NOT NULL DEFAULT '[]'::jsonb;`
-      )
-      .catch((err) => {
-        variantsColumnReadyPromise = null;
-        console.warn("[GoSchema] Could not auto-ensure shopping_products.variants:", err?.message);
-      });
+      );
+      await prisma.$executeRawUnsafe(
+        `ALTER TABLE "shopping_products" ADD COLUMN IF NOT EXISTS "images" JSONB NOT NULL DEFAULT '[]'::jsonb;`
+      );
+    })().catch((err) => {
+      variantsColumnReadyPromise = null;
+      console.warn("[GoSchema] Could not auto-ensure shopping_products columns:", err?.message);
+    });
   }
   return variantsColumnReadyPromise;
 }
