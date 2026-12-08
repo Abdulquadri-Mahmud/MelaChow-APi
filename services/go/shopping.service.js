@@ -108,7 +108,7 @@ async function selectBranch(address, items, customer = null) {
     where: { operationalStatus: "active" },
     include: {
       agents: { where: { accountStatus: "active", admin: { isActive: true } }, select: { id: true } },
-      fulfillmentSources: { where: { isActive: true }, select: { id: true, name: true, sourceType: true, defaultFulfillmentMode: true } },
+      fulfillmentSources: { where: { isActive: true }, select: { id: true, name: true, sourceType: true, defaultFulfillmentMode: true, latitude: true, longitude: true } },
       products: {
         where: { product: { isActive: true } },
         select: {
@@ -116,7 +116,7 @@ async function selectBranch(address, items, customer = null) {
           availabilityStatus: true,
           price: true,
           fulfillmentSourceId: true,
-          fulfillmentSource: { select: { id: true, name: true, sourceType: true, defaultFulfillmentMode: true } },
+          fulfillmentSource: { select: { id: true, name: true, sourceType: true, defaultFulfillmentMode: true, latitude: true, longitude: true } },
         },
       },
     },
@@ -310,9 +310,33 @@ export async function quoteShoppingOrder({ tokenUserId, body }) {
     shoppingBudgetKobo += unitPrice * BigInt(Math.ceil(item.quantity * 1000)) / 1000n;
   }
 
+  // Use primary marketer's GPS coordinates for delivery distance when available (fallback to branch GPS)
+  const quoteSourceCounts = new Map();
+  for (const item of items) {
+    if (item.type === "CUSTOM_REQUEST") continue;
+    const bp = selected.prices.get(item.productId);
+    const sid = bp?.fulfillmentSource?.id || bp?.fulfillmentSourceId || null;
+    if (sid) quoteSourceCounts.set(sid, (quoteSourceCounts.get(sid) || 0) + 1);
+  }
+  let quotePrimarySourceId = null;
+  let quotePrimaryCount = 0;
+  for (const [sid, count] of quoteSourceCounts.entries()) {
+    if (count > quotePrimaryCount) {
+      quotePrimarySourceId = sid;
+      quotePrimaryCount = count;
+    }
+  }
+  const quotePrimarySource = quotePrimarySourceId
+    ? (selected.branch.fulfillmentSources || []).find((s) => s.id === quotePrimarySourceId) || null
+    : null;
+  const quoteOrigin =
+    Number.isFinite(Number(quotePrimarySource?.latitude)) && Number.isFinite(Number(quotePrimarySource?.longitude))
+      ? { latitude: Number(quotePrimarySource.latitude), longitude: Number(quotePrimarySource.longitude) }
+      : { latitude: selected.branch.latitude, longitude: selected.branch.longitude };
+
   const quote = await quoteGoDelivery({
     service: "SHOP",
-    origin: { latitude: selected.branch.latitude, longitude: selected.branch.longitude },
+    origin: quoteOrigin,
     destination: { latitude: address.latitude, longitude: address.longitude },
   });
   const totalKobo = shoppingBudgetKobo + quote.serviceFeeKobo + quote.deliveryFeeKobo;
@@ -417,7 +441,12 @@ export async function createShoppingOrder({ tokenUserId, body }) {
   const defaultFulfillmentMode = primarySourceObj?.defaultFulfillmentMode || (primarySourceId ? "ops_marketer" : "mobile_agent");
   const defaultPickupPointMode = primarySourceId ? "source" : "branch";
 
-  const quote = await quoteGoDelivery({ service: "SHOP", origin: { latitude: selected.branch.latitude, longitude: selected.branch.longitude }, destination: { latitude: address.latitude, longitude: address.longitude } });
+  const orderOrigin =
+    Number.isFinite(Number(primarySourceObj?.latitude)) && Number.isFinite(Number(primarySourceObj?.longitude))
+      ? { latitude: Number(primarySourceObj.latitude), longitude: Number(primarySourceObj.longitude) }
+      : { latitude: selected.branch.latitude, longitude: selected.branch.longitude };
+
+  const quote = await quoteGoDelivery({ service: "SHOP", origin: orderOrigin, destination: { latitude: address.latitude, longitude: address.longitude } });
   const id = crypto.randomUUID();
   const orderReference = `SHOP-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
   const addressSnapshot = { id: address.id, label: address.label, addressLine: address.addressLine, city: address.cityName || address.cityText, state: address.stateName || address.stateText, latitude: address.latitude, longitude: address.longitude, phone: customer.phone };
