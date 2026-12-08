@@ -482,12 +482,14 @@ export async function updateShoppingItem(identity, orderId, itemId, body) {
         await tx.shoppingOrder.update({ where: { id: order.id }, data: { status: "awaiting_customer_approval" } });
         await tx.goAuditEvent.create({ data: { actorId: admin.id, actorRole: identity.role, action: "shopping.approval.requested", entityType: "ShoppingApproval", entityId: approval.id, details: { shoppingOrderId: order.id, itemId: item.id, proposedTotalKobo: String(existingTotal) } } });
         setImmediate(() => {
+          const itemNotice = `Your personal shopper proposed an update for ${itemName} on order ${order.orderReference}. Tap to review and approve.`;
           sendNotification(
             customerId,
-            "general",
+            "order_update",
             {
-              title: "Action Needed: Approve Item Update",
-              body: `Your personal shopper proposed an update for ${itemName} on order ${order.orderReference}. Tap to approve or reject.`,
+              title: `Action Needed: Item Update · ${order.orderReference}`,
+              message: itemNotice,
+              body: itemNotice,
               url: `/go/orders/${order.id}?type=shop`,
               orderId: order.id,
             },
@@ -527,7 +529,7 @@ export async function listShoppingReceipts(orderId) {
 
 export async function assignShoppingOrder(identity, orderId, { agentProfileId, branchId = null }) {
   const admin = await resolveAdminId(identity);
-  return prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${String(orderId)}::uuid FOR UPDATE`;
     const order = await tx.shoppingOrder.findUnique({ where: { id: String(orderId) } });
     if (!order) throw Object.assign(new Error("Shopping order not found."), { statusCode: 404 });
@@ -545,6 +547,16 @@ export async function assignShoppingOrder(identity, orderId, { agentProfileId, b
     await tx.goAuditEvent.create({ data: { actorId: admin.id, actorRole: identity.role, action: "shopping.order.assigned", entityType: "ShoppingOrder", entityId: order.id, details: { agentProfileId: agent.id, branchId: branch.id, assignmentId: assignment.id } } });
     return { order: updated, assignment };
   });
+  if (result?.order?.customerId) {
+    notifyCustomerGoOrderStatus({
+      customerId: result.order.customerId,
+      orderId: result.order.id,
+      orderReference: result.order.orderReference,
+      service: "SHOP",
+      status: "assigned",
+    });
+  }
+  return result;
 }
 
 export async function listOperationsOrders(filters = {}) {
@@ -783,12 +795,14 @@ export async function completeShoppingOrder(identity, orderId) {
   if (walletRefundNotification) {
     setImmediate(() => {
       const nairaText = `₦${Math.round(Number(walletRefundNotification.amountKobo || 0n) / 100).toLocaleString("en-NG")}`;
+      const refundMsg = `${nairaText} from unused shopping budget or unavailable items on ${walletRefundNotification.orderReference} has been credited back to your MelaChow Wallet.`;
       sendNotification(
         walletRefundNotification.customerId,
         "general",
         {
           title: `Wallet Refund Credited · ${walletRefundNotification.orderReference}`,
-          body: `${nairaText} from unused shopping budget / rejected items on ${walletRefundNotification.orderReference} has been credited to your MelaChow Wallet.`,
+          message: refundMsg,
+          body: refundMsg,
           url: "/profile/wallet",
           orderId: walletRefundNotification.orderId,
         },

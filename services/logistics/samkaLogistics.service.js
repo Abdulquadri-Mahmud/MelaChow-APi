@@ -899,7 +899,7 @@ export async function processSamkaCallback({ eventType, externalDeliveryId, sour
     const issue = status === 9 || status === 10;
     const issueMessage = String(data.reason || data.failureReason || (status === 9 ? "Samka cancelled this delivery" : "Samka failed this delivery")).slice(0, 1000);
     const reopenIssue = issue && Number(goDelivery.externalStatus) !== status && ["refunded", "closed"].includes(goDelivery.resolutionStatus);
-    const updatedOrder = await applyGoLogisticsStatus({ sourceOrderId: goDelivery.sourceOrderId, externalDeliveryId: goDelivery.externalDeliveryId, status });
+    const updatedOrder = await applyGoLogisticsStatus({ sourceOrderId: goDelivery.sourceOrderId, externalDeliveryId: goDelivery.externalDeliveryId, status, previousExternalStatus: Number(goDelivery.externalStatus || 0) });
     await prisma.goLogisticsDelivery.update({ where: { id: goDelivery.id }, data: { externalStatus: status, ...(assignedRiderId ? { assignedRiderId: String(assignedRiderId) } : {}), dispatchStatus: [8, 9, 10].includes(status) ? "terminal" : "dispatched", lastSyncedAt: new Date(), responsePayload: payload, lastError: issue ? issueMessage : null, ...(reopenIssue ? { resolutionStatus: "open", resolutionNotes: null, resolvedAt: null, resolvedBy: null } : {}) } });
     return { goDelivery, goOrder: updatedOrder, status, statusChanged: Boolean(updatedOrder) };
   }

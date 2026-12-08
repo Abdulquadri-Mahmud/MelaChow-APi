@@ -212,8 +212,8 @@ const NOTIFICATION_CONFIGS = {
         requireInteraction: false
     },
     system: {
-        title: 'Platform System Alert',
-        getBody: (data) => data.message || 'New system update or administrative message.',
+        title: 'MelaChow Update',
+        getBody: (data) => data.message || data.body || 'You have a new update on your MelaChow account.',
         icon: '/icons/icon-192x192.png',
         requireInteraction: false
     },
@@ -288,7 +288,19 @@ const NOTIFICATION_CONFIGS = {
     },
     support_update: {
         title: 'Support Ticket Update',
-        getBody: (data) => data.message || 'Your MelaChow support ticket has been updated.',
+        getBody: (data) => data.message || data.body || 'Your MelaChow support ticket has been updated.',
+        icon: '/icons/icon-192x192.png',
+        requireInteraction: false
+    },
+    order_update: {
+        title: 'Order Update',
+        getBody: (data) => data.message || data.body || 'Your MelaChow order status has been updated.',
+        icon: '/icons/icon-192x192.png',
+        requireInteraction: false
+    },
+    general: {
+        title: 'MelaChow Update',
+        getBody: (data) => data.message || data.body || 'You have a new update on your MelaChow account.',
         icon: '/icons/icon-192x192.png',
         requireInteraction: false
     }
@@ -309,7 +321,7 @@ export async function sendNotification(recipientId, type, data = {}, role = 'use
             role: role, // Store the role explicitly in the DB for easier filtering
             type,
             title: data.title || config.title,
-            body: data.message || config.getBody({ payout: data.payout,
+            body: data.message || data.body || config.getBody({ payout: data.payout,
                 orderId: data.orderId,
                 restaurantName: data.restaurantName,
                 riderName: data.riderName,
@@ -318,7 +330,8 @@ export async function sendNotification(recipientId, type, data = {}, role = 'use
                 cancellationReason: data.cancellationReason,
                 reason: data.reason,
                 customMessage: data.customMessage,
-                deliveryOtp: data.deliveryOtp
+                deliveryOtp: data.deliveryOtp,
+                message: data.message || data.body
             }),
             icon: data.icon || config.icon,
             image: data.image,

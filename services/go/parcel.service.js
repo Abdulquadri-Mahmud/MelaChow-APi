@@ -7,6 +7,7 @@ import { quoteGoDelivery, getGoPricingPolicy } from "./pricing.service.js";
 import { toGoJson, resolveGoCallbackUrl } from "./shopping.service.js";
 import { queueGoSamkaDelivery } from "./samkaGoDelivery.service.js";
 import { idOrLegacyWhere } from "./identity.util.js";
+import { notifyCustomerGoOrderStatus } from "./verification.service.js";
 
 const coordinate = (value, min, max, label) => {
   const parsed = Number(value);
@@ -193,6 +194,7 @@ async function finalizeParcelPayment(reference, payData, source) {
     await prisma.paymentAttempt.update({ where: { reference }, data: { status: payData?.status === "success" ? "amount_mismatch" : "failed", recoveryState: payData?.status === "success" ? "review" : "failed", paidAmount: BigInt(Number.isSafeInteger(paid) ? paid : 0), paidAmountKobo: BigInt(Number.isSafeInteger(paid) ? paid : 0), currency: String(payData?.currency || ""), providerStatus: String(payData?.status || ""), failureReason: !amountValid ? "Provider amount mismatch" : "Payment not successful", events: [{ type: "payment_verification_rejected", source, at: new Date().toISOString(), amount: paid }] } });
     throw Object.assign(new Error("Payment could not be confirmed. If you were charged, contact support with your payment reference."), { statusCode: 409 });
   }
+  let newlyConfirmed = false;
   const confirmed = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "parcel_orders" WHERE id = ${order.id}::uuid FOR UPDATE`;
     const current = await tx.parcelOrder.findUnique({ where: { id: order.id } });
@@ -202,8 +204,18 @@ async function finalizeParcelPayment(reference, payData, source) {
     await tx.paymentAttempt.update({ where: { reference }, data: { status: "success", recoveryState: "recovered", paidAmount: BigInt(paid), paidAmountKobo: BigInt(paid), currency: "NGN", providerStatus: "success", verifiedAt: new Date(), completedAt: new Date(), providerPayload: { reference, status: "success", amount: paid, currency: "NGN", source }, events: [...(Array.isArray(freshAttempt?.events) ? freshAttempt.events : []), { type: "payment_verified", source, at: new Date().toISOString() }] } });
     await tx.transaction.upsert({ where: { reference }, create: { userId: order.customerId, parcelOrderId: order.id, reference, amount: expected, type: "melachow_go_send_payment", status: "success", provider: "paystack", metadata: { feeBearer, serviceFeeKobo: String(order.serviceFee), deliveryFeeKobo: String(order.deliveryFee), source } }, update: {} });
     await tx.goAuditEvent.create({ data: { actorId: order.customerId, actorRole: "system", action: "parcel.payment.confirmed", entityType: "ParcelOrder", entityId: order.id, details: { reference, amountKobo: String(expected) } } });
+    newlyConfirmed = true;
     return updated;
   });
+  if (newlyConfirmed && confirmed?.customerId) {
+    notifyCustomerGoOrderStatus({
+      customerId: confirmed.customerId,
+      orderId: confirmed.id,
+      orderReference: confirmed.orderReference,
+      service: "SEND",
+      status: "confirmed",
+    });
+  }
   queueGoSamkaDelivery("SEND", confirmed.id).catch(() => null);
   return confirmed;
 }

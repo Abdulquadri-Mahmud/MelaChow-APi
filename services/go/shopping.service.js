@@ -9,6 +9,7 @@ import { recordGoDemandBlocker } from "./demandTracking.service.js";
 import { evaluateStoreOpenStatus, syncPendingSourceCreditsForOrder } from "./fulfillmentSource.service.js";
 import { sendNotification } from "../notification.service.js";
 import { idOrLegacyWhere } from "./identity.util.js";
+import { notifyCustomerGoOrderStatus } from "./verification.service.js";
 
 const terminalStatuses = ["delivered", "cancelled", "refunded"];
 const activeStatuses = ["confirmed", "assigned", "shopping", "awaiting_customer_approval", "shopping_complete", "rider_assigned", "picked_up", "in_transit"];
@@ -862,6 +863,7 @@ async function finalizeShoppingPayment(reference, payData, source = "customer_ve
     await prisma.paymentAttempt.update({ where: { reference }, data: { status: payData?.status === "success" ? "amount_mismatch" : "failed", recoveryState: payData?.status === "success" ? "review" : "failed", paidAmount: BigInt(Number.isSafeInteger(paid) ? paid : 0), paidAmountKobo: BigInt(Number.isSafeInteger(paid) ? paid : 0), currency: String(payData?.currency || ""), providerStatus: String(payData?.status || ""), failureReason: !amountValid ? "Provider amount mismatch" : "Payment not successful", events: [{ type: "payment_verification_rejected", source, at: new Date().toISOString(), amount: paid }] } });
     throw Object.assign(new Error("Payment could not be confirmed. If you were charged, contact support with your payment reference."), { statusCode: 409 });
   }
+  let newlyConfirmed = false;
   return prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${order.id}::uuid FOR UPDATE`;
     const current = await tx.shoppingOrder.findUnique({ where: { id: order.id } });
@@ -881,8 +883,18 @@ async function finalizeShoppingPayment(reference, payData, source = "customer_ve
     await tx.transaction.upsert({ where: { reference }, create: { userId: order.customerId, shoppingOrderId: order.id, reference, amount: expected, type: "melachow_go_shop_payment", status: "success", provider: "paystack", metadata: { feeBearer, authorisedShoppingBudgetKobo: String(order.authorisedShoppingBudget), serviceFeeKobo: String(order.serviceFee), deliveryFeeKobo: String(order.deliveryFee), source } }, update: {} });
     await tx.goAuditEvent.create({ data: { actorId: order.customerId, actorRole: "system", action: "shopping.payment.confirmed", entityType: "ShoppingOrder", entityId: order.id, details: { reference, amountKobo: String(expected) } } });
     await syncPendingSourceCreditsForOrder(tx, order.id);
+    newlyConfirmed = true;
     return updated;
   }).then((confirmedOrder) => {
+    if (newlyConfirmed && confirmedOrder?.customerId) {
+      notifyCustomerGoOrderStatus({
+        customerId: confirmedOrder.customerId,
+        orderId: confirmedOrder.id,
+        orderReference: confirmedOrder.orderReference,
+        service: "SHOP",
+        status: "confirmed",
+      });
+    }
     // Non-blocking broadcast to all active agents in this branch when dispatchMode is broadcast
     if (confirmedOrder?.branchId) {
       setImmediate(async () => {

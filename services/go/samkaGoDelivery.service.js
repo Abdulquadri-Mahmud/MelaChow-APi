@@ -155,8 +155,9 @@ export async function processGoSamkaLogistics(limit = 20) {
       const status = Number(remote?.status) || ({ Pending: 1, SearchingForRider: 2, Assigned: 3, Accepted: 4, ArrivedAtPickup: 5, PickedUp: 6, InTransit: 7, Delivered: 8, Cancelled: 9, Failed: 10 })[remote?.status];
       if (Number.isInteger(status) && status >= 1 && status <= 10) {
         const riderId = remote?.assignedRiderId || remote?.rider?.id || null;
+        const previousExternalStatus = Number(delivery.externalStatus || 0);
         await prisma.goLogisticsDelivery.update({ where: { id: delivery.id }, data: { externalStatus: status, ...(riderId ? { assignedRiderId: String(riderId) } : {}), lastSyncedAt: new Date(), responsePayload: remote, dispatchStatus: [8, 9, 10].includes(status) ? "terminal" : "dispatched", lastError: null } });
-        await applyGoLogisticsStatus({ sourceOrderId: delivery.sourceOrderId, externalDeliveryId: delivery.externalDeliveryId, status });
+        await applyGoLogisticsStatus({ sourceOrderId: delivery.sourceOrderId, externalDeliveryId: delivery.externalDeliveryId, status, previousExternalStatus });
       }
     } catch (error) {
       failed++;

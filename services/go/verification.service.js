@@ -14,45 +14,83 @@ export function notifyCustomerGoOrderStatus({ customerId, orderId, orderReferenc
   let title = "";
   let body = "";
   switch (status) {
+    case "confirmed":
+      title = isSend ? `Request Confirmed · ${ref}` : `Order Confirmed · ${ref}`;
+      body = isSend
+        ? `We've received your MelaChow Go Send booking (${ref}) and are pairing a rider for pickup.`
+        : `We've received your MelaChow Go Shop order (${ref}) and are assigning a personal shopper now.`;
+      break;
     case "assigned":
+      title = `Shopper Assigned · ${ref}`;
+      body = `A personal shopper has been assigned to your order (${ref}) and will begin shopping shortly.`;
+      break;
     case "shopping":
-      title = `Shopping Started · ${ref}`;
-      body = `Your MelaChow Go shopper has accepted your order and is picking your items now.`;
+      title = `Shopping in Progress · ${ref}`;
+      body = `Your personal shopper is picking out your items for order ${ref}. We'll update you once everything is packed.`;
+      break;
+    case "awaiting_customer_approval":
+      title = `Action Needed: Item Update · ${ref}`;
+      body = `Your personal shopper sent a quick item update for order ${ref}. Tap to review and approve.`;
       break;
     case "shopping_complete":
-      title = `Ready for Pickup · ${ref}`;
-      body = `Your items for ${ref} are packed and ready! We are matching a rider for pickup.`;
+      title = `Packed & Ready for Pickup · ${ref}`;
+      body = `Great news! Your items for order ${ref} are packed and ready for pickup. We are assigning a delivery rider now.`;
       break;
     case "rider_assigned":
-      title = `Rider Assigned · ${ref}`;
+      title = `Rider Paired · ${ref}`;
       body = isSend
-        ? `A rider is on the way to pick up your package. Keep your pickup code ready!`
-        : `A rider has been assigned and is heading to pick up your MelaChow Go order.`;
+        ? `A delivery rider has been paired with your package (${ref}) and is preparing for pickup. Keep your pickup code ready!`
+        : `A delivery rider has been paired with your order (${ref}) and is getting ready for pickup.`;
+      break;
+    case "rider_accepted":
+      title = `Rider On Way to Pickup · ${ref}`;
+      body = isSend
+        ? `Your rider is on the way to pick up your package (${ref}). Have your 6-digit pickup code ready.`
+        : `Your rider has accepted your delivery and is heading to pick up your order (${ref}).`;
+      break;
+    case "rider_at_pickup":
+      title = isSend ? `Rider Arrived for Pickup · ${ref}` : `Rider at Pickup Point · ${ref}`;
+      body = isSend
+        ? `Your rider has arrived at the pickup location for ${ref}. Share your 6-digit pickup code to hand over your package.`
+        : `Your rider has arrived at the pickup point to collect your order (${ref}).`;
       break;
     case "picked_up":
       title = isSend ? `Package Picked Up · ${ref}` : `Order Picked Up · ${ref}`;
       body = isSend
-        ? `Your package has been picked up and is heading to the recipient.`
-        : `Your rider has picked up your order and is heading your way!`;
+        ? `Your rider has picked up your package (${ref}) and is heading to the drop-off location.`
+        : `Your rider has collected your order (${ref}) and is heading your way!`;
       break;
     case "in_transit":
       title = `Out for Delivery · ${ref}`;
       body = isSend
-        ? `Your package is out for delivery! Share the delivery code with the recipient.`
-        : `Your rider is on the way to your location! Keep your 6-digit delivery code ready.`;
+        ? `Your package (${ref}) is out for delivery! Remind the recipient to keep their 6-digit delivery code ready.`
+        : `Your order (${ref}) is out for delivery and approaching your location. Keep your 6-digit delivery code ready!`;
       break;
     case "delivered":
       title = isSend ? `Package Delivered · ${ref}` : `Order Delivered · ${ref}`;
       body = isSend
-        ? `Your package (${ref}) has been delivered safely!`
-        : `Your MelaChow Go order (${ref}) has been delivered. Enjoy!`;
+        ? `Your package (${ref}) has been delivered safely. Thank you for choosing MelaChow Go!`
+        : `Your MelaChow Go order (${ref}) has been delivered. Enjoy your items!`;
+      break;
+    case "cancelled":
+      title = `Order Cancelled · ${ref}`;
+      body = `Your MelaChow Go order (${ref}) has been cancelled. Any eligible refund has been sent to your MelaChow Wallet.`;
       break;
     case "failed_pickup":
+      title = `Pickup Delayed · ${ref}`;
+      body = `Pickup could not be completed for ${ref}. Please check your order details or contact MelaChow Support so we can reschedule.`;
+      break;
     case "failed_delivery":
+      title = `Delivery Issue · ${ref}`;
+      body = `Your rider could not complete delivery for ${ref}. Tap to view details or reach out to MelaChow Support for assistance.`;
+      break;
     case "return_pending":
+      title = `Package Returning · ${ref}`;
+      body = `Your delivery (${ref}) could not be completed and is being returned safely. Tap for details or contact MelaChow Support.`;
+      break;
     case "refund_pending":
       title = `Delivery Update · ${ref}`;
-      body = `There is an update on your delivery (${ref}). Tap to view order details or contact support.`;
+      body = `Your delivery (${ref}) hit an unexpected issue with the courier. Our team is reviewing it and will follow up promptly.`;
       break;
     default:
       return;
@@ -62,7 +100,7 @@ export function notifyCustomerGoOrderStatus({ customerId, orderId, orderReferenc
     sendNotification(
       customerId,
       "order_update",
-      { title, body, url, orderId, service: svc, status },
+      { title, message: body, body, url, orderId, service: svc, status },
       "user"
     ).catch((err) => {
       console.warn(`[GoNotify] Failed to send ${status} push for ${ref}:`, err?.message);
@@ -152,12 +190,15 @@ export async function verifyGoCode({ sourceOrderId, codeType, code, assignedRide
   return result;
 }
 
-export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId, status }) {
+export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId, status, previousExternalStatus = null }) {
   const delivery = await prisma.goLogisticsDelivery.findFirst({ where: { sourceOrderId: String(sourceOrderId || ""), externalDeliveryId: String(externalDeliveryId || "") } });
   if (!delivery) return null;
   const service = delivery.shoppingOrderId ? "SHOP" : "SEND";
   const orderId = delivery.shoppingOrderId || delivery.parcelOrderId;
   if (!orderId) throw Object.assign(new Error("Go logistics mapping has no source order."), { statusCode: 409 });
+  const prevExternal = previousExternalStatus !== null && previousExternalStatus !== undefined
+    ? Number(previousExternalStatus)
+    : Number(delivery.externalStatus || 0);
   const model = service === "SHOP" ? prisma.shoppingOrder : prisma.parcelOrder;
   if (status === 6) {
     let notified = null;
@@ -224,20 +265,36 @@ export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId
   }
   const next = status === 7 ? "in_transit" : [3, 4, 5].includes(status) ? "rider_assigned" : null;
   if (!next) return null;
-  const current = await model.findUnique({ where: { id: orderId }, select: { status: true } });
+  const notifyStatus =
+    status === 3 ? "rider_assigned"
+      : status === 4 ? "rider_accepted"
+        : status === 5 ? "rider_at_pickup"
+          : status === 7 ? "in_transit"
+            : null;
+  const current = await model.findUnique({ where: { id: orderId }, select: { id: true, customerId: true, orderReference: true, status: true } });
   if (!current) return null;
   const blocked = next === "rider_assigned"
     ? ["rider_assigned", "picked_up", "in_transit", "delivered", "cancelled", "returned", "refunded"]
     : ["in_transit", "delivered", "cancelled", "returned", "refunded"];
-  if (blocked.includes(current.status)) return current;
-  const updated = await model.update({ where: { id: orderId }, data: { status: next } });
-  if (updated?.customerId) {
+  const shouldUpdateOrder = !blocked.includes(current.status);
+  const updated = shouldUpdateOrder
+    ? await model.update({ where: { id: orderId }, data: { status: next } })
+    : current;
+  const terminalOrPickedUp = ["picked_up", "in_transit", "delivered", "cancelled", "returned", "refunded"].includes(current.status);
+  const shouldNotify = Boolean(
+    updated?.customerId &&
+    notifyStatus &&
+    (status === 7
+      ? shouldUpdateOrder
+      : !terminalOrPickedUp && prevExternal < status)
+  );
+  if (shouldNotify) {
     notifyCustomerGoOrderStatus({
       customerId: updated.customerId,
       orderId: updated.id,
       orderReference: updated.orderReference,
       service,
-      status: next,
+      status: notifyStatus,
     });
   }
   return updated;
