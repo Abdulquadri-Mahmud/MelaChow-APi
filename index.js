@@ -224,17 +224,21 @@ app.use((req, res, next) => {
 // All other routes keep the strict 10kb limit.
 app.use((req, res, next) => {
     if (req.path === '/api/orders/webhook' || req.path.startsWith('/api/integrations/logistics/')) return next();
+    const isGoRoute = req.path.startsWith('/api/go');
     const isOrderRoute =
         req.path.startsWith('/api/orders') ||
         req.path.startsWith('/v1/cart');
-    express.json({ limit: isOrderRoute ? '100kb' : '10kb' })(req, res, next);
+    const limit = isGoRoute ? '5mb' : isOrderRoute ? '100kb' : '10kb';
+    express.json({ limit })(req, res, next);
 });
 app.use((req, res, next) => {
     if (req.path === '/api/orders/webhook' || req.path.startsWith('/api/integrations/logistics/')) return next();
+    const isGoRoute = req.path.startsWith('/api/go');
     const isOrderRoute =
         req.path.startsWith('/api/orders') ||
         req.path.startsWith('/v1/cart');
-    express.urlencoded({ extended: true, limit: isOrderRoute ? '100kb' : '10kb' })(req, res, next);
+    const limit = isGoRoute ? '5mb' : isOrderRoute ? '100kb' : '10kb';
+    express.urlencoded({ extended: true, limit })(req, res, next);
 });
 app.use(cookieParser()); // Parse cookies
 // Manual sanitization Ã¢â‚¬â€ avoids express-mongo-sanitize's req.query getter conflict
