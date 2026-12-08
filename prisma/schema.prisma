@@ -2278,21 +2278,29 @@ model GoFulfillmentSource {
   storeCategory          String   @default("local_market") @map("store_category")
   coverImage             String   @default("") @map("cover_image")
   logoImage              String   @default("") @map("logo_image")
-  openTime               String   @default("08:00") @map("open_time")
-  closeTime              String   @default("19:00") @map("close_time")
-  prepTimeLabel          String   @default("25 - 35 min") @map("prep_time_label")
-  isManuallyClosed       Boolean  @default(false) @map("is_manually_closed")
-  isActive               Boolean  @default(true) @map("is_active")
-  notes                  String   @default("")
-  createdAt              DateTime @default(now()) @map("created_at")
-  updatedAt              DateTime @updatedAt @map("updated_at")
+  openTime               String    @default("08:00") @map("open_time")
+  closeTime              String    @default("19:00") @map("close_time")
+  scheduleType           String    @default("daily") @map("schedule_type")
+  openDays               Json      @default("[0,1,2,3,4,5,6]") @map("open_days")
+  intervalDays           Int       @default(2) @map("interval_days")
+  scheduleAnchorDate     String    @default("") @map("schedule_anchor_date")
+  prepTimeLabel          String    @default("25 - 35 min") @map("prep_time_label")
+  isManuallyClosed       Boolean   @default(false) @map("is_manually_closed")
+  parentSourceId         String?   @map("parent_source_id") @db.Uuid
+  isActive               Boolean   @default(true) @map("is_active")
+  notes                  String    @default("")
+  createdAt              DateTime  @default(now()) @map("created_at")
+  updatedAt              DateTime  @updatedAt @map("updated_at")
 
   branch         ShoppingBranch        @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  parentSource   GoFulfillmentSource?  @relation("GoMarketSellers", fields: [parentSourceId], references: [id], onDelete: SetNull)
+  childSources   GoFulfillmentSource[] @relation("GoMarketSellers")
   branchProducts BranchProduct[]
   pickupOrders   ShoppingOrder[]       @relation("ShoppingOrderPickupSource")
   ledgerEntries  GoSourceLedgerEntry[]
 
   @@index([branchId, sourceType, isActive])
+  @@index([parentSourceId])
   @@map("go_fulfillment_sources")
 }
 

@@ -3,20 +3,37 @@ import prisma from "../../config/prisma.js";
 import { ensureGoFulfillmentSchema } from "./goSchemaEnsure.js";
 import { createTransferRecipient } from "../paystackTransfer.service.js";
 
-const VALID_SOURCE_TYPES = new Set(["marketer", "warehouse", "supermarket"]);
+const VALID_SOURCE_TYPES = new Set(["market", "marketer", "warehouse", "supermarket"]);
 const VALID_STORE_CATEGORIES = new Set(["local_market", "groceries", "supermarket", "pharmacy", "gadgets", "warehouse"]);
 const VALID_FULFILLMENT_MODES = new Set(["ops_marketer", "stationed_agent", "mobile_agent", "warehouse"]);
+const VALID_SCHEDULE_TYPES = new Set(["daily", "weekly", "interval"]);
 const PAYABLE_SOURCE_TYPES = new Set(["marketer", "supermarket"]);
 
 const HHMM_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
+const DATE_YMD_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const SHORT_DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /**
  * Evaluates live Open/Closed status in Nigeria time (Africa/Lagos, UTC+1)
- * and formats a friendly "Opens today at 9:00am" / "Open until 7:00pm" label.
+ * supporting daily, weekly (specific weekdays), and periodic interval schedules
+ * (e.g., Saapade Market: 1 day on, 1 day off -> intervalDays = 2 from anchorDate).
  */
 export function evaluateStoreOpenStatus(source) {
   const openTime = HHMM_REGEX.test(String(source?.openTime || "")) ? String(source.openTime) : "08:00";
   const closeTime = HHMM_REGEX.test(String(source?.closeTime || "")) ? String(source.closeTime) : "19:00";
+  const scheduleType = VALID_SCHEDULE_TYPES.has(String(source?.scheduleType || "daily"))
+    ? String(source.scheduleType || "daily")
+    : "daily";
+  const openDays = Array.isArray(source?.openDays)
+    ? source.openDays.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+    : [0, 1, 2, 3, 4, 5, 6];
+  const openDaysSet = new Set(openDays.length > 0 ? openDays : [0, 1, 2, 3, 4, 5, 6]);
+  const intervalDays = Math.max(2, Math.min(30, Number(source?.intervalDays) || 2));
+  const anchorStr = DATE_YMD_REGEX.test(String(source?.scheduleAnchorDate || ""))
+    ? String(source.scheduleAnchorDate)
+    : "2026-01-01";
+
   const format12h = (hhmm) => {
     const [hStr, mStr] = hhmm.split(":");
     let h = Number(hStr);
@@ -30,31 +47,67 @@ export function evaluateStoreOpenStatus(source) {
     return {
       isOpen: false,
       statusLabel: "Closed",
-      nextOpenText: `Opens at ${format12h(openTime)}`,
+      nextOpenText: `Temporarily closed · Opens at ${format12h(openTime)}`,
       openTime,
       closeTime,
+      scheduleType,
     };
   }
 
   // Africa/Lagos is permanently UTC+1 (no DST)
-  const nowUtc = new Date();
-  const lagosMs = nowUtc.getTime() + 60 * 60_000;
-  const lagosDate = new Date(lagosMs);
-  const nowMinutes = lagosDate.getUTCHours() * 60 + lagosDate.getUTCMinutes();
+  const lagosNow = new Date(Date.now() + 60 * 60_000);
+  const todayUtcMs = Date.UTC(lagosNow.getUTCFullYear(), lagosNow.getUTCMonth(), lagosNow.getUTCDate());
+  const nowMinutes = lagosNow.getUTCHours() * 60 + lagosNow.getUTCMinutes();
   const [oh, om] = openTime.split(":").map(Number);
   const [ch, cm] = closeTime.split(":").map(Number);
   const openMinutes = oh * 60 + om;
   const closeMinutes = ch * 60 + cm;
 
-  const isOpen = openMinutes <= closeMinutes
+  const [ay, am, ad] = anchorStr.split("-").map(Number);
+  const anchorUtcMs = Date.UTC(ay, am - 1, ad);
+  const DAY_MS = 24 * 60 * 60_000;
+
+  const isDayScheduledOpen = (dayUtcMs) => {
+    if (scheduleType === "daily") return true;
+    if (scheduleType === "weekly") {
+      return openDaysSet.has(new Date(dayUtcMs).getUTCDay());
+    }
+    if (scheduleType === "interval") {
+      const diffDays = Math.round((dayUtcMs - anchorUtcMs) / DAY_MS);
+      const mod = ((diffDays % intervalDays) + intervalDays) % intervalDays;
+      return mod === 0;
+    }
+    return true;
+  };
+
+  const todayScheduled = isDayScheduledOpen(todayUtcMs);
+  const withinHours = openMinutes <= closeMinutes
     ? nowMinutes >= openMinutes && nowMinutes < closeMinutes
     : nowMinutes >= openMinutes || nowMinutes < closeMinutes;
 
-  const nextOpenText = isOpen
-    ? `Open until ${format12h(closeTime)}`
-    : nowMinutes < openMinutes
-      ? `Opens today at ${format12h(openTime)}`
-      : `Opens tomorrow at ${format12h(openTime)}`;
+  const isOpen = todayScheduled && withinHours;
+
+  let nextOpenText = `Open until ${format12h(closeTime)}`;
+  if (!isOpen) {
+    if (todayScheduled && nowMinutes < openMinutes) {
+      nextOpenText = `Opens today at ${format12h(openTime)}`;
+    } else {
+      let foundOffset = 1;
+      for (let offset = 1; offset <= 31; offset++) {
+        if (isDayScheduledOpen(todayUtcMs + offset * DAY_MS)) {
+          foundOffset = offset;
+          break;
+        }
+      }
+      if (foundOffset === 1) {
+        nextOpenText = `Opens tomorrow at ${format12h(openTime)}`;
+      } else {
+        const nextDate = new Date(todayUtcMs + foundOffset * DAY_MS);
+        const dayLabel = `${SHORT_DAYS[nextDate.getUTCDay()]}, ${SHORT_MONTHS[nextDate.getUTCMonth()]} ${nextDate.getUTCDate()}`;
+        nextOpenText = `Opens ${dayLabel} at ${format12h(openTime)}`;
+      }
+    }
+  }
 
   return {
     isOpen,
@@ -62,6 +115,7 @@ export function evaluateStoreOpenStatus(source) {
     nextOpenText,
     openTime,
     closeTime,
+    scheduleType,
   };
 }
 
@@ -85,7 +139,8 @@ export async function listFulfillmentSources({ branchId = null, sourceType = nul
     where,
     include: {
       branch: { select: { id: true, name: true, address: true } },
-      _count: { select: { branchProducts: true, pickupOrders: true } },
+      parentSource: { select: { id: true, name: true, sourceType: true } },
+      _count: { select: { branchProducts: true, pickupOrders: true, childSources: true } },
     },
     orderBy: [{ isActive: "desc" }, { sourceType: "asc" }, { name: "asc" }],
   });
@@ -111,11 +166,13 @@ export async function saveFulfillmentSource(identity, sourceId, body = {}) {
 
   const sourceType = String(body.sourceType ?? existing?.sourceType ?? "marketer").trim().toLowerCase();
   if (!VALID_SOURCE_TYPES.has(sourceType)) {
-    throw Object.assign(new Error("Source type must be marketer, warehouse, or supermarket."), { statusCode: 400 });
+    throw Object.assign(new Error("Source type must be market, marketer, warehouse, or supermarket."), { statusCode: 400 });
   }
 
   const defaultFulfillmentMode = String(
-    body.defaultFulfillmentMode ?? existing?.defaultFulfillmentMode ?? (sourceType === "warehouse" ? "warehouse" : "ops_marketer")
+    body.defaultFulfillmentMode ??
+      existing?.defaultFulfillmentMode ??
+      (sourceType === "warehouse" ? "warehouse" : sourceType === "market" ? "stationed_agent" : "ops_marketer")
   ).trim();
   if (!VALID_FULFILLMENT_MODES.has(defaultFulfillmentMode)) {
     throw Object.assign(new Error("Invalid default fulfillment mode."), { statusCode: 400 });
@@ -137,6 +194,38 @@ export async function saveFulfillmentSource(identity, sourceId, body = {}) {
   const closeTime = HHMM_REGEX.test(String(body.closeTime ?? existing?.closeTime ?? "19:00"))
     ? String(body.closeTime ?? existing?.closeTime ?? "19:00")
     : "19:00";
+
+  const scheduleTypeRaw = String(body.scheduleType ?? existing?.scheduleType ?? "daily").trim().toLowerCase();
+  const scheduleType = VALID_SCHEDULE_TYPES.has(scheduleTypeRaw) ? scheduleTypeRaw : "daily";
+  const rawOpenDays = body.openDays !== undefined ? body.openDays : existing?.openDays;
+  const openDays = Array.isArray(rawOpenDays)
+    ? [...new Set(rawOpenDays.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort((a, b) => a - b)
+    : [0, 1, 2, 3, 4, 5, 6];
+  const intervalDays = Math.max(2, Math.min(30, Number(body.intervalDays ?? existing?.intervalDays ?? 2) || 2));
+  const rawAnchor = String(body.scheduleAnchorDate ?? existing?.scheduleAnchorDate ?? "").trim();
+  const scheduleAnchorDate = DATE_YMD_REGEX.test(rawAnchor)
+    ? rawAnchor
+    : scheduleType === "interval"
+      ? new Date(Date.now() + 60 * 60_000).toISOString().slice(0, 10)
+      : "";
+
+  let parentSourceId = body.parentSourceId !== undefined
+    ? (body.parentSourceId ? String(body.parentSourceId).trim() : null)
+    : (existing?.parentSourceId ?? null);
+  if (sourceType !== "marketer") {
+    parentSourceId = null;
+  } else if (parentSourceId) {
+    if (existing && parentSourceId === existing.id) {
+      throw Object.assign(new Error("A seller cannot be its own parent market."), { statusCode: 400 });
+    }
+    const parent = await prisma.goFulfillmentSource.findFirst({
+      where: { id: parentSourceId, branchId },
+      select: { id: true, sourceType: true },
+    });
+    if (!parent) {
+      throw Object.assign(new Error("Selected parent local market was not found in this branch."), { statusCode: 404 });
+    }
+  }
 
   const bankName = String(body.bankName ?? existing?.bankName ?? "").trim().slice(0, 120);
   const bankAccountNumber = String(body.bankAccountNumber ?? existing?.bankAccountNumber ?? "").trim().slice(0, 32);
@@ -181,6 +270,11 @@ export async function saveFulfillmentSource(identity, sourceId, body = {}) {
     logoImage: String(body.logoImage ?? existing?.logoImage ?? "").trim().slice(0, 2000),
     openTime,
     closeTime,
+    scheduleType,
+    openDays: openDays.length > 0 ? openDays : [0, 1, 2, 3, 4, 5, 6],
+    intervalDays,
+    scheduleAnchorDate,
+    parentSourceId,
     prepTimeLabel: String(body.prepTimeLabel ?? existing?.prepTimeLabel ?? "25 - 35 min").trim().slice(0, 60) || "25 - 35 min",
     isManuallyClosed: body.isManuallyClosed !== undefined ? Boolean(body.isManuallyClosed) : Boolean(existing?.isManuallyClosed),
     contactName: String(body.contactName ?? existing?.contactName ?? "").trim().slice(0, 140),
@@ -736,12 +830,17 @@ export async function listPublicGoMarkets({ storeCategory = null, q = "" } = {})
     prisma.goFulfillmentSource.findMany({
       where: {
         isActive: true,
+        parentSourceId: null,
         branch: { operationalStatus: "active" },
         ...(storeCategory && VALID_STORE_CATEGORIES.has(String(storeCategory)) ? { storeCategory: String(storeCategory) } : {}),
         ...(q ? { OR: [{ name: { contains: String(q).slice(0, 100), mode: "insensitive" } }, { address: { contains: String(q).slice(0, 100), mode: "insensitive" } }] } : {}),
       },
       include: {
         branch: { select: { id: true, name: true, address: true, latitude: true, longitude: true } },
+        childSources: {
+          where: { isActive: true },
+          select: { id: true, name: true, _count: { select: { branchProducts: true } } },
+        },
         _count: { select: { branchProducts: true } },
       },
       orderBy: [{ createdAt: "asc" }],
@@ -754,6 +853,8 @@ export async function listPublicGoMarkets({ storeCategory = null, q = "" } = {})
   return sources
     .map((s) => {
       const openStatus = evaluateStoreOpenStatus(s);
+      const childSourceIds = (s.childSources || []).map((c) => c.id);
+      const childProductCount = (s.childSources || []).reduce((sum, c) => sum + Number(c._count?.branchProducts || 0), 0);
       return {
         id: s.id,
         branchId: s.branchId,
@@ -766,7 +867,9 @@ export async function listPublicGoMarkets({ storeCategory = null, q = "" } = {})
         address: s.address || s.branch?.address || "",
         prepTimeLabel: s.prepTimeLabel || "25 - 35 min",
         deliveryFeeFromKobo,
-        productCount: s._count?.branchProducts || 0,
+        productCount: (s._count?.branchProducts || 0) + childProductCount,
+        childSourceIds,
+        sellerCount: childSourceIds.length,
         isVerified: true,
         ...openStatus,
       };

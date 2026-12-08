@@ -108,7 +108,19 @@ async function selectBranch(address, items, customer = null) {
     where: { operationalStatus: "active" },
     include: {
       agents: { where: { accountStatus: "active", admin: { isActive: true } }, select: { id: true } },
-      fulfillmentSources: { where: { isActive: true }, select: { id: true, name: true, sourceType: true, defaultFulfillmentMode: true, latitude: true, longitude: true } },
+      fulfillmentSources: {
+        where: { isActive: true },
+        select: {
+          id: true,
+          name: true,
+          sourceType: true,
+          defaultFulfillmentMode: true,
+          latitude: true,
+          longitude: true,
+          parentSourceId: true,
+          parentSource: { select: { id: true, name: true, sourceType: true, defaultFulfillmentMode: true, latitude: true, longitude: true } },
+        },
+      },
       products: {
         where: { product: { isActive: true } },
         select: {
@@ -116,7 +128,18 @@ async function selectBranch(address, items, customer = null) {
           availabilityStatus: true,
           price: true,
           fulfillmentSourceId: true,
-          fulfillmentSource: { select: { id: true, name: true, sourceType: true, defaultFulfillmentMode: true, latitude: true, longitude: true } },
+          fulfillmentSource: {
+            select: {
+              id: true,
+              name: true,
+              sourceType: true,
+              defaultFulfillmentMode: true,
+              latitude: true,
+              longitude: true,
+              parentSourceId: true,
+              parentSource: { select: { id: true, name: true, sourceType: true, defaultFulfillmentMode: true, latitude: true, longitude: true } },
+            },
+          },
         },
       },
     },
@@ -252,24 +275,32 @@ export async function listShoppingCategories() {
 export async function listShoppingProducts({ q = "", categoryId = null, branchId = null, sourceId = null, limit = 100, cursor = null } = {}) {
   await ensureGoFulfillmentSchema();
   const take = Math.min(200, Math.max(1, Number(limit) || 100));
+  let matchingSourceIds = null;
+  if (sourceId) {
+    const children = await prisma.goFulfillmentSource.findMany({
+      where: { parentSourceId: String(sourceId), isActive: true },
+      select: { id: true },
+    });
+    matchingSourceIds = [String(sourceId), ...children.map((c) => c.id)];
+  }
   return prisma.shoppingProduct.findMany({
     where: {
       isActive: true,
       ...(categoryId ? { categoryId: String(categoryId) } : {}),
       ...(q ? { OR: [{ name: { contains: String(q).slice(0, 100), mode: "insensitive" } }, { brand: { contains: String(q).slice(0, 100), mode: "insensitive" } }] } : {}),
-      ...(sourceId ? { branchProducts: { some: { fulfillmentSourceId: String(sourceId), branch: { operationalStatus: "active" } } } } : {}),
+      ...(matchingSourceIds ? { branchProducts: { some: { fulfillmentSourceId: { in: matchingSourceIds }, branch: { operationalStatus: "active" } } } } : {}),
     },
     include: {
       category: { select: { id: true, name: true, slug: true } },
       branchProducts: {
         where: {
           ...(branchId ? { branchId: String(branchId) } : {}),
-          ...(sourceId ? { fulfillmentSourceId: String(sourceId) } : {}),
+          ...(matchingSourceIds ? { fulfillmentSourceId: { in: matchingSourceIds } } : {}),
           branch: { operationalStatus: "active" },
         },
         include: {
           branch: { select: { id: true, name: true } },
-          fulfillmentSource: { select: { id: true, name: true, sourceType: true, storeCategory: true } },
+          fulfillmentSource: { select: { id: true, name: true, sourceType: true, storeCategory: true, parentSourceId: true } },
         },
       },
     },
@@ -329,9 +360,10 @@ export async function quoteShoppingOrder({ tokenUserId, body }) {
   const quotePrimarySource = quotePrimarySourceId
     ? (selected.branch.fulfillmentSources || []).find((s) => s.id === quotePrimarySourceId) || null
     : null;
+  const quoteCollectionPoint = quotePrimarySource?.parentSource || quotePrimarySource;
   const quoteOrigin =
-    Number.isFinite(Number(quotePrimarySource?.latitude)) && Number.isFinite(Number(quotePrimarySource?.longitude))
-      ? { latitude: Number(quotePrimarySource.latitude), longitude: Number(quotePrimarySource.longitude) }
+    Number.isFinite(Number(quoteCollectionPoint?.latitude)) && Number.isFinite(Number(quoteCollectionPoint?.longitude))
+      ? { latitude: Number(quoteCollectionPoint.latitude), longitude: Number(quoteCollectionPoint.longitude) }
       : { latitude: selected.branch.latitude, longitude: selected.branch.longitude };
 
   const quote = await quoteGoDelivery({
@@ -438,12 +470,19 @@ export async function createShoppingOrder({ tokenUserId, body }) {
   const primarySourceObj = primarySourceId
     ? (selected.branch.fulfillmentSources || []).find((s) => s.id === primarySourceId) || null
     : null;
-  const defaultFulfillmentMode = primarySourceObj?.defaultFulfillmentMode || (primarySourceId ? "ops_marketer" : "mobile_agent");
-  const defaultPickupPointMode = primarySourceId ? "source" : "branch";
+  // If stall seller belongs to a Parent Local Market (e.g. Sabo Market), route rider pickup
+  // to the Parent Market's single Collection Point (Option A: Market Runner / Agent / Ops).
+  // Individual item snapshots still preserve each stall seller's ID for T+1 wallet splitting!
+  const pickupCollectionSource = primarySourceObj?.parentSource || primarySourceObj;
+  const pickupSourceIdForOrder = pickupCollectionSource?.id || primarySourceId;
+  const defaultFulfillmentMode =
+    pickupCollectionSource?.defaultFulfillmentMode ||
+    (primarySourceObj?.parentSource ? "stationed_agent" : primarySourceId ? "ops_marketer" : "mobile_agent");
+  const defaultPickupPointMode = pickupSourceIdForOrder ? "source" : "branch";
 
   const orderOrigin =
-    Number.isFinite(Number(primarySourceObj?.latitude)) && Number.isFinite(Number(primarySourceObj?.longitude))
-      ? { latitude: Number(primarySourceObj.latitude), longitude: Number(primarySourceObj.longitude) }
+    Number.isFinite(Number(pickupCollectionSource?.latitude)) && Number.isFinite(Number(pickupCollectionSource?.longitude))
+      ? { latitude: Number(pickupCollectionSource.latitude), longitude: Number(pickupCollectionSource.longitude) }
       : { latitude: selected.branch.latitude, longitude: selected.branch.longitude };
 
   const quote = await quoteGoDelivery({ service: "SHOP", origin: orderOrigin, destination: { latitude: address.latitude, longitude: address.longitude } });
@@ -459,7 +498,7 @@ export async function createShoppingOrder({ tokenUserId, body }) {
         id,
         customerId: customer.id,
         branchId: selected.branch.id,
-        pickupSourceId: primarySourceId,
+        pickupSourceId: pickupSourceIdForOrder,
         pickupPointMode: defaultPickupPointMode,
         fulfillmentMode: defaultFulfillmentMode,
         orderReference,

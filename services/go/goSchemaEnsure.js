@@ -69,7 +69,16 @@ export function ensureGoFulfillmentSchema() {
         ADD COLUMN IF NOT EXISTS "paystack_recipient_code" TEXT NOT NULL DEFAULT '',
         ADD COLUMN IF NOT EXISTS "auto_payout_enabled" BOOLEAN NOT NULL DEFAULT true,
         ADD COLUMN IF NOT EXISTS "last_auto_payout_at" TIMESTAMP(3),
-        ADD COLUMN IF NOT EXISTS "last_auto_payout_status" TEXT NOT NULL DEFAULT '';
+        ADD COLUMN IF NOT EXISTS "last_auto_payout_status" TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS "parent_source_id" UUID,
+        ADD COLUMN IF NOT EXISTS "schedule_type" TEXT NOT NULL DEFAULT 'daily',
+        ADD COLUMN IF NOT EXISTS "open_days" JSONB NOT NULL DEFAULT '[0,1,2,3,4,5,6]'::jsonb,
+        ADD COLUMN IF NOT EXISTS "interval_days" INTEGER NOT NULL DEFAULT 2,
+        ADD COLUMN IF NOT EXISTS "schedule_anchor_date" TEXT NOT NULL DEFAULT '';
+      `);
+      await prisma.$executeRawUnsafe(`
+        CREATE INDEX IF NOT EXISTS "go_fulfillment_sources_parent_source_id_idx"
+        ON "go_fulfillment_sources"("parent_source_id");
       `);
       await prisma.$executeRawUnsafe(`
         CREATE INDEX IF NOT EXISTS "go_fulfillment_sources_branch_id_source_type_is_active_idx"
