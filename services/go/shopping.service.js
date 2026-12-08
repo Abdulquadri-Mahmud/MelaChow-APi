@@ -6,7 +6,7 @@ import { getPostgisBranchDistancesFromAddress } from "../postgres/geography.js";
 import { quoteGoDelivery } from "./pricing.service.js";
 import { ensureGoFulfillmentSchema, ensureGoProductVariantsColumn } from "./goSchemaEnsure.js";
 import { recordGoDemandBlocker } from "./demandTracking.service.js";
-import { syncPendingSourceCreditsForOrder } from "./fulfillmentSource.service.js";
+import { evaluateStoreOpenStatus, syncPendingSourceCreditsForOrder } from "./fulfillmentSource.service.js";
 import { sendNotification } from "../notification.service.js";
 import { idOrLegacyWhere } from "./identity.util.js";
 
@@ -117,8 +117,33 @@ async function selectBranch(address, items, customer = null) {
           defaultFulfillmentMode: true,
           latitude: true,
           longitude: true,
+          isActive: true,
+          isManuallyClosed: true,
+          openTime: true,
+          closeTime: true,
+          scheduleType: true,
+          openDays: true,
+          intervalDays: true,
+          scheduleAnchorDate: true,
           parentSourceId: true,
-          parentSource: { select: { id: true, name: true, sourceType: true, defaultFulfillmentMode: true, latitude: true, longitude: true } },
+          parentSource: {
+            select: {
+              id: true,
+              name: true,
+              sourceType: true,
+              defaultFulfillmentMode: true,
+              latitude: true,
+              longitude: true,
+              isActive: true,
+              isManuallyClosed: true,
+              openTime: true,
+              closeTime: true,
+              scheduleType: true,
+              openDays: true,
+              intervalDays: true,
+              scheduleAnchorDate: true,
+            },
+          },
         },
       },
       products: {
@@ -136,8 +161,33 @@ async function selectBranch(address, items, customer = null) {
               defaultFulfillmentMode: true,
               latitude: true,
               longitude: true,
+              isActive: true,
+              isManuallyClosed: true,
+              openTime: true,
+              closeTime: true,
+              scheduleType: true,
+              openDays: true,
+              intervalDays: true,
+              scheduleAnchorDate: true,
               parentSourceId: true,
-              parentSource: { select: { id: true, name: true, sourceType: true, defaultFulfillmentMode: true, latitude: true, longitude: true } },
+              parentSource: {
+                select: {
+                  id: true,
+                  name: true,
+                  sourceType: true,
+                  defaultFulfillmentMode: true,
+                  latitude: true,
+                  longitude: true,
+                  isActive: true,
+                  isManuallyClosed: true,
+                  openTime: true,
+                  closeTime: true,
+                  scheduleType: true,
+                  openDays: true,
+                  intervalDays: true,
+                  scheduleAnchorDate: true,
+                },
+              },
             },
           },
         },
@@ -358,6 +408,43 @@ function assertSingleCollectionPoint(items, prices) {
   }
 }
 
+function assertSourceRowIsOpen(src) {
+  if (!src) return;
+  const storefront = src.parentSource || src;
+  if (storefront.isActive === false) {
+    throw Object.assign(
+      new Error(`${storefront.name} is currently unavailable for orders.`),
+      { statusCode: 409, code: "STORE_CLOSED" }
+    );
+  }
+  const storefrontStatus = evaluateStoreOpenStatus(storefront);
+  if (!storefrontStatus.isOpen) {
+    throw Object.assign(
+      new Error(`${storefront.name} is currently closed (${storefrontStatus.nextOpenText}). Checkout is disabled until it opens.`),
+      { statusCode: 409, code: "STORE_CLOSED" }
+    );
+  }
+  // If stall seller inside an open market hub is individually paused/closed
+  if (src.parentSource && (src.isActive === false || src.isManuallyClosed)) {
+    throw Object.assign(
+      new Error(`${src.name} in ${storefront.name} is temporarily closed. Remove items from this seller to continue.`),
+      { statusCode: 409, code: "STORE_CLOSED" }
+    );
+  }
+}
+
+function assertSourcesOpenForCheckout(items, prices) {
+  const checkedIds = new Set();
+  for (const item of items) {
+    if (item.type === "CUSTOM_REQUEST" || !item.productId) continue;
+    const bp = prices.get(item.productId);
+    const src = bp?.fulfillmentSource;
+    if (!src || checkedIds.has(src.id)) continue;
+    checkedIds.add(src.id);
+    assertSourceRowIsOpen(src);
+  }
+}
+
 export async function quoteShoppingOrder({ tokenUserId, body }) {
   await ensureGoProductVariantsColumn();
   const customer = await customerIdentity(tokenUserId);
@@ -365,6 +452,7 @@ export async function quoteShoppingOrder({ tokenUserId, body }) {
   const items = validateRequestedItems(body.items);
   const selected = await selectBranch(address, items, customer);
   assertSingleCollectionPoint(items, selected.prices);
+  assertSourcesOpenForCheckout(items, selected.prices);
   const byId = new Map();
   for (const item of items) if (item.productId) byId.set(item.productId, item);
   const products = byId.size ? await prisma.shoppingProduct.findMany({ where: { id: { in: [...byId.keys()] }, isActive: true } }) : [];
@@ -449,6 +537,7 @@ export async function createShoppingOrder({ tokenUserId, body }) {
   const items = validateRequestedItems(body.items);
   const selected = await selectBranch(address, items, customer);
   assertSingleCollectionPoint(items, selected.prices);
+  assertSourcesOpenForCheckout(items, selected.prices);
   const byId = new Map();
   for (const item of items) if (item.productId) byId.set(item.productId, item);
   const products = byId.size ? await prisma.shoppingProduct.findMany({ where: { id: { in: [...byId.keys()] }, isActive: true } }) : [];
@@ -574,11 +663,38 @@ export async function createShoppingOrder({ tokenUserId, body }) {
 }
 
 export async function initializeShoppingPayment({ tokenUserId, orderId, paymentMethod = "paystack", callbackUrl = null }) {
+  await ensureGoFulfillmentSchema();
   const customer = await customerIdentity(tokenUserId);
-  const order = await prisma.shoppingOrder.findFirst({ where: { id: String(orderId), customerId: customer.id }, include: { items: true } });
+  const order = await prisma.shoppingOrder.findFirst({
+    where: { id: String(orderId), customerId: customer.id },
+    include: {
+      items: true,
+      pickupSource: { include: { parentSource: true } },
+    },
+  });
   if (!order) throw Object.assign(new Error("Shopping order not found."), { statusCode: 404 });
   if (order.paymentStatus === "paid") return { paid: true, order: toGoJson(order) };
   if (terminalStatuses.includes(order.status)) throw Object.assign(new Error("This order can no longer be paid."), { statusCode: 409 });
+
+  if (order.pickupSource) {
+    assertSourceRowIsOpen(order.pickupSource);
+  }
+  const itemSourceIds = [
+    ...new Set(
+      (order.items || [])
+        .map((i) => i.productSnapshot?.fulfillmentSourceId)
+        .filter(Boolean)
+    ),
+  ];
+  if (itemSourceIds.length > 0) {
+    const itemSources = await prisma.goFulfillmentSource.findMany({
+      where: { id: { in: itemSourceIds } },
+      include: { parentSource: true },
+    });
+    for (const s of itemSources) {
+      assertSourceRowIsOpen(s);
+    }
+  }
   const expectedKobo = order.authorisedShoppingBudget + order.serviceFee + order.deliveryFee;
   if (expectedKobo <= 0n || expectedKobo > BigInt(Number.MAX_SAFE_INTEGER)) throw Object.assign(new Error("Shopping order total is invalid."), { statusCode: 409 });
   if (String(paymentMethod).toLowerCase() === "wallet") {
