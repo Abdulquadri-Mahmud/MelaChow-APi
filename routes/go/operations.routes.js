@@ -42,6 +42,7 @@ operations.post("/sources/bulk-assign-products", requireGoPermission("shopping.p
 operations.get("/sources/:sourceId/ledger", requireGoPermission("shopping.orders.view"), controller.fulfillmentSourceLedger);
 operations.post("/sources/:sourceId/settle", requireGoPermission("shopping.finance.manage"), controller.settleFulfillmentSourcePayout);
 operations.get("/finance/summary", requireGoPermission("shopping.finance.manage"), controller.goFinanceSummary);
+operations.post("/finance/run-marketer-payout-sweep", requireGoPermission("shopping.finance.manage"), controller.runMarketerPayoutSweep);
 operations.get("/banks", requireGoPermission("shopping.branches.manage"), getBankList);
 operations.get("/resolve-bank-account", requireGoPermission("shopping.branches.manage"), resolveAccount);
 operations.get("/branches", requireGoPermission("shopping.orders.view"), controller.branches);

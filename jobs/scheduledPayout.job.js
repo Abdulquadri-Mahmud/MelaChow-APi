@@ -12,10 +12,14 @@ import {
 import PlatformConfig from "../model/platform/PlatformConfig.model.js";
 import { getEffectiveFeeConfig, computeActorPayout } from "../utils/paystackFees.js";
 import { getPlatformConfig } from "../services/platformConfig.service.js";
-import { RIDER_PAYOUT_THRESHOLD, VENDOR_PAYOUT_THRESHOLD } from "../config/payouts.js";
+import { RIDER_PAYOUT_THRESHOLD, VENDOR_PAYOUT_THRESHOLD, MARKETER_PAYOUT_THRESHOLD } from "../config/payouts.js";
 import prisma from "../config/prisma.js";
 import { usePostgresPayoutWrites } from "../services/postgres/compat.js";
 import { payoutRepository } from "../services/postgres/payout.repository.js";
+import {
+    listEligibleAutoPayoutMarketers,
+    processMarketerPayout,
+} from "../services/go/marketerAutoPayout.service.js";
 
 // ── REDIS CONNECTION ───────────────────────────────────────────────────────────
 import { bullmqRedisConnection } from "../config/redis.js";
@@ -132,6 +136,13 @@ const processPayoutJob = async (job) => {
         accountNumber,
         accountName,
     } = job.data;
+
+    if (actorType === "marketer") {
+        return processMarketerPayout(actorId, {
+            actorId: job.data?.triggeredByAdminId || null,
+            triggerSource: job.data?.triggerSource || "scheduled",
+        });
+    }
 
     if (usePostgresPayoutWrites()) {
         return processPostgresPayoutJob({ actorId, actorType, displayName });
@@ -430,14 +441,57 @@ const enqueueRiderPayouts = async (today) => {
     return riderCount;
 };
 
-// ── Trigger functions — both riders and vendors sweep at 7:30 AM WAT
+const enqueueMarketerPayouts = async (today, { triggeredByAdminId = null, triggerSource = "scheduled" } = {}) => {
+    let marketerCount = 0;
+    const marketers = await listEligibleAutoPayoutMarketers();
+
+    for (const marketer of marketers) {
+        try {
+            const hasActive = await prisma.goSourceLedgerEntry.findFirst({
+                where: {
+                    sourceId: marketer.id,
+                    entryType: "payout_auto",
+                    status: { in: ["pending", "processing"] },
+                },
+                select: { id: true },
+            });
+            if (hasActive) continue;
+
+            const jobId = triggerSource === "manual"
+                ? `marketer-payout-${marketer.id}-${today}-${Date.now()}`
+                : `marketer-payout-${marketer.id}-${today}`;
+
+            await scheduledPayoutQueue.add(
+                `marketer-${marketer.id}`,
+                {
+                    actorId: marketer.id,
+                    actorType: "marketer",
+                    displayName: marketer.name || "Partnered Marketer",
+                    triggeredByAdminId,
+                    triggerSource,
+                },
+                { jobId }
+            );
+            marketerCount++;
+        } catch (err) {
+            console.error(
+                `❌ [ScheduledPayout] Failed to enqueue marketer ${marketer.id}:`,
+                err.message
+            );
+        }
+    }
+
+    return marketerCount;
+};
+
+// ── Trigger functions — riders, vendors, and partnered marketers sweep at 7:30 AM WAT
 // (T+1 settlement timing, see config/payouts.js for the shared rationale) ───
 /**
  * Finds actors with balance >= ₦0 and a verified bank account,
  * then enqueues one BullMQ job per actor.
  * jobId deduplication ensures only one job per actor per calendar day.
  */
-export const triggerScheduledPayouts = async (actorType = "all") => {
+export const triggerScheduledPayouts = async (actorType = "all", options = {}) => {
     console.log(`🕗 [ScheduledPayout] Starting ${actorType} payout sweep...`);
     const today = new Date().toDateString(); // e.g. "Sat Apr 19 2026"
 
@@ -452,10 +506,13 @@ export const triggerScheduledPayouts = async (actorType = "all") => {
     }
 
     try {
-        console.log(`🕗 [ScheduledPayout] Thresholds: Rider: ₦${RIDER_PAYOUT_THRESHOLD}, Vendor: ₦${VENDOR_PAYOUT_THRESHOLD}`);
+        console.log(
+            `🕗 [ScheduledPayout] Thresholds: Rider: ₦${RIDER_PAYOUT_THRESHOLD}, Vendor: ₦${VENDOR_PAYOUT_THRESHOLD}, Marketer: ₦${MARKETER_PAYOUT_THRESHOLD}`
+        );
 
         let vendorCount = 0;
         let riderCount = 0;
+        let marketerCount = 0;
 
         if (actorType === "vendor" || actorType === "all") {
             vendorCount = await enqueueVendorPayouts(today);
@@ -465,10 +522,20 @@ export const triggerScheduledPayouts = async (actorType = "all") => {
             riderCount = await enqueueRiderPayouts(today);
         }
 
-        const result = { actorType, vendorCount, riderCount, totalEnqueued: vendorCount + riderCount };
+        if (actorType === "marketer" || actorType === "all") {
+            marketerCount = await enqueueMarketerPayouts(today, options);
+        }
+
+        const result = {
+            actorType,
+            vendorCount,
+            riderCount,
+            marketerCount,
+            totalEnqueued: vendorCount + riderCount + marketerCount,
+        };
 
         console.log(
-            `✅ [ScheduledPayout] Sweep complete — ${vendorCount} vendor(s), ${riderCount} rider(s) enqueued`
+            `✅ [ScheduledPayout] Sweep complete — ${vendorCount} vendor(s), ${riderCount} rider(s), ${marketerCount} marketer(s) enqueued`
         );
         return result;
     } catch (err) {

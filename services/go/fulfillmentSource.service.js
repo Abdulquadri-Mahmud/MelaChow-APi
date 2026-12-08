@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import prisma from "../../config/prisma.js";
 import { ensureGoFulfillmentSchema } from "./goSchemaEnsure.js";
+import { createTransferRecipient } from "../paystackTransfer.service.js";
 
 const VALID_SOURCE_TYPES = new Set(["marketer", "warehouse", "supermarket"]);
 const VALID_STORE_CATEGORIES = new Set(["local_market", "groceries", "supermarket", "pharmacy", "gadgets", "warehouse"]);
@@ -137,6 +138,40 @@ export async function saveFulfillmentSource(identity, sourceId, body = {}) {
     ? String(body.closeTime ?? existing?.closeTime ?? "19:00")
     : "19:00";
 
+  const bankName = String(body.bankName ?? existing?.bankName ?? "").trim().slice(0, 120);
+  const bankAccountNumber = String(body.bankAccountNumber ?? existing?.bankAccountNumber ?? "").trim().slice(0, 32);
+  const bankAccountName = String(body.bankAccountName ?? existing?.bankAccountName ?? "").trim().slice(0, 160);
+  const bankCode = String(body.bankCode ?? existing?.bankCode ?? "").trim().slice(0, 24);
+  const autoPayoutEnabled = body.autoPayoutEnabled !== undefined
+    ? Boolean(body.autoPayoutEnabled)
+    : existing?.autoPayoutEnabled !== undefined
+      ? Boolean(existing.autoPayoutEnabled)
+      : PAYABLE_SOURCE_TYPES.has(sourceType);
+
+  let paystackRecipientCode = String(existing?.paystackRecipientCode || "").trim();
+  const bankChanged =
+    !existing ||
+    bankAccountNumber !== String(existing.bankAccountNumber || "").trim() ||
+    bankCode !== String(existing.bankCode || "").trim() ||
+    bankAccountName !== String(existing.bankAccountName || "").trim();
+
+  if (PAYABLE_SOURCE_TYPES.has(sourceType) && bankAccountNumber.length >= 10 && bankCode && bankAccountName) {
+    if (!paystackRecipientCode || bankChanged) {
+      try {
+        paystackRecipientCode = await createTransferRecipient({
+          name: bankAccountName,
+          accountNumber: bankAccountNumber,
+          bankCode,
+        });
+      } catch (recErr) {
+        console.warn("[GoFulfillmentSource] Could not pre-register Paystack transfer recipient:", recErr?.response?.data?.message || recErr?.message);
+        if (bankChanged) paystackRecipientCode = "";
+      }
+    }
+  } else if (!PAYABLE_SOURCE_TYPES.has(sourceType) || !bankAccountNumber || !bankCode) {
+    paystackRecipientCode = "";
+  }
+
   const data = {
     branchId,
     name,
@@ -154,10 +189,12 @@ export async function saveFulfillmentSource(identity, sourceId, body = {}) {
     address: String(body.address ?? existing?.address ?? "").trim().slice(0, 400),
     latitude: latRaw,
     longitude: lngRaw,
-    bankName: String(body.bankName ?? existing?.bankName ?? "").trim().slice(0, 120),
-    bankAccountNumber: String(body.bankAccountNumber ?? existing?.bankAccountNumber ?? "").trim().slice(0, 32),
-    bankAccountName: String(body.bankAccountName ?? existing?.bankAccountName ?? "").trim().slice(0, 160),
-    bankCode: String(body.bankCode ?? existing?.bankCode ?? "").trim().slice(0, 24),
+    bankName,
+    bankAccountNumber,
+    bankAccountName,
+    bankCode,
+    paystackRecipientCode,
+    autoPayoutEnabled: PAYABLE_SOURCE_TYPES.has(sourceType) ? autoPayoutEnabled : false,
     defaultFulfillmentMode,
     isActive: body.isActive !== undefined ? Boolean(body.isActive) : (existing?.isActive ?? true),
     notes: String(body.notes ?? existing?.notes ?? "").trim().slice(0, 1000),

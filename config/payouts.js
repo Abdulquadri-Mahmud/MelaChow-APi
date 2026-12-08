@@ -8,15 +8,16 @@
 export const RIDER_FIXED_PAYOUT = 800;
 
 /** Minimum wallet balance required to trigger payout sweep. ₦0 at launch = every naira pays out. */
-export const RIDER_PAYOUT_THRESHOLD  = 0;
-export const VENDOR_PAYOUT_THRESHOLD = 0;
+export const RIDER_PAYOUT_THRESHOLD    = 0;
+export const VENDOR_PAYOUT_THRESHOLD   = 0;
+export const MARKETER_PAYOUT_THRESHOLD = 0;
 
 /**
  * T+1 payout timing: Paystack settles collected payments the NEXT business
  * day. Sweeping payouts the same evening an order is paid risks attempting
  * a transfer before the platform's real Paystack balance has caught up.
- * Both sweeps now run the following morning, after settlement has landed.
- * No longer staggered — both are gated by the same settlement clock — but
+ * All sweeps run the following morning, after settlement has landed.
+ * No longer staggered — all are gated by the same settlement clock — but
  * kept as separate exported constants in case they need to diverge later.
  *
  * Sweep time: 7:30 AM WAT = 06:30 UTC
@@ -24,8 +25,9 @@ export const VENDOR_PAYOUT_THRESHOLD = 0;
 export const PAYOUT_SWEEP_HOUR_UTC = 6;
 export const PAYOUT_SWEEP_MINUTE_UTC = 30;
 
-export const RIDER_SWEEP_CRON  = "0 30 6 * * *";
-export const VENDOR_SWEEP_CRON = "0 30 6 * * *";
+export const RIDER_SWEEP_CRON    = "0 30 6 * * *";
+export const VENDOR_SWEEP_CRON   = "0 30 6 * * *";
+export const MARKETER_SWEEP_CRON = "0 30 6 * * *";
 
 /** Broadcast TTL in seconds. 5 minutes. */
 export const BROADCAST_TTL_SECONDS = 300;

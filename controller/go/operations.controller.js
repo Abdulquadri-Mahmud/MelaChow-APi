@@ -40,6 +40,7 @@ import {
   saveFulfillmentSource,
   settleSourcePayout,
 } from "../../services/go/fulfillmentSource.service.js";
+import { triggerScheduledPayouts } from "../../jobs/scheduledPayout.job.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const safeUuid = (value) => (value && UUID_REGEX.test(String(value)) ? String(value) : null);
@@ -544,5 +545,21 @@ export const goFinanceSummary = async (req, res) => {
       days: req.query?.days ? Number(req.query.days) : 90,
     });
     return res.json({ success: true, ...operationsJson(data) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const runMarketerPayoutSweep = async (req, res) => {
+  try {
+    const result = await triggerScheduledPayouts("marketer", {
+      triggeredByAdminId: safeUuid(req.postgresAdminId || req.admin?.id),
+      triggerSource: "manual",
+    });
+    return res.json({
+      success: true,
+      message: result?.marketerCount
+        ? `Queued T+1 auto-payout for ${result.marketerCount} partnered marketer(s).`
+        : "No eligible partnered marketers with available balance and verified bank details right now.",
+      ...(result || {}),
+    });
   } catch (error) { return fail(res, error); }
 };

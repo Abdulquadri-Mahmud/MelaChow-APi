@@ -72,7 +72,7 @@ import { retryPendingRiderAssignments } from "./jobs/riderAssignmentRetry.job.js
 import cron from "node-cron";
 import { assertSamkaSchemaReady, processSamkaLogistics, usesSamkaLogistics } from "./services/logistics/samkaLogistics.service.js";
 import { reconcileStaleWithdrawals } from "./services/transferReconciliation.service.js";
-import { RIDER_SWEEP_CRON, VENDOR_SWEEP_CRON } from "./config/payouts.js";
+import { RIDER_SWEEP_CRON, VENDOR_SWEEP_CRON, MARKETER_SWEEP_CRON } from "./config/payouts.js";
 import { releaseExpiredOptionStockReservations, releaseExpiredPortionStockReservations } from "./services/optionStock.service.js";
 import { cancelStalePostgresOrders } from "./jobs/postgresOrderTimeout.job.js";
 import { shutdownPostHog } from "./services/analytics/posthog.service.js";
@@ -712,7 +712,16 @@ const startServer = async () => {
         { scheduled: true }
     );
 
-    console.log(`Scheduled payout crons registered (RIDER_SWEEP_CRON: ${RIDER_SWEEP_CRON}, VENDOR_SWEEP_CRON: ${VENDOR_SWEEP_CRON})`);
+    cron.schedule(
+        MARKETER_SWEEP_CRON,
+        async () => {
+            console.log("[CRON] Partnered marketer payout sweep triggered (06:30 UTC / 7:30 AM WAT)...");
+            await triggerScheduledPayouts("marketer");
+        },
+        { scheduled: true }
+    );
+
+    console.log(`Scheduled payout crons registered (RIDER_SWEEP_CRON: ${RIDER_SWEEP_CRON}, VENDOR_SWEEP_CRON: ${VENDOR_SWEEP_CRON}, MARKETER_SWEEP_CRON: ${MARKETER_SWEEP_CRON})`);
 
     cron.schedule(
         "*/5 * * * *",

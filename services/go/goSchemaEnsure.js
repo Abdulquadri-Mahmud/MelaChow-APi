@@ -65,7 +65,11 @@ export function ensureGoFulfillmentSchema() {
         ADD COLUMN IF NOT EXISTS "open_time" TEXT NOT NULL DEFAULT '08:00',
         ADD COLUMN IF NOT EXISTS "close_time" TEXT NOT NULL DEFAULT '19:00',
         ADD COLUMN IF NOT EXISTS "prep_time_label" TEXT NOT NULL DEFAULT '25 - 35 min',
-        ADD COLUMN IF NOT EXISTS "is_manually_closed" BOOLEAN NOT NULL DEFAULT false;
+        ADD COLUMN IF NOT EXISTS "is_manually_closed" BOOLEAN NOT NULL DEFAULT false,
+        ADD COLUMN IF NOT EXISTS "paystack_recipient_code" TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS "auto_payout_enabled" BOOLEAN NOT NULL DEFAULT true,
+        ADD COLUMN IF NOT EXISTS "last_auto_payout_at" TIMESTAMP(3),
+        ADD COLUMN IF NOT EXISTS "last_auto_payout_status" TEXT NOT NULL DEFAULT '';
       `);
       await prisma.$executeRawUnsafe(`
         CREATE INDEX IF NOT EXISTS "go_fulfillment_sources_branch_id_source_type_is_active_idx"
@@ -88,6 +92,12 @@ export function ensureGoFulfillmentSchema() {
           CONSTRAINT "go_source_ledger_entries_source_id_fkey" FOREIGN KEY ("source_id") REFERENCES "go_fulfillment_sources"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
           CONSTRAINT "go_source_ledger_entries_shopping_order_id_fkey" FOREIGN KEY ("shopping_order_id") REFERENCES "shopping_orders"("id") ON DELETE SET NULL ON UPDATE CASCADE
         );
+      `);
+      await prisma.$executeRawUnsafe(`
+        ALTER TABLE "go_source_ledger_entries"
+        ADD COLUMN IF NOT EXISTS "transfer_code" TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS "provider_status" TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS "failure_reason" TEXT NOT NULL DEFAULT '';
       `);
       await prisma.$executeRawUnsafe(`
         CREATE UNIQUE INDEX IF NOT EXISTS "go_source_ledger_entries_reference_key"
