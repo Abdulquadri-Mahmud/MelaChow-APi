@@ -249,16 +249,30 @@ export async function listShoppingCategories() {
   return prisma.shoppingCategory.findMany({ where: { isActive: true }, orderBy: [{ sortOrder: "asc" }, { name: "asc" }] });
 }
 
-export async function listShoppingProducts({ q = "", categoryId = null, branchId = null, limit = 40, cursor = null } = {}) {
-  await ensureGoProductVariantsColumn();
-  const take = Math.min(100, Math.max(1, Number(limit) || 40));
+export async function listShoppingProducts({ q = "", categoryId = null, branchId = null, sourceId = null, limit = 100, cursor = null } = {}) {
+  await ensureGoFulfillmentSchema();
+  const take = Math.min(200, Math.max(1, Number(limit) || 100));
   return prisma.shoppingProduct.findMany({
     where: {
       isActive: true,
       ...(categoryId ? { categoryId: String(categoryId) } : {}),
       ...(q ? { OR: [{ name: { contains: String(q).slice(0, 100), mode: "insensitive" } }, { brand: { contains: String(q).slice(0, 100), mode: "insensitive" } }] } : {}),
+      ...(sourceId ? { branchProducts: { some: { fulfillmentSourceId: String(sourceId), branch: { operationalStatus: "active" } } } } : {}),
     },
-    include: { category: { select: { id: true, name: true, slug: true } }, branchProducts: { where: { ...(branchId ? { branchId: String(branchId) } : {}), branch: { operationalStatus: "active" } }, include: { branch: { select: { id: true, name: true } } } } },
+    include: {
+      category: { select: { id: true, name: true, slug: true } },
+      branchProducts: {
+        where: {
+          ...(branchId ? { branchId: String(branchId) } : {}),
+          ...(sourceId ? { fulfillmentSourceId: String(sourceId) } : {}),
+          branch: { operationalStatus: "active" },
+        },
+        include: {
+          branch: { select: { id: true, name: true } },
+          fulfillmentSource: { select: { id: true, name: true, sourceType: true, storeCategory: true } },
+        },
+      },
+    },
     orderBy: { name: "asc" }, take, ...(cursor ? { cursor: { id: String(cursor) }, skip: 1 } : {}),
   });
 }

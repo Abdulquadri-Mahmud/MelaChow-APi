@@ -6,6 +6,7 @@ import * as parcel from "../../controller/go/parcel.controller.js";
 const router = express.Router();
 
 router.get("/shop/categories", shopping.getCategories);
+router.get("/shop/markets", shopping.getMarkets);
 router.get("/shop/products", shopping.getProducts);
 router.post("/shop/quote", auth, shopping.quoteOrder);
 router.post("/shop/orders", auth, shopping.createOrder);

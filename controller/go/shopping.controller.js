@@ -4,7 +4,7 @@ import { getCustomerGoVerificationCode } from "../../services/go/verification.se
 import { cancelCustomerGoOrder } from "../../services/go/cancellation.service.js";
 import { verifyParcelPayment } from "../../services/go/parcel.service.js";
 import { sendNotification } from "../../services/notification.service.js";
-import { reversePendingSourceCreditsForOrder } from "../../services/go/fulfillmentSource.service.js";
+import { listPublicGoMarkets, reversePendingSourceCreditsForOrder } from "../../services/go/fulfillmentSource.service.js";
 import {
   adminReconcileShoppingPayment,
   createShoppingOrder,
@@ -27,9 +27,19 @@ export const getCategories = async (_req, res) => {
   catch (error) { return respondError(res, error); }
 };
 
+export const getMarkets = async (req, res) => {
+  try {
+    const markets = await listPublicGoMarkets({
+      storeCategory: req.query.storeCategory || null,
+      q: req.query.q || "",
+    });
+    return res.json({ success: true, markets: toGoJson(markets) });
+  } catch (error) { return respondError(res, error); }
+};
+
 export const getProducts = async (req, res) => {
   try {
-    const products = await listShoppingProducts({ q: req.query.q || "", categoryId: req.query.categoryId || null, branchId: req.query.branchId || null, limit: req.query.limit, cursor: req.query.cursor || null });
+    const products = await listShoppingProducts({ q: req.query.q || "", categoryId: req.query.categoryId || null, branchId: req.query.branchId || null, sourceId: req.query.sourceId || null, limit: req.query.limit, cursor: req.query.cursor || null });
     return res.json({ success: true, products: toGoJson(products) });
   } catch (error) { return respondError(res, error); }
 };

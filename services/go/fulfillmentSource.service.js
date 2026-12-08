@@ -3,8 +3,66 @@ import prisma from "../../config/prisma.js";
 import { ensureGoFulfillmentSchema } from "./goSchemaEnsure.js";
 
 const VALID_SOURCE_TYPES = new Set(["marketer", "warehouse", "supermarket"]);
+const VALID_STORE_CATEGORIES = new Set(["local_market", "groceries", "supermarket", "pharmacy", "gadgets", "warehouse"]);
 const VALID_FULFILLMENT_MODES = new Set(["ops_marketer", "stationed_agent", "mobile_agent", "warehouse"]);
 const PAYABLE_SOURCE_TYPES = new Set(["marketer", "supermarket"]);
+
+const HHMM_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+/**
+ * Evaluates live Open/Closed status in Nigeria time (Africa/Lagos, UTC+1)
+ * and formats a friendly "Opens today at 9:00am" / "Open until 7:00pm" label.
+ */
+export function evaluateStoreOpenStatus(source) {
+  const openTime = HHMM_REGEX.test(String(source?.openTime || "")) ? String(source.openTime) : "08:00";
+  const closeTime = HHMM_REGEX.test(String(source?.closeTime || "")) ? String(source.closeTime) : "19:00";
+  const format12h = (hhmm) => {
+    const [hStr, mStr] = hhmm.split(":");
+    let h = Number(hStr);
+    const m = Number(mStr);
+    const suffix = h >= 12 ? "pm" : "am";
+    h = h % 12 || 12;
+    return `${h}:${String(m).padStart(2, "0")}${suffix}`;
+  };
+
+  if (source?.isManuallyClosed) {
+    return {
+      isOpen: false,
+      statusLabel: "Closed",
+      nextOpenText: `Opens at ${format12h(openTime)}`,
+      openTime,
+      closeTime,
+    };
+  }
+
+  // Africa/Lagos is permanently UTC+1 (no DST)
+  const nowUtc = new Date();
+  const lagosMs = nowUtc.getTime() + 60 * 60_000;
+  const lagosDate = new Date(lagosMs);
+  const nowMinutes = lagosDate.getUTCHours() * 60 + lagosDate.getUTCMinutes();
+  const [oh, om] = openTime.split(":").map(Number);
+  const [ch, cm] = closeTime.split(":").map(Number);
+  const openMinutes = oh * 60 + om;
+  const closeMinutes = ch * 60 + cm;
+
+  const isOpen = openMinutes <= closeMinutes
+    ? nowMinutes >= openMinutes && nowMinutes < closeMinutes
+    : nowMinutes >= openMinutes || nowMinutes < closeMinutes;
+
+  const nextOpenText = isOpen
+    ? `Open until ${format12h(closeTime)}`
+    : nowMinutes < openMinutes
+      ? `Opens today at ${format12h(openTime)}`
+      : `Opens tomorrow at ${format12h(openTime)}`;
+
+  return {
+    isOpen,
+    statusLabel: isOpen ? "Open" : "Closed",
+    nextOpenText,
+    openTime,
+    closeTime,
+  };
+}
 
 const resolveAdminId = async (identity) => {
   const id = String(identity?.id || identity?._id || "");
@@ -68,10 +126,28 @@ export async function saveFulfillmentSource(identity, sourceId, body = {}) {
     throw Object.assign(new Error("Latitude and longitude must be valid GPS coordinates."), { statusCode: 400 });
   }
 
+  const storeCategoryRaw = String(
+    body.storeCategory ?? existing?.storeCategory ?? (sourceType === "warehouse" ? "warehouse" : sourceType === "supermarket" ? "supermarket" : "local_market")
+  ).trim().toLowerCase();
+  const storeCategory = VALID_STORE_CATEGORIES.has(storeCategoryRaw) ? storeCategoryRaw : "local_market";
+  const openTime = HHMM_REGEX.test(String(body.openTime ?? existing?.openTime ?? "08:00"))
+    ? String(body.openTime ?? existing?.openTime ?? "08:00")
+    : "08:00";
+  const closeTime = HHMM_REGEX.test(String(body.closeTime ?? existing?.closeTime ?? "19:00"))
+    ? String(body.closeTime ?? existing?.closeTime ?? "19:00")
+    : "19:00";
+
   const data = {
     branchId,
     name,
     sourceType,
+    storeCategory,
+    coverImage: String(body.coverImage ?? existing?.coverImage ?? "").trim().slice(0, 2000),
+    logoImage: String(body.logoImage ?? existing?.logoImage ?? "").trim().slice(0, 2000),
+    openTime,
+    closeTime,
+    prepTimeLabel: String(body.prepTimeLabel ?? existing?.prepTimeLabel ?? "25 - 35 min").trim().slice(0, 60) || "25 - 35 min",
+    isManuallyClosed: body.isManuallyClosed !== undefined ? Boolean(body.isManuallyClosed) : Boolean(existing?.isManuallyClosed),
     contactName: String(body.contactName ?? existing?.contactName ?? "").trim().slice(0, 140),
     phone: cleanPhone(body.phone ?? existing?.phone ?? ""),
     whatsappPhone: cleanPhone(body.whatsappPhone ?? body.phone ?? existing?.whatsappPhone ?? ""),
@@ -611,4 +687,50 @@ export async function getGoFinanceSummary({ branchId = null, days = 90 } = {}) {
     refunds: refundRows,
     floats: filteredFloats,
   };
+}
+
+/**
+ * Public customer-facing directory of active MelaChow Go Markets, Grocery Stores,
+ * Supermarkets, Gadget Partners, and MelaChow Warehouses (no sensitive bank/phone fields).
+ */
+export async function listPublicGoMarkets({ storeCategory = null, q = "" } = {}) {
+  await ensureGoFulfillmentSchema();
+  const [sources, shopPolicy] = await Promise.all([
+    prisma.goFulfillmentSource.findMany({
+      where: {
+        isActive: true,
+        branch: { operationalStatus: "active" },
+        ...(storeCategory && VALID_STORE_CATEGORIES.has(String(storeCategory)) ? { storeCategory: String(storeCategory) } : {}),
+        ...(q ? { OR: [{ name: { contains: String(q).slice(0, 100), mode: "insensitive" } }, { address: { contains: String(q).slice(0, 100), mode: "insensitive" } }] } : {}),
+      },
+      include: {
+        branch: { select: { id: true, name: true, address: true, latitude: true, longitude: true } },
+        _count: { select: { branchProducts: true } },
+      },
+      orderBy: [{ createdAt: "asc" }],
+    }),
+    prisma.goPricingPolicy.findUnique({ where: { service: "SHOP" }, select: { baseFee: true, minimumFee: true } }).catch(() => null),
+  ]);
+
+  const deliveryFeeFromKobo = Number(shopPolicy?.minimumFee || shopPolicy?.baseFee || 100000);
+
+  return sources.map((s) => {
+    const openStatus = evaluateStoreOpenStatus(s);
+    return {
+      id: s.id,
+      branchId: s.branchId,
+      branchName: s.branch?.name || "",
+      name: s.name,
+      sourceType: s.sourceType,
+      storeCategory: s.storeCategory || "local_market",
+      coverImage: s.coverImage || "",
+      logoImage: s.logoImage || "",
+      address: s.address || s.branch?.address || "",
+      prepTimeLabel: s.prepTimeLabel || "25 - 35 min",
+      deliveryFeeFromKobo,
+      productCount: s._count?.branchProducts || 0,
+      isVerified: true,
+      ...openStatus,
+    };
+  });
 }

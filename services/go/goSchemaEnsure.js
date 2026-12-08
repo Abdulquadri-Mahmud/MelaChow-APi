@@ -58,6 +58,16 @@ export function ensureGoFulfillmentSchema() {
         );
       `);
       await prisma.$executeRawUnsafe(`
+        ALTER TABLE "go_fulfillment_sources"
+        ADD COLUMN IF NOT EXISTS "store_category" TEXT NOT NULL DEFAULT 'local_market',
+        ADD COLUMN IF NOT EXISTS "cover_image" TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS "logo_image" TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS "open_time" TEXT NOT NULL DEFAULT '08:00',
+        ADD COLUMN IF NOT EXISTS "close_time" TEXT NOT NULL DEFAULT '19:00',
+        ADD COLUMN IF NOT EXISTS "prep_time_label" TEXT NOT NULL DEFAULT '25 - 35 min',
+        ADD COLUMN IF NOT EXISTS "is_manually_closed" BOOLEAN NOT NULL DEFAULT false;
+      `);
+      await prisma.$executeRawUnsafe(`
         CREATE INDEX IF NOT EXISTS "go_fulfillment_sources_branch_id_source_type_is_active_idx"
         ON "go_fulfillment_sources"("branch_id", "source_type", "is_active");
       `);
