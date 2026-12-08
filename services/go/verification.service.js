@@ -2,6 +2,73 @@ import crypto from "crypto";
 import prisma from "../../config/prisma.js";
 import { idOrLegacyWhere } from "./identity.util.js";
 import { releasePendingSourceCreditsForOrder } from "./fulfillmentSource.service.js";
+import { sendNotification } from "../notification.service.js";
+
+export function notifyCustomerGoOrderStatus({ customerId, orderId, orderReference, service = "SHOP", status }) {
+  if (!customerId || !orderId || !status) return;
+  const svc = String(service || "SHOP").toUpperCase();
+  const isSend = svc === "SEND";
+  const ref = orderReference || (isSend ? "MelaChow Go Send" : "MelaChow Go Shop");
+  const url = `/go/orders/${orderId}?type=${isSend ? "send" : "shop"}`;
+
+  let title = "";
+  let body = "";
+  switch (status) {
+    case "assigned":
+    case "shopping":
+      title = `Shopping Started · ${ref}`;
+      body = `Your MelaChow Go shopper has accepted your order and is picking your items now.`;
+      break;
+    case "shopping_complete":
+      title = `Ready for Pickup · ${ref}`;
+      body = `Your items for ${ref} are packed and ready! We are matching a rider for pickup.`;
+      break;
+    case "rider_assigned":
+      title = `Rider Assigned · ${ref}`;
+      body = isSend
+        ? `A rider is on the way to pick up your package. Keep your pickup code ready!`
+        : `A rider has been assigned and is heading to pick up your MelaChow Go order.`;
+      break;
+    case "picked_up":
+      title = isSend ? `Package Picked Up · ${ref}` : `Order Picked Up · ${ref}`;
+      body = isSend
+        ? `Your package has been picked up and is heading to the recipient.`
+        : `Your rider has picked up your order and is heading your way!`;
+      break;
+    case "in_transit":
+      title = `Out for Delivery · ${ref}`;
+      body = isSend
+        ? `Your package is out for delivery! Share the delivery code with the recipient.`
+        : `Your rider is on the way to your location! Keep your 6-digit delivery code ready.`;
+      break;
+    case "delivered":
+      title = isSend ? `Package Delivered · ${ref}` : `Order Delivered · ${ref}`;
+      body = isSend
+        ? `Your package (${ref}) has been delivered safely!`
+        : `Your MelaChow Go order (${ref}) has been delivered. Enjoy!`;
+      break;
+    case "failed_pickup":
+    case "failed_delivery":
+    case "return_pending":
+    case "refund_pending":
+      title = `Delivery Update · ${ref}`;
+      body = `There is an update on your delivery (${ref}). Tap to view order details or contact support.`;
+      break;
+    default:
+      return;
+  }
+
+  setImmediate(() => {
+    sendNotification(
+      customerId,
+      "order_update",
+      { title, body, url, orderId, service: svc, status },
+      "user"
+    ).catch((err) => {
+      console.warn(`[GoNotify] Failed to send ${status} push for ${ref}:`, err?.message);
+    });
+  });
+}
 
 const digest = (sourceOrderId, codeType, code) => crypto.createHash("sha256").update(`${process.env.GO_VERIFICATION_PEPPER || process.env.SAMKA_LOGISTICS_CALLBACK_SIGNING_SECRET || ""}:${sourceOrderId}:${codeType}:${code}`).digest("hex");
 const code = () => crypto.randomInt(0, 1_000_000).toString().padStart(6, "0");
@@ -73,6 +140,15 @@ export async function verifyGoCode({ sourceOrderId, codeType, code, assignedRide
     return { verified: true, service, order };
   }, { isolationLevel: "Serializable", maxWait: 10000, timeout: 20000 });
   if (result.failure) throw result.failure;
+  if (!validationOnly && result.verified && result.order?.customerId) {
+    notifyCustomerGoOrderStatus({
+      customerId: result.order.customerId,
+      orderId: result.order.id,
+      orderReference: result.order.orderReference,
+      service: result.service,
+      status: codeType === "pickup" ? "picked_up" : "delivered",
+    });
+  }
   return result;
 }
 
@@ -84,7 +160,8 @@ export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId
   if (!orderId) throw Object.assign(new Error("Go logistics mapping has no source order."), { statusCode: 409 });
   const model = service === "SHOP" ? prisma.shoppingOrder : prisma.parcelOrder;
   if (status === 6) {
-    return prisma.$transaction(async (tx) => {
+    let notified = null;
+    const res = await prisma.$transaction(async (tx) => {
       const current = await (service === "SHOP" ? tx.shoppingOrder : tx.parcelOrder).findUnique({ where: { id: orderId } });
       if (current && ["picked_up", "in_transit", "delivered"].includes(current.status)) return current;
       const code = await tx.goVerificationCode.findFirst({ where: { sourceOrderId: orderId, codeType: "pickup", verifiedAt: null, revokedAt: null, validationAt: { not: null }, expiresAt: { gt: new Date() } }, orderBy: { issuedAt: "desc" } });
@@ -95,11 +172,17 @@ export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId
       }
       await tx.goVerificationCode.update({ where: { id: code.id }, data: { verifiedAt: new Date() } });
       await tx.goAuditEvent.create({ data: { actorRole: "system", action: "go.pickup_code.verified", entityType: service === "SHOP" ? "ShoppingOrder" : "ParcelOrder", entityId: orderId, details: { codeId: code.id, externalDeliveryId } } });
+      notified = updated;
       return updated;
     }, { isolationLevel: "Serializable", maxWait: 10000, timeout: 20000 });
+    if (notified?.customerId) {
+      notifyCustomerGoOrderStatus({ customerId: notified.customerId, orderId: notified.id, orderReference: notified.orderReference, service, status: "picked_up" });
+    }
+    return res;
   }
   if (status === 8) {
-    return prisma.$transaction(async (tx) => {
+    let notified = null;
+    const res = await prisma.$transaction(async (tx) => {
       const current = await (service === "SHOP" ? tx.shoppingOrder : tx.parcelOrder).findUnique({ where: { id: orderId } });
       if (current && current.status === "delivered") return current;
       const code = await tx.goVerificationCode.findFirst({ where: { sourceOrderId: orderId, codeType: "delivery", verifiedAt: null, revokedAt: null, validationAt: { not: null }, expiresAt: { gt: new Date() } }, orderBy: { issuedAt: "desc" } });
@@ -107,11 +190,17 @@ export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId
       const updated = await (service === "SHOP" ? tx.shoppingOrder : tx.parcelOrder).update({ where: { id: orderId }, data: { deliveryVerifiedAt: new Date(), status: "delivered" } });
       await tx.goVerificationCode.update({ where: { id: code.id }, data: { verifiedAt: new Date() } });
       await tx.goAuditEvent.create({ data: { actorRole: "system", action: "go.delivery_code.verified", entityType: service === "SHOP" ? "ShoppingOrder" : "ParcelOrder", entityId: orderId, details: { codeId: code.id, externalDeliveryId } } });
+      notified = updated;
       return updated;
     }, { isolationLevel: "Serializable" });
+    if (notified?.customerId) {
+      notifyCustomerGoOrderStatus({ customerId: notified.customerId, orderId: notified.id, orderReference: notified.orderReference, service, status: "delivered" });
+    }
+    return res;
   }
   if (status === 9 || status === 10) {
-    return prisma.$transaction(async (tx) => {
+    let notified = null;
+    const res = await prisma.$transaction(async (tx) => {
       if (service === "SHOP") await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${orderId}::uuid FOR UPDATE`;
       else await tx.$queryRaw`SELECT id FROM "parcel_orders" WHERE id = ${orderId}::uuid FOR UPDATE`;
       const current = await (service === "SHOP" ? tx.shoppingOrder : tx.parcelOrder).findUnique({ where: { id: orderId } });
@@ -122,10 +211,16 @@ export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId
         : current.pickupVerifiedAt
           ? status === 9 ? "return_pending" : "failed_delivery"
           : "failed_pickup";
+      if (current.status === nextStatus) return current;
       const updated = await (service === "SHOP" ? tx.shoppingOrder : tx.parcelOrder).update({ where: { id: orderId }, data: { status: nextStatus } });
       await tx.goAuditEvent.create({ data: { actorRole: "system", action: "go.delivery.issue.opened", entityType: service === "SHOP" ? "ShoppingOrder" : "ParcelOrder", entityId: orderId, details: { service, externalDeliveryId, externalStatus: status, previousStatus: current.status, status: nextStatus } } });
+      notified = updated;
       return updated;
     }, { isolationLevel: "Serializable" });
+    if (notified?.customerId) {
+      notifyCustomerGoOrderStatus({ customerId: notified.customerId, orderId: notified.id, orderReference: notified.orderReference, service, status: notified.status });
+    }
+    return res;
   }
   const next = status === 7 ? "in_transit" : [3, 4, 5].includes(status) ? "rider_assigned" : null;
   if (!next) return null;
@@ -135,7 +230,17 @@ export async function applyGoLogisticsStatus({ sourceOrderId, externalDeliveryId
     ? ["rider_assigned", "picked_up", "in_transit", "delivered", "cancelled", "returned", "refunded"]
     : ["in_transit", "delivered", "cancelled", "returned", "refunded"];
   if (blocked.includes(current.status)) return current;
-  return model.update({ where: { id: orderId }, data: { status: next } });
+  const updated = await model.update({ where: { id: orderId }, data: { status: next } });
+  if (updated?.customerId) {
+    notifyCustomerGoOrderStatus({
+      customerId: updated.customerId,
+      orderId: updated.id,
+      orderReference: updated.orderReference,
+      service,
+      status: next,
+    });
+  }
+  return updated;
 }
 
 export async function getCustomerGoVerificationCode(customerId, sourceOrderId, service) {

@@ -338,12 +338,33 @@ export async function listShoppingProducts({ q = "", categoryId = null, branchId
   });
 }
 
+function assertSingleCollectionPoint(items, prices) {
+  const collectionPoints = new Map();
+  for (const item of items) {
+    if (item.type === "CUSTOM_REQUEST" || !item.productId) continue;
+    const bp = prices.get(item.productId);
+    const src = bp?.fulfillmentSource;
+    const cpId = src?.parentSource?.id || src?.parentSourceId || src?.id || bp?.fulfillmentSourceId || null;
+    if (!cpId) continue;
+    const cpName = src?.parentSource?.name || src?.name || "Store";
+    collectionPoints.set(cpId, cpName);
+  }
+  if (collectionPoints.size > 1) {
+    const names = [...collectionPoints.values()].slice(0, 3).join(" and ");
+    throw Object.assign(
+      new Error(`Items from different stores or markets (${names}) must be checked out separately.`),
+      { statusCode: 400, code: "MULTIPLE_STOREFRONTS" }
+    );
+  }
+}
+
 export async function quoteShoppingOrder({ tokenUserId, body }) {
   await ensureGoProductVariantsColumn();
   const customer = await customerIdentity(tokenUserId);
   const address = await ownedAddress(customer.id, body.addressId);
   const items = validateRequestedItems(body.items);
   const selected = await selectBranch(address, items, customer);
+  assertSingleCollectionPoint(items, selected.prices);
   const byId = new Map();
   for (const item of items) if (item.productId) byId.set(item.productId, item);
   const products = byId.size ? await prisma.shoppingProduct.findMany({ where: { id: { in: [...byId.keys()] }, isActive: true } }) : [];
@@ -427,6 +448,7 @@ export async function createShoppingOrder({ tokenUserId, body }) {
   const address = await ownedAddress(customer.id, body.addressId);
   const items = validateRequestedItems(body.items);
   const selected = await selectBranch(address, items, customer);
+  assertSingleCollectionPoint(items, selected.prices);
   const byId = new Map();
   for (const item of items) if (item.productId) byId.set(item.productId, item);
   const products = byId.size ? await prisma.shoppingProduct.findMany({ where: { id: { in: [...byId.keys()] }, isActive: true } }) : [];
