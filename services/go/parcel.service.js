@@ -1,5 +1,6 @@
 import axios from "axios";
 import crypto from "crypto";
+import { v2 as cloudinary } from "cloudinary";
 import prisma from "../../config/prisma.js";
 import { getPlatformConfig } from "../platformConfig.service.js";
 import { quoteGoDelivery, getGoPricingPolicy } from "./pricing.service.js";
@@ -30,6 +31,10 @@ async function validateRestrictions(body) {
   const policy = await getGoPricingPolicy("SEND");
   const description = String(body.parcelDescription || "").trim();
   if (description.length < 4 || description.length > 1000) throw Object.assign(new Error("Enter a clear parcel description."), { statusCode: 400 });
+  const rawImage = String(body.image || "").trim();
+  if (!rawImage || (!rawImage.startsWith("data:image/") && !/^https?:\/\//i.test(rawImage))) {
+    throw Object.assign(new Error("Please upload a photo of your parcel before continuing."), { statusCode: 400 });
+  }
   const weightGrams = Number(body.weightGrams);
   if (!Number.isInteger(weightGrams) || weightGrams < 1 || weightGrams > Number(policy.maximumWeightGrams || 30000)) throw Object.assign(new Error("Parcel weight exceeds the supported limit."), { statusCode: 400 });
   const haystack = description.toLowerCase();
@@ -75,6 +80,22 @@ export async function createParcelOrder({ tokenUserId, body }) {
   if (!phonePattern.test(senderPhone) || !phonePattern.test(recipientPhone)) throw Object.assign(new Error("Enter valid sender and recipient phone numbers."), { statusCode: 400 });
   const id = crypto.randomUUID();
   const orderReference = `SEND-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+  let storedImage = String(body.image || "").trim();
+  if (storedImage.startsWith("data:image/")) {
+    try {
+      const uploaded = await cloudinary.uploader.upload(storedImage, {
+        folder: "melachow/go/parcels",
+        resource_type: "image",
+        transformation: [{ width: 1200, height: 1200, crop: "limit", quality: "auto:good" }],
+      });
+      if (uploaded?.secure_url) storedImage = uploaded.secure_url;
+    } catch (uploadErr) {
+      console.warn("[GoSend] Cloudinary parcel photo upload skipped, keeping inline photo:", uploadErr?.message);
+      storedImage = storedImage.slice(0, 400000);
+    }
+  } else {
+    storedImage = storedImage.slice(0, 2000);
+  }
   return prisma.parcelOrder.create({
     data: {
       id,
@@ -91,7 +112,7 @@ export async function createParcelOrder({ tokenUserId, body }) {
       destinationAddress: quoted.parcel.destination,
       deliveryInstructions: String(body.deliveryInstructions || "").slice(0, 1000),
       parcelDescription: quoted.parcel.description,
-      image: String(body.image || "").slice(0, 2000) || null,
+      image: storedImage || null,
       parcelSize: quoted.parcel.parcelSize,
       weightGrams: quoted.parcel.weightGrams,
       dimensions: quoted.parcel.dimensions,
