@@ -1,5 +1,9 @@
 import prisma from "../../config/prisma.js";
 import { getPostgisDistanceBetweenPoints } from "../postgres/geography.js";
+import {
+  calculateDistanceDeliveryFee,
+  getGlobalDeliveryConfig,
+} from "../deliveryPricing.service.js";
 
 const requiredPolicyFields = ["baseFee", "includedDistanceMeters", "perKilometerFee", "minimumFee", "maximumFee", "serviceFee"];
 
@@ -21,8 +25,17 @@ export async function getGoPricingPolicy(service) {
   return policy;
 }
 
+/**
+ * Calculates Go Shop & Go Send delivery fees using the exact same
+ * distance pricing engine as Food Service (`calculateDistanceDeliveryFee`
+ * in services/deliveryPricing.service.js): 0.5 km step rounding,
+ * included-distance boundary rule, and min/max clamping.
+ */
 export async function quoteGoDelivery({ service, origin, destination }) {
-  const policy = await getGoPricingPolicy(service);
+  const [policy, foodDeliveryConfig] = await Promise.all([
+    getGoPricingPolicy(service),
+    getGlobalDeliveryConfig().catch(() => ({})),
+  ]);
   const distanceMeters = await getPostgisDistanceBetweenPoints(origin, destination);
   if (!Number.isInteger(distanceMeters) || distanceMeters < 0) {
     const error = new Error("A route distance could not be calculated. Please try again later.");
@@ -30,26 +43,40 @@ export async function quoteGoDelivery({ service, origin, destination }) {
     throw error;
   }
 
-  const included = Number(policy.includedDistanceMeters);
-  const additionalMeters = Math.max(0, distanceMeters - included);
-  const billableKilometers = Math.ceil(additionalMeters / 1000);
-  const base = policy.baseFee;
-  const distanceCharge = BigInt(billableKilometers) * policy.perKilometerFee;
-  let deliveryFee = base + distanceCharge;
-  if (deliveryFee < policy.minimumFee) deliveryFee = policy.minimumFee;
-  if (deliveryFee > policy.maximumFee) deliveryFee = policy.maximumFee;
+  const includedMeters = Number(policy.includedDistanceMeters || 0);
+  const includedDistanceKm = includedMeters / 1000;
+  const baseFeeNaira = Number(policy.baseFee || 0n) / 100;
+  const additionalFeePerKmNaira = Number(policy.perKilometerFee || 0n) / 100;
+  const minimumFeeNaira = Number(policy.minimumFee || 0n) / 100;
+  const maximumFeeNaira = Number(policy.maximumFee || 0n) / 100;
+
+  const calculated = calculateDistanceDeliveryFee(distanceMeters, {
+    baseFeeNaira,
+    includedDistanceKm,
+    additionalFeePerKmNaira,
+    minimumFeeNaira,
+    maximumFeeNaira,
+    roundingMode: foodDeliveryConfig?.roundingMode || "nearest",
+    roundingStepKm: Number(foodDeliveryConfig?.roundingStepKm) > 0 ? Number(foodDeliveryConfig.roundingStepKm) : 0.5,
+  });
+
+  const deliveryFee = BigInt(Math.max(0, Math.round(Number(calculated.deliveryFeeKobo || 0))));
+  const extraKm = Math.max(0, Number(calculated.billableDistanceKm || 0) - includedDistanceKm);
+  const distanceCharge = BigInt(Math.max(0, Math.round(extraKm * additionalFeePerKmNaira * 100)));
 
   return {
     service,
     distanceMeters,
+    distanceKm: calculated.distanceKm,
+    billableDistanceKm: calculated.billableDistanceKm,
     deliveryFeeKobo: deliveryFee,
     serviceFeeKobo: policy.serviceFee,
     totalKobo: deliveryFee + policy.serviceFee,
     policyVersion: policy.updatedAt.toISOString(),
     breakdown: {
-      baseFeeKobo: String(base),
-      includedDistanceMeters: included,
-      billableKilometers,
+      baseFeeKobo: String(policy.baseFee),
+      includedDistanceMeters: includedMeters,
+      billableKilometers: calculated.billableDistanceKm,
       perKilometerFeeKobo: String(policy.perKilometerFee),
       distanceChargeKobo: String(distanceCharge),
       deliveryFeeKobo: String(deliveryFee),
