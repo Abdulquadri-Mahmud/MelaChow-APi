@@ -12,7 +12,12 @@ import { toGoJson, resolveGoCallbackUrl } from "../../services/go/shopping.servi
 import { getCustomerGoVerificationCode, getCustomerSendPickupCode } from "../../services/go/verification.service.js";
 import { cancelCustomerGoOrder } from "../../services/go/cancellation.service.js";
 
-const respondError = (res, error) => res.status(error.statusCode || 500).json({ success: false, message: error.message || "MelaChow Go Send request failed." });
+const respondError = (res, error) => res.status(error.statusCode || 500).json({
+  success: false,
+  message: error.message || "MelaChow Go Send request failed.",
+  ...(error.reasonCode ? { reasonCode: error.reasonCode } : {}),
+  ...(error.operatingStatus ? { operatingStatus: error.operatingStatus } : {}),
+});
 
 export const getPolicy = async (_req, res) => {
   try { return res.json({ success: true, policy: await getSendPolicy() }); }

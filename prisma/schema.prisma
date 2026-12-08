@@ -2680,6 +2680,12 @@ model GoPricingPolicy {
   prohibitedItems           Json          @default("[]") @map("prohibited_items")
   restrictedItems           Json          @default("[]") @map("restricted_items")
   restrictionsPolicyVersion String        @default("1") @map("restrictions_policy_version")
+  enforceOperatingHours     Boolean       @default(true) @map("enforce_operating_hours")
+  openTime                  String        @default("08:00") @map("open_time")
+  closeTime                 String        @default("19:00") @map("close_time")
+  scheduleType              String        @default("daily") @map("schedule_type")
+  openDays                  Json          @default("[0,1,2,3,4,5,6]") @map("open_days")
+  isManuallyClosed          Boolean       @default(false) @map("is_manually_closed")
   updatedBy                 String?       @map("updated_by") @db.Uuid
   createdAt                 DateTime      @default(now()) @map("created_at")
   updatedAt                 DateTime      @updatedAt @map("updated_at")

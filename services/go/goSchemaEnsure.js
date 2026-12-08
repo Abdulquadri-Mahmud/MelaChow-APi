@@ -2,6 +2,31 @@ import prisma from "../../config/prisma.js";
 
 let variantsColumnReadyPromise = null;
 let fulfillmentSchemaReadyPromise = null;
+let pricingSchemaReadyPromise = null;
+
+/**
+ * Ensures go_pricing_policies operating hours columns exist in PostgreSQL
+ * even before running `prisma migrate deploy`.
+ */
+export function ensureGoPricingSchema() {
+  if (!pricingSchemaReadyPromise) {
+    pricingSchemaReadyPromise = (async () => {
+      await prisma.$executeRawUnsafe(`
+        ALTER TABLE "go_pricing_policies"
+        ADD COLUMN IF NOT EXISTS "enforce_operating_hours" BOOLEAN NOT NULL DEFAULT true,
+        ADD COLUMN IF NOT EXISTS "open_time" TEXT NOT NULL DEFAULT '08:00',
+        ADD COLUMN IF NOT EXISTS "close_time" TEXT NOT NULL DEFAULT '19:00',
+        ADD COLUMN IF NOT EXISTS "schedule_type" TEXT NOT NULL DEFAULT 'daily',
+        ADD COLUMN IF NOT EXISTS "open_days" JSONB NOT NULL DEFAULT '[0,1,2,3,4,5,6]'::jsonb,
+        ADD COLUMN IF NOT EXISTS "is_manually_closed" BOOLEAN NOT NULL DEFAULT false;
+      `);
+    })().catch((err) => {
+      pricingSchemaReadyPromise = null;
+      console.warn("[GoSchema] Could not auto-ensure go_pricing_policies columns:", err?.message);
+    });
+  }
+  return pricingSchemaReadyPromise;
+}
 
 /**
  * Ensures shopping_products.variants exists in PostgreSQL even if the server
@@ -32,6 +57,7 @@ export function ensureGoFulfillmentSchema() {
   if (!fulfillmentSchemaReadyPromise) {
     fulfillmentSchemaReadyPromise = (async () => {
       await ensureGoProductVariantsColumn();
+      await ensureGoPricingSchema();
       await prisma.$executeRawUnsafe(`
         CREATE TABLE IF NOT EXISTS "go_fulfillment_sources" (
           "id" UUID NOT NULL DEFAULT gen_random_uuid(),

@@ -4,10 +4,73 @@ import {
   calculateDistanceDeliveryFee,
   getGlobalDeliveryConfig,
 } from "../deliveryPricing.service.js";
+import { evaluateStoreOpenStatus } from "./fulfillmentSource.service.js";
+import { ensureGoPricingSchema } from "./goSchemaEnsure.js";
 
 const requiredPolicyFields = ["baseFee", "includedDistanceMeters", "perKilometerFee", "minimumFee", "maximumFee", "serviceFee"];
+const HHMM_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+export function evaluateGoSendOpenStatus(policy) {
+  const openTime = HHMM_REGEX.test(String(policy?.openTime || "")) ? String(policy.openTime) : "08:00";
+  const closeTime = HHMM_REGEX.test(String(policy?.closeTime || "")) ? String(policy.closeTime) : "19:00";
+  const scheduleType = policy?.scheduleType === "weekly" ? "weekly" : "daily";
+  const openDays = Array.isArray(policy?.openDays)
+    ? policy.openDays.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+    : [0, 1, 2, 3, 4, 5, 6];
+  const normalizedDays = openDays.length > 0 ? openDays : [0, 1, 2, 3, 4, 5, 6];
+  const enforceOperatingHours = policy?.enforceOperatingHours !== false;
+  const isManuallyClosed = Boolean(policy?.isManuallyClosed);
+  const isEnabled = Boolean(policy?.isEnabled);
+
+  if (!isEnabled) {
+    return {
+      isOpen: false,
+      isEnabled: false,
+      statusLabel: "Unavailable",
+      nextOpenText: "MelaChow Go Send is temporarily unavailable right now.",
+      openTime,
+      closeTime,
+      scheduleType,
+      openDays: normalizedDays,
+      enforceOperatingHours,
+      isManuallyClosed,
+    };
+  }
+
+  if (!enforceOperatingHours && !isManuallyClosed) {
+    return {
+      isOpen: true,
+      isEnabled: true,
+      statusLabel: "Open 24/7",
+      nextOpenText: "Available anytime",
+      openTime,
+      closeTime,
+      scheduleType,
+      openDays: normalizedDays,
+      enforceOperatingHours: false,
+      isManuallyClosed: false,
+    };
+  }
+
+  const evaluated = evaluateStoreOpenStatus({
+    openTime,
+    closeTime,
+    scheduleType,
+    openDays: normalizedDays,
+    isManuallyClosed,
+  });
+
+  return {
+    ...evaluated,
+    isEnabled: true,
+    openDays: normalizedDays,
+    enforceOperatingHours,
+    isManuallyClosed,
+  };
+}
 
 export async function getGoPricingPolicy(service) {
+  await ensureGoPricingSchema();
   const policy = await prisma.goPricingPolicy.findUnique({ where: { service } });
   if (!policy?.isEnabled || requiredPolicyFields.some((key) => policy[key] === null || policy[key] === undefined)) {
     const error = new Error(

@@ -3,7 +3,8 @@ import crypto from "crypto";
 import { v2 as cloudinary } from "cloudinary";
 import prisma from "../../config/prisma.js";
 import { getPlatformConfig } from "../platformConfig.service.js";
-import { quoteGoDelivery, getGoPricingPolicy } from "./pricing.service.js";
+import { quoteGoDelivery, getGoPricingPolicy, evaluateGoSendOpenStatus } from "./pricing.service.js";
+import { ensureGoPricingSchema } from "./goSchemaEnsure.js";
 import { toGoJson, resolveGoCallbackUrl } from "./shopping.service.js";
 import { queueGoSamkaDelivery } from "./samkaGoDelivery.service.js";
 import { idOrLegacyWhere } from "./identity.util.js";
@@ -28,8 +29,24 @@ const customerIdentity = async (tokenUserId) => {
   return user;
 };
 
+function assertSendServiceOpen(policy) {
+  const status = evaluateGoSendOpenStatus(policy);
+  if (!status.isOpen) {
+    const detail = status.nextOpenText ? ` ${status.nextOpenText}.` : "";
+    const error = new Error(
+      `MelaChow Go Send is currently closed.${detail}`
+    );
+    error.statusCode = 409;
+    error.reasonCode = "send_outside_operating_hours";
+    error.operatingStatus = status;
+    throw error;
+  }
+  return status;
+}
+
 async function validateRestrictions(body) {
   const policy = await getGoPricingPolicy("SEND");
+  assertSendServiceOpen(policy);
   const description = String(body.parcelDescription || "").trim();
   if (description.length < 4 || description.length > 1000) throw Object.assign(new Error("Enter a clear parcel description."), { statusCode: 400 });
   const rawImage = String(body.image || "").trim();
@@ -57,8 +74,18 @@ async function validateRestrictions(body) {
 }
 
 export async function getSendPolicy() {
+  await ensureGoPricingSchema();
   const policy = await prisma.goPricingPolicy.findUnique({ where: { service: "SEND" } });
-  return { policyVersion: policy?.restrictionsPolicyVersion || "1", maximumWeightGrams: policy?.maximumWeightGrams || null, maximumDimensions: policy?.maximumDimensions || {}, prohibitedItems: policy?.prohibitedItems || [], restrictedItems: policy?.restrictedItems || [], pricingEnabled: Boolean(policy?.isEnabled) };
+  const operatingStatus = evaluateGoSendOpenStatus(policy);
+  return {
+    policyVersion: policy?.restrictionsPolicyVersion || "1",
+    maximumWeightGrams: policy?.maximumWeightGrams || null,
+    maximumDimensions: policy?.maximumDimensions || {},
+    prohibitedItems: policy?.prohibitedItems || [],
+    restrictedItems: policy?.restrictedItems || [],
+    pricingEnabled: Boolean(policy?.isEnabled),
+    operatingStatus,
+  };
 }
 
 export async function quoteParcel({ body }) {
@@ -140,6 +167,8 @@ export async function createParcelOrder({ tokenUserId, body }) {
 
 export async function initializeParcelPayment({ tokenUserId, orderId, paymentMethod = "paystack", callbackUrl = null }) {
   const customer = await customerIdentity(tokenUserId);
+  const policy = await getGoPricingPolicy("SEND");
+  assertSendServiceOpen(policy);
   const order = await prisma.parcelOrder.findFirst({ where: { id: String(orderId), customerId: customer.id } });
   if (!order) throw Object.assign(new Error("Send order not found."), { statusCode: 404 });
   if (order.paymentStatus === "paid") return { paid: true, order: toGoJson(order) };

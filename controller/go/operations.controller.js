@@ -28,6 +28,7 @@ import {
 } from "../../services/go/operations.service.js";
 import { syncShoppingBranchPoint } from "../../services/postgres/geography.js";
 import { listGoDeliveryIssues, resolveGoDeliveryIssue } from "../../services/go/deliveryIssue.service.js";
+import { ensureGoPricingSchema } from "../../services/go/goSchemaEnsure.js";
 import { ensureGoFulfillmentSchema, ensureGoProductVariantsColumn } from "../../services/go/goSchemaEnsure.js";
 import { listGoDemandAlerts } from "../../services/go/demandTracking.service.js";
 import { adminReconcileShoppingPayment } from "../../services/go/shopping.service.js";
@@ -518,12 +519,16 @@ export const saveAgent = async (req, res) => {
 };
 
 export const getPricingPolicies = async (_req, res) => {
-  try { return res.json({ success: true, policies: operationsJson(await prisma.goPricingPolicy.findMany({ orderBy: { service: "asc" } })) }); }
+  try {
+    await ensureGoPricingSchema();
+    return res.json({ success: true, policies: operationsJson(await prisma.goPricingPolicy.findMany({ orderBy: { service: "asc" } })) });
+  }
   catch (error) { return fail(res, error); }
 };
 
 export const savePricingPolicy = async (req, res) => {
   try {
+    await ensureGoPricingSchema();
     const service = String(req.params.service || "").toUpperCase();
     if (!new Set(["SHOP", "SEND"]).has(service)) return res.status(400).json({ success: false, message: "Pricing service must be SHOP or SEND." });
     const body = req.body || {};
@@ -540,6 +545,34 @@ export const savePricingPolicy = async (req, res) => {
     }
 
     const actorUuid = safeUuid(req.postgresAdminId || req.admin?.id);
+    let scheduleData = {};
+    if (service === "SEND") {
+      const hhmm = /^([01]\d|2[0-3]):([0-5]\d)$/;
+      const enforceOperatingHours = body.enforceOperatingHours !== false;
+      const openTime = String(body.openTime || "08:00").trim();
+      const closeTime = String(body.closeTime || "19:00").trim();
+      if (!hhmm.test(openTime) || !hhmm.test(closeTime)) {
+        return res.status(400).json({ success: false, message: "Open and close times must use valid HH:mm format (e.g. 08:00 and 19:00)." });
+      }
+      if (enforceOperatingHours && openTime === closeTime) {
+        return res.status(400).json({ success: false, message: "Open time and close time cannot be the same when schedule hours are enabled." });
+      }
+      const scheduleType = body.scheduleType === "weekly" ? "weekly" : "daily";
+      const rawDays = Array.isArray(body.openDays) ? body.openDays : [0, 1, 2, 3, 4, 5, 6];
+      const openDays = [...new Set(rawDays.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort((a, b) => a - b);
+      if (scheduleType === "weekly" && openDays.length === 0) {
+        return res.status(400).json({ success: false, message: "Select at least one open day for weekly parcel delivery hours." });
+      }
+      scheduleData = {
+        enforceOperatingHours,
+        openTime,
+        closeTime,
+        scheduleType,
+        openDays: openDays.length > 0 ? openDays : [0, 1, 2, 3, 4, 5, 6],
+        isManuallyClosed: body.isManuallyClosed === true,
+      };
+    }
+
     const baseData = {
       isEnabled: body.isEnabled === true,
       baseFee: optional("baseFeeKobo"),
@@ -553,6 +586,7 @@ export const savePricingPolicy = async (req, res) => {
       prohibitedItems: Array.isArray(body.prohibitedItems) ? body.prohibitedItems.slice(0, 100).map(String) : [],
       restrictedItems: Array.isArray(body.restrictedItems) ? body.restrictedItems.slice(0, 100).map(String) : [],
       restrictionsPolicyVersion: String(body.restrictionsPolicyVersion || "1").slice(0, 40),
+      ...scheduleData,
       updatedBy: actorUuid,
     };
 
