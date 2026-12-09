@@ -5,8 +5,10 @@ import { deliveryContentsFrom } from "./deliveryContents.js";
 import { sendOrderNotification, sendVendorNotification } from "../notification.service.js";
 import { registerSamkaCallHooks, terminateActiveCallsForOrder } from "../call/callSession.service.js";
 import { getPlatformConfig } from "../platformConfig.service.js";
-import { calculateDeliveryRevenueSplitKobo } from "../postgres/riderPayout.js";
+import { calculateSamkaNetFeeSplit } from "./samkaFeeSplit.js";
 import { ensureGoLogisticsFinancialSchema } from "../go/goSchemaEnsure.js";
+import { normalizeGoSamkaSettlement } from "../go/samkaSettlement.js";
+export { calculateSamkaNetFeeSplit } from "./samkaFeeSplit.js";
 
 const SOURCE_MELACHOW = "MelaChow";
 const TERMINAL_STATUSES = new Set([8, 9, 10]);
@@ -117,26 +119,6 @@ const resolveGrossDeliveryFeeKobo = (vendorOrder, order) => {
     : promoOriginalFeeNaira > 0
       ? Math.round(promoOriginalFeeNaira * 100)
       : snapshotBaseFeeKobo;
-};
-
-/**
- * Computes MelaChow's retained delivery commission and the net rider fee sent to
- * SamkaTech Logistics. Always evaluates against the base/independent commission tier
- * ("own") because SamkaTech Logistics manages any separate fleet deduction itself.
- */
-export const calculateSamkaNetFeeSplit = (grossFeeKobo, platformConfig = {}) => {
-  const safeFeeKobo = Math.max(0, Math.round(Number(grossFeeKobo) || 0));
-  const split = calculateDeliveryRevenueSplitKobo(safeFeeKobo, platformConfig || {}, "own");
-  const melachowCommissionKobo = Math.max(0, Math.min(safeFeeKobo, Number(split.platformDeliveryTotalKobo || 0)));
-  const riderFeeKobo = Math.max(0, safeFeeKobo - melachowCommissionKobo);
-  return {
-    grossFeeKobo: safeFeeKobo,
-    melachowCommissionKobo,
-    riderFeeKobo,
-    riderFeeNaira: Number((riderFeeKobo / 100).toFixed(2)),
-    melachowCommissionNaira: Number((melachowCommissionKobo / 100).toFixed(2)),
-    commissionPct: split.riderCommissionPct,
-  };
 };
 
 const loadSafePlatformConfig = async () => {
@@ -908,16 +890,7 @@ export async function processSamkaCallback({ eventType, externalDeliveryId, sour
     const issue = status === 9 || status === 10;
     const issueMessage = String(data.reason || data.failureReason || (status === 9 ? "Samka cancelled this delivery" : "Samka failed this delivery")).slice(0, 1000);
     const reopenIssue = issue && Number(goDelivery.externalStatus) !== status && ["refunded", "closed"].includes(goDelivery.resolutionStatus);
-    const settlement = {};
-    if (eventType === "delivery.completed" && data.finalFee != null) {
-      const dispatchCostKobo = moneyToKobo(data.finalFee);
-      if (dispatchCostKobo == null) throw new Error("Samka completion callback contains an invalid finalFee.");
-      settlement.dispatchCostKobo = dispatchCostKobo;
-      settlement.riderEarningKobo = moneyToKobo(data.riderEarning);
-      settlement.riderCommissionKobo = moneyToKobo(data.riderCommission);
-      settlement.fleetCommissionKobo = moneyToKobo(data.fleetCommissionAmount);
-      settlement.costConfirmedAt = new Date();
-    }
+    const settlement = eventType === "delivery.completed" ? normalizeGoSamkaSettlement(data) : {};
     const updatedOrder = await applyGoLogisticsStatus({ sourceOrderId: goDelivery.sourceOrderId, externalDeliveryId: goDelivery.externalDeliveryId, status, previousExternalStatus: Number(goDelivery.externalStatus || 0) });
     const updatedGoDelivery = await prisma.goLogisticsDelivery.update({ where: { id: goDelivery.id }, data: { externalStatus: status, ...(assignedRiderId ? { assignedRiderId: String(assignedRiderId) } : {}), dispatchStatus: [8, 9, 10].includes(status) ? "terminal" : "dispatched", lastSyncedAt: new Date(), responsePayload: payload, lastError: issue ? issueMessage : null, ...settlement, ...(reopenIssue ? { resolutionStatus: "open", resolutionNotes: null, resolvedAt: null, resolvedBy: null } : {}) } });
     return { goDelivery: updatedGoDelivery, goOrder: updatedOrder, status, statusChanged: Boolean(updatedOrder) };

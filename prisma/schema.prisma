@@ -2607,6 +2607,7 @@ model GoLogisticsDelivery {
   externalStatus       Int?      @map("external_status")
   dispatchStatus       String    @default("pending") @map("dispatch_status")
   dispatchCostKobo     BigInt?   @map("dispatch_cost_kobo")
+  melachowCommissionKobo BigInt?  @map("melachow_commission_kobo")
   riderEarningKobo     BigInt?   @map("rider_earning_kobo")
   riderCommissionKobo  BigInt?   @map("rider_commission_kobo")
   fleetCommissionKobo  BigInt?   @map("fleet_commission_kobo")

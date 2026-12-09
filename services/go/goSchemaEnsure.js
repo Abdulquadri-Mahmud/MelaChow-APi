@@ -35,10 +35,18 @@ export function ensureGoLogisticsFinancialSchema() {
       await prisma.$executeRawUnsafe(`
         ALTER TABLE "go_logistics_deliveries"
         ADD COLUMN IF NOT EXISTS "dispatch_cost_kobo" BIGINT,
+        ADD COLUMN IF NOT EXISTS "melachow_commission_kobo" BIGINT,
         ADD COLUMN IF NOT EXISTS "rider_earning_kobo" BIGINT,
         ADD COLUMN IF NOT EXISTS "rider_commission_kobo" BIGINT,
         ADD COLUMN IF NOT EXISTS "fleet_commission_kobo" BIGINT,
         ADD COLUMN IF NOT EXISTS "cost_confirmed_at" TIMESTAMP(3);
+      `);
+      await prisma.$executeRawUnsafe(`
+        UPDATE "go_logistics_deliveries"
+        SET "melachow_commission_kobo" = 0
+        WHERE "melachow_commission_kobo" IS NULL
+          AND "external_delivery_id" IS NOT NULL
+          AND "request_payload" IS NOT NULL;
       `);
     })().catch((err) => {
       logisticsFinancialSchemaReadyPromise = null;

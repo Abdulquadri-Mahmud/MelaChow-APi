@@ -400,7 +400,7 @@ describe("SamkaTech Logistics Net-Fee, Business Sync & Fleet Admin Integration",
       expect(result.goDelivery.dispatchCostKobo).toBe(575n);
     });
 
-    it("does not invent a dispatch cost when the completion callback omits finalFee", async () => {
+    it("retains reported rider earnings without falsely confirming a missing provider fee", async () => {
       const goDelivery = {
         id: "go-logistics-2",
         sourceOrderId: "go-order-2",
@@ -415,13 +415,45 @@ describe("SamkaTech Logistics Net-Fee, Business Sync & Fleet Admin Integration",
         eventType: "delivery.completed",
         externalDeliveryId: EXT_DELIVERY_UUID,
         sourceOrderId: "go-order-2",
-        data: { status: "Delivered" },
+        data: { status: "Delivered", riderEarning: 5.75 },
         payload: { eventType: "delivery.completed" },
       });
 
       const updateData = db.goLogisticsDelivery.update.mock.calls[0][0].data;
       expect(updateData).not.toHaveProperty("dispatchCostKobo");
       expect(updateData).not.toHaveProperty("costConfirmedAt");
+      expect(updateData.riderEarningKobo).toBe(575n);
+    });
+
+    it("reconciles a missing finalFee from the complete Samka settlement breakdown", async () => {
+      const goDelivery = {
+        id: "go-logistics-3",
+        sourceOrderId: "go-order-3",
+        externalDeliveryId: EXT_DELIVERY_UUID,
+        externalStatus: 7,
+        resolutionStatus: "open",
+      };
+      db.goLogisticsDelivery.findFirst.mockResolvedValue(goDelivery);
+      db.goLogisticsDelivery.update.mockImplementation(async ({ data }) => ({ ...goDelivery, ...data }));
+
+      await processSamkaCallback({
+        eventType: "delivery.completed",
+        externalDeliveryId: EXT_DELIVERY_UUID,
+        sourceOrderId: "go-order-3",
+        data: {
+          status: "Delivered",
+          riderEarning: 5.2,
+          riderCommission: 0,
+          fleetCommissionAmount: 0.55,
+        },
+        payload: { eventType: "delivery.completed" },
+      });
+
+      const updateData = db.goLogisticsDelivery.update.mock.calls[0][0].data;
+      expect(updateData.dispatchCostKobo).toBe(575n);
+      expect(updateData.riderEarningKobo).toBe(520n);
+      expect(updateData.fleetCommissionKobo).toBe(55n);
+      expect(updateData.costConfirmedAt).toEqual(expect.any(Date));
     });
   });
 });
