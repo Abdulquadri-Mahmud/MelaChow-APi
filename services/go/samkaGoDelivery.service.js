@@ -1,5 +1,8 @@
 import prisma from "../../config/prisma.js";
 import { applyGoLogisticsStatus } from "./verification.service.js";
+import { getPlatformConfig } from "../platformConfig.service.js";
+import { calculateSamkaNetFeeSplit } from "../logistics/samkaFeeSplit.js";
+import { ensureGoLogisticsFinancialSchema } from "./goSchemaEnsure.js";
 
 const SOURCE = "MelaChow";
 const retryAt = (attempt) => new Date(Date.now() + Math.min(60, 2 ** Math.min(attempt, 6)) * 60_000);
@@ -93,6 +96,7 @@ export async function queueGoSamkaDelivery(service, orderId) {
 export async function dispatchGoSamkaDelivery(id) {
   const delivery = await prisma.goLogisticsDelivery.findUnique({ where: { id } });
   if (!delivery || delivery.externalDeliveryId || delivery.dispatchStatus === "terminal") return delivery;
+  await ensureGoLogisticsFinancialSchema();
   const now = new Date();
   const staleBefore = new Date(now.getTime() - 2 * 60_000);
   const claim = await prisma.goLogisticsDelivery.updateMany({ where: { id, externalDeliveryId: null, OR: [{ dispatchStatus: { in: ["pending", "retry"] }, nextAttemptAt: { lte: now } }, { dispatchStatus: "dispatching", lastAttemptAt: { lt: staleBefore } }] }, data: { dispatchStatus: "dispatching", attempts: { increment: 1 }, lastAttemptAt: now, lastError: null } });
@@ -100,9 +104,14 @@ export async function dispatchGoSamkaDelivery(id) {
   const attempt = await prisma.goLogisticsDelivery.findUnique({ where: { id } });
   try {
     const context = await loadDispatchContext(attempt);
+    const grossDeliveryFeeKobo = Math.max(0, Math.round(Number(context.order.deliveryFee) || 0));
+    const platformConfig = await getPlatformConfig();
+    const feeSplit = calculateSamkaNetFeeSplit(grossDeliveryFeeKobo, platformConfig);
     const basePayload = { source: SOURCE, sourceOrderId: attempt.sourceOrderId, sourceOrderReference: attempt.sourceOrderReference, pickup: context.pickup, dropoff: context.dropoff, requiredVehicleType: String(process.env.SAMKA_REQUIRED_VEHICLE_TYPE || "Motorcycle"), estimatedDistance: distanceKm(context.pickup, context.dropoff), commercialPolicyVersion: Number(process.env.SAMKA_COMMERCIAL_POLICY_VERSION || 1), currency: "NGN", pickupContactPhone: context.pickupPhone, dropoffContactPhone: context.dropoffPhone, pickupBusinessName: context.pickupBusinessName || "MelaChow Go", items: context.items };
     const netFee = String(process.env.SAMKA_NET_FEE_ENABLED ?? "true").toLowerCase() !== "false";
-    const payload = netFee ? { ...basePayload, riderFee: Number((Number(context.order.deliveryFee) / 100).toFixed(2)) } : { ...basePayload, estimatedFee: Number((Number(context.order.deliveryFee) / 100).toFixed(2)), riderCommission: 0 };
+    const payload = netFee
+      ? { ...basePayload, riderFee: feeSplit.riderFeeNaira }
+      : { ...basePayload, estimatedFee: feeSplit.riderFeeNaira, riderCommission: 0 };
     const result = await request(netFee ? "/api/source-deliveries/net-fee" : "/api/source-deliveries", { method: "POST", body: JSON.stringify(payload) });
     const data = result?.data && typeof result.data === "object" ? result.data : result;
     const externalDeliveryId = String(typeof data === "string" ? data : data?.id || data?.deliveryId || "");
@@ -110,7 +119,7 @@ export async function dispatchGoSamkaDelivery(id) {
     const remote = await request(`/api/source-deliveries/${externalDeliveryId}?source=${SOURCE}`);
     if (String(remote?.sourceOrderId || "") !== attempt.sourceOrderId || String(remote?.sourceOrderReference ?? remote?.orderNumber ?? "") !== attempt.sourceOrderReference) throw new Error("Samka delivery identity does not match this Go order.");
     return await prisma.$transaction(async (tx) => {
-      const updated = await tx.goLogisticsDelivery.update({ where: { id }, data: { externalDeliveryId, dispatchStatus: "dispatched", externalStatus: 1, lastSyncedAt: new Date(), nextAttemptAt: new Date(), requestPayload: payload, responsePayload: result, lastError: null } });
+      const updated = await tx.goLogisticsDelivery.update({ where: { id }, data: { externalDeliveryId, dispatchStatus: "dispatched", externalStatus: 1, lastSyncedAt: new Date(), nextAttemptAt: new Date(), requestPayload: payload, responsePayload: result, melachowCommissionKobo: BigInt(feeSplit.melachowCommissionKobo), lastError: null } });
       if (attempt.shoppingOrderId) await tx.shoppingOrder.update({ where: { id: attempt.shoppingOrderId }, data: { logisticsDeliveryId: externalDeliveryId } });
       if (attempt.parcelOrderId) await tx.parcelOrder.update({ where: { id: attempt.parcelOrderId }, data: { logisticsDeliveryId: externalDeliveryId } });
       return updated;
