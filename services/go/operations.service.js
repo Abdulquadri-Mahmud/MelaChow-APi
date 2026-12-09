@@ -582,6 +582,7 @@ export async function listOperationsOrders(filters = {}) {
 }
 
 export async function listOperationsParcels(filters = {}) {
+  await ensureGoFulfillmentSchema();
   const status = filters.status && allParcelOrderStatuses.has(filters.status) ? filters.status : undefined;
   const where = status ? { status } : {};
   return prisma.parcelOrder.findMany({
