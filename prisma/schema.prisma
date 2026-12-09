@@ -1148,6 +1148,11 @@ model LogisticsDelivery {
   externalDeliveryId   String?   @unique @map("external_delivery_id") @db.Uuid
   externalStatus       Int?      @map("external_status")
   dispatchStatus       String    @default("pending") @map("dispatch_status")
+  dispatchCostKobo     BigInt?   @map("dispatch_cost_kobo")
+  riderEarningKobo     BigInt?   @map("rider_earning_kobo")
+  riderCommissionKobo  BigInt?   @map("rider_commission_kobo")
+  fleetCommissionKobo  BigInt?   @map("fleet_commission_kobo")
+  costConfirmedAt      DateTime? @map("cost_confirmed_at")
   attempts             Int       @default(0)
   nextAttemptAt        DateTime  @default(now()) @map("next_attempt_at")
   lastAttemptAt        DateTime? @map("last_attempt_at")

@@ -629,6 +629,7 @@ export async function getGoFinanceSummary({ branchId = null, days = 90 } = {}) {
         branch: { select: { id: true, name: true } },
         pickupSource: { select: { id: true, name: true, sourceType: true } },
         customer: { select: { id: true, fullName: true, firstname: true, lastname: true, phone: true } },
+        logistics: { select: { externalDeliveryId: true, dispatchStatus: true, dispatchCostKobo: true, riderEarningKobo: true, riderCommissionKobo: true, fleetCommissionKobo: true, costConfirmedAt: true } },
       },
       orderBy: { createdAt: "desc" },
       take: 250,
@@ -637,6 +638,7 @@ export async function getGoFinanceSummary({ branchId = null, days = 90 } = {}) {
       where: { createdAt: { gte: since } },
       include: {
         customer: { select: { id: true, fullName: true, firstname: true, lastname: true, phone: true } },
+        logistics: { select: { externalDeliveryId: true, dispatchStatus: true, dispatchCostKobo: true, riderEarningKobo: true, riderCommissionKobo: true, fleetCommissionKobo: true, costConfirmedAt: true } },
       },
       orderBy: { createdAt: "desc" },
       take: 250,
@@ -662,6 +664,9 @@ export async function getGoFinanceSummary({ branchId = null, days = 90 } = {}) {
   let paidShopOrderCount = 0;
   let paidSendOrderCount = 0;
   let activeEscrowOrderCount = 0;
+  let verifiedGoContributionKobo = 0n;
+  let verifiedGoContributionOrderCount = 0;
+  let completedOrdersAwaitingDispatchCost = 0;
 
   const revenueOrders = [];
   const refundRows = [];
@@ -675,11 +680,23 @@ export async function getGoFinanceSummary({ branchId = null, days = 90 } = {}) {
     const refunded = o.amountRefunded || 0n;
     const collected = o.totalPaid || 0n;
     const platformRev = o.status === "cancelled" || o.paymentStatus === "refunded" ? 0n : serviceFee + deliveryFee;
+    const dispatchCostKobo = o.logistics?.dispatchCostKobo ?? null;
+    const dispatchCostConfirmed = dispatchCostKobo !== null;
+    const completed = ["delivered", "completed"].includes(o.status);
+    const netContributionKobo = isPaid && o.paymentStatus !== "refunded" && completed && dispatchCostConfirmed && o.status !== "cancelled"
+      ? serviceFee + deliveryFee - dispatchCostKobo
+      : null;
 
     if (isPaid && o.paymentStatus !== "refunded" && o.status !== "cancelled") {
       paidShopOrderCount += 1;
       shopGrossRevenueKobo += platformRev;
       totalCollectedKobo += collected;
+    }
+    if (netContributionKobo !== null) {
+      verifiedGoContributionKobo += netContributionKobo;
+      verifiedGoContributionOrderCount += 1;
+    } else if (isPaid && completed && !dispatchCostConfirmed) {
+      completedOrdersAwaitingDispatchCost += 1;
     }
     if (o.paymentStatus === "paid" && escrowStatuses.has(o.status)) {
       customerEscrowHeldKobo += budget;
@@ -717,11 +734,23 @@ export async function getGoFinanceSummary({ branchId = null, days = 90 } = {}) {
         branchName: o.branch?.name || "—",
         sourceName: o.pickupSource?.name || "Branch / Agent",
         totalCollectedKobo: collected,
+        netCustomerPaidKobo: collected > refunded ? collected - refunded : 0n,
         shoppingBudgetKobo: budget,
         actualSpentKobo: actualSpent,
+        unusedBudgetKobo: completed ? (budget > actualSpent ? budget - actualSpent : 0n) : null,
         serviceFeeKobo: serviceFee,
         deliveryFeeKobo: deliveryFee,
-        platformRevenueKobo: platformRev,
+        grossFeesKobo: serviceFee + deliveryFee,
+        dispatchCostKobo,
+        dispatchCostStatus: dispatchCostConfirmed ? "confirmed" : completed ? "unreported" : "pending",
+        riderEarningKobo: o.logistics?.riderEarningKobo ?? null,
+        riderCommissionKobo: o.logistics?.riderCommissionKobo ?? null,
+        fleetCommissionKobo: o.logistics?.fleetCommissionKobo ?? null,
+        costConfirmedAt: o.logistics?.costConfirmedAt ?? null,
+        externalDeliveryId: o.logistics?.externalDeliveryId ?? null,
+        deliveryMarginKobo: dispatchCostConfirmed ? deliveryFee - dispatchCostKobo : null,
+        platformRevenueKobo: netContributionKobo,
+        netContributionKobo,
         refundedKobo: refunded,
         createdAt: o.createdAt,
       });
@@ -735,11 +764,23 @@ export async function getGoFinanceSummary({ branchId = null, days = 90 } = {}) {
     const collected = isPaid ? (p.quotedTotal || serviceFee + deliveryFee) : 0n;
     const refunded = p.amountRefunded || 0n;
     const platformRev = p.status === "cancelled" || p.paymentStatus === "refunded" ? 0n : serviceFee + deliveryFee;
+    const dispatchCostKobo = p.logistics?.dispatchCostKobo ?? null;
+    const dispatchCostConfirmed = dispatchCostKobo !== null;
+    const completed = ["delivered", "completed"].includes(p.status);
+    const netContributionKobo = isPaid && p.paymentStatus !== "refunded" && completed && dispatchCostConfirmed && p.status !== "cancelled"
+      ? serviceFee + deliveryFee - dispatchCostKobo
+      : null;
 
     if (isPaid && p.paymentStatus !== "refunded" && p.status !== "cancelled") {
       paidSendOrderCount += 1;
       sendGrossRevenueKobo += platformRev;
       totalCollectedKobo += collected;
+    }
+    if (netContributionKobo !== null) {
+      verifiedGoContributionKobo += netContributionKobo;
+      verifiedGoContributionOrderCount += 1;
+    } else if (isPaid && completed && !dispatchCostConfirmed) {
+      completedOrdersAwaitingDispatchCost += 1;
     }
     if (refunded > 0n) {
       totalRefundedKobo += refunded;
@@ -767,11 +808,23 @@ export async function getGoFinanceSummary({ branchId = null, days = 90 } = {}) {
         branchName: "Go Send",
         sourceName: p.senderName || "Direct Pickup",
         totalCollectedKobo: collected,
+        netCustomerPaidKobo: collected > refunded ? collected - refunded : 0n,
         shoppingBudgetKobo: 0n,
         actualSpentKobo: 0n,
+        unusedBudgetKobo: 0n,
         serviceFeeKobo: serviceFee,
         deliveryFeeKobo: deliveryFee,
-        platformRevenueKobo: platformRev,
+        grossFeesKobo: serviceFee + deliveryFee,
+        dispatchCostKobo,
+        dispatchCostStatus: dispatchCostConfirmed ? "confirmed" : completed ? "unreported" : "pending",
+        riderEarningKobo: p.logistics?.riderEarningKobo ?? null,
+        riderCommissionKobo: p.logistics?.riderCommissionKobo ?? null,
+        fleetCommissionKobo: p.logistics?.fleetCommissionKobo ?? null,
+        costConfirmedAt: p.logistics?.costConfirmedAt ?? null,
+        externalDeliveryId: p.logistics?.externalDeliveryId ?? null,
+        deliveryMarginKobo: dispatchCostConfirmed ? deliveryFee - dispatchCostKobo : null,
+        platformRevenueKobo: netContributionKobo,
+        netContributionKobo,
         refundedKobo: refunded,
         createdAt: p.createdAt,
       });
@@ -808,6 +861,9 @@ export async function getGoFinanceSummary({ branchId = null, days = 90 } = {}) {
       marketerAvailableKobo,
       marketerSettledKobo,
       totalRefundedKobo,
+      verifiedGoContributionKobo,
+      verifiedGoContributionOrderCount,
+      completedOrdersAwaitingDispatchCost,
       paidShopOrderCount,
       paidSendOrderCount,
       activeEscrowOrderCount,

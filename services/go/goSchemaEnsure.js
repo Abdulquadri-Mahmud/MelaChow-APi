@@ -3,6 +3,7 @@ import prisma from "../../config/prisma.js";
 let variantsColumnReadyPromise = null;
 let fulfillmentSchemaReadyPromise = null;
 let pricingSchemaReadyPromise = null;
+let logisticsFinancialSchemaReadyPromise = null;
 
 /**
  * Ensures go_pricing_policies operating hours columns exist in PostgreSQL
@@ -26,6 +27,25 @@ export function ensureGoPricingSchema() {
     });
   }
   return pricingSchemaReadyPromise;
+}
+
+export function ensureGoLogisticsFinancialSchema() {
+  if (!logisticsFinancialSchemaReadyPromise) {
+    logisticsFinancialSchemaReadyPromise = (async () => {
+      await prisma.$executeRawUnsafe(`
+        ALTER TABLE "go_logistics_deliveries"
+        ADD COLUMN IF NOT EXISTS "dispatch_cost_kobo" BIGINT,
+        ADD COLUMN IF NOT EXISTS "rider_earning_kobo" BIGINT,
+        ADD COLUMN IF NOT EXISTS "rider_commission_kobo" BIGINT,
+        ADD COLUMN IF NOT EXISTS "fleet_commission_kobo" BIGINT,
+        ADD COLUMN IF NOT EXISTS "cost_confirmed_at" TIMESTAMP(3);
+      `);
+    })().catch((err) => {
+      logisticsFinancialSchemaReadyPromise = null;
+      console.warn("[GoSchema] Could not auto-ensure Go dispatch financial columns:", err?.message);
+    });
+  }
+  return logisticsFinancialSchemaReadyPromise;
 }
 
 /**
@@ -58,6 +78,7 @@ export function ensureGoFulfillmentSchema() {
     fulfillmentSchemaReadyPromise = (async () => {
       await ensureGoProductVariantsColumn();
       await ensureGoPricingSchema();
+      await ensureGoLogisticsFinancialSchema();
       await prisma.$executeRawUnsafe(`
         CREATE TABLE IF NOT EXISTS "go_fulfillment_sources" (
           "id" UUID NOT NULL DEFAULT gen_random_uuid(),
