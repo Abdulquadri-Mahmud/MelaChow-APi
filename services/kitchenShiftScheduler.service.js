@@ -195,7 +195,7 @@ export async function syncVendorScheduledShiftNow(vendorUuid, { force = false } 
  */
 export async function runKitchenShiftAutoScheduler() {
   const vendors = await prisma.vendor.findMany({
-    where: { isActive: true },
+    where: { active: true },
     select: { id: true, metadata: true },
   });
 

@@ -2,9 +2,12 @@ import crypto from "crypto";
 import prisma from "../../config/prisma.js";
 import { syncShoppingBranchPoint } from "../postgres/geography.js";
 import { toGoJson } from "./shopping.service.js";
-import { issueGoVerificationCode } from "./verification.service.js";
-import { queueGoSamkaDelivery } from "./samkaGoDelivery.service.js";
+import { sendNotification } from "../notification.service.js";
+import { issueGoVerificationCode, notifyCustomerGoOrderStatus } from "./verification.service.js";
+import { pushGoSamkaPickupCode, queueGoSamkaDelivery } from "./samkaGoDelivery.service.js";
 import { idOrLegacyWhere } from "./identity.util.js";
+import { ensureGoFulfillmentSchema } from "./goSchemaEnsure.js";
+import { syncPendingSourceCreditsForOrder } from "./fulfillmentSource.service.js";
 
 const activeOrderStatuses = ["confirmed", "assigned", "shopping", "awaiting_customer_approval", "shopping_complete", "rider_assigned", "picked_up", "in_transit"];
 const allShoppingOrderStatuses = new Set(["pending_payment", ...activeOrderStatuses, "delivered", "cancelled", "failed", "refund_pending", "refunded", "manual_review"]);
@@ -19,9 +22,26 @@ async function resolveAdminId(identity) {
 
 async function agentProfileFor(identity) {
   const admin = await resolveAdminId(identity);
-  const profile = await prisma.agentProfile.findUnique({ where: { adminId: admin.id }, include: { branch: { select: { id: true, name: true } } } });
+  const profile = await prisma.agentProfile.findUnique({
+    where: { adminId: admin.id },
+    include: { branch: { select: { id: true, name: true, coverage: true, capacity: true } } },
+  });
   if (!profile || profile.accountStatus !== "active") throw Object.assign(new Error("An active MelaChow Go Agent profile is required."), { statusCode: 403 });
   return { admin, profile };
+}
+
+export function getBranchDispatchConfig(branch) {
+  const cov = branch?.coverage && typeof branch.coverage === "object" ? branch.coverage : {};
+  const dispatchMode = cov.dispatchMode === "manual" ? "manual" : "broadcast";
+  const maxActiveOrdersPerAgent = Math.min(
+    500,
+    Math.max(1, Number(cov.maxActiveOrdersPerAgent) || 50)
+  );
+  const maxBatchClaim = Math.min(
+    maxActiveOrdersPerAgent,
+    Math.max(1, Number(cov.maxBatchClaim) || 15)
+  );
+  return { dispatchMode, maxActiveOrdersPerAgent, maxBatchClaim };
 }
 
 async function assertCanProcessOrder(req, order) {
@@ -40,12 +60,24 @@ async function assertCanProcessOrder(req, order) {
 
 export async function getAgentIdentity(identity) {
   const { admin, profile } = await agentProfileFor(identity);
-  const [orders, floats] = await Promise.all([
+  const dispatchConfig = getBranchDispatchConfig(profile.branch);
+  const [orders, floats, poolCount] = await Promise.all([
     prisma.shoppingOrder.findMany({ where: { assignedAgentId: admin.id }, select: { status: true } }),
     prisma.shoppingFloat.findMany({ where: { agentProfileId: profile.id, status: "allocated" }, select: { amountAllocated: true } }),
+    dispatchConfig.dispatchMode === "broadcast" && profile.branchId
+      ? prisma.shoppingOrder.count({
+          where: {
+            branchId: profile.branchId,
+            paymentStatus: "paid",
+            status: "confirmed",
+            assignedAgentId: null,
+          },
+        })
+      : Promise.resolve(0),
   ]);
-  const counts = { assigned: 0, shopping: 0, awaiting_customer_approval: 0, ready_for_pickup: 0, delivered: 0, total: orders.length };
+  const counts = { assigned: 0, shopping: 0, awaiting_customer_approval: 0, ready_for_pickup: 0, delivered: 0, total: orders.length, activeCount: 0, poolAvailable: poolCount };
   for (const row of orders) {
+    if (activeOrderStatuses.includes(row.status)) counts.activeCount++;
     if (row.status === "assigned") counts.assigned++;
     else if (row.status === "shopping") counts.shopping++;
     else if (row.status === "awaiting_customer_approval") counts.awaiting_customer_approval++;
@@ -64,6 +96,7 @@ export async function getAgentIdentity(identity) {
       role: identity.role || "agent",
       profileImage: profile.profileImage,
       branch: profile.branch,
+      dispatchConfig,
       accountStatus: profile.accountStatus,
       stats: { ...counts, activeFloatCount: floats.length, activeFloatKobo: String(activeFloatKobo) },
     },
@@ -71,8 +104,33 @@ export async function getAgentIdentity(identity) {
 }
 
 export async function listAgentOrders(identity, filters = {}) {
-  const { admin } = await agentProfileFor(identity);
+  await ensureGoFulfillmentSchema();
+  const { admin, profile } = await agentProfileFor(identity);
   const statusFilter = String(filters.status || "").trim();
+  const dispatchConfig = getBranchDispatchConfig(profile.branch);
+
+  if (statusFilter === "pool") {
+    if (dispatchConfig.dispatchMode === "manual" || !profile.branchId) {
+      return [];
+    }
+    return prisma.shoppingOrder.findMany({
+      where: {
+        branchId: profile.branchId,
+        paymentStatus: "paid",
+        status: "confirmed",
+        assignedAgentId: null,
+      },
+      include: {
+        customer: { select: { id: true, fullName: true, firstname: true, lastname: true, email: true, phone: true } },
+        items: true,
+        branch: { select: { id: true, name: true, address: true } },
+        pickupSource: { select: { id: true, name: true, sourceType: true, contactName: true, phone: true, whatsappPhone: true, address: true, latitude: true, longitude: true } },
+      },
+      orderBy: { createdAt: "asc" },
+      take: 100,
+    });
+  }
+
   const statusClause = statusFilter === "all"
     ? {}
     : statusFilter && allShoppingOrderStatuses.has(statusFilter)
@@ -83,11 +141,12 @@ export async function listAgentOrders(identity, filters = {}) {
     include: {
       customer: { select: { id: true, fullName: true, firstname: true, lastname: true, email: true, phone: true } },
       items: true,
-      branch: { select: { id: true, name: true } },
+      branch: { select: { id: true, name: true, address: true } },
+      pickupSource: { select: { id: true, name: true, sourceType: true, contactName: true, phone: true, whatsappPhone: true, address: true, latitude: true, longitude: true } },
       approvals: { orderBy: { requestedAt: "desc" } },
       receipts: { orderBy: { uploadedAt: "asc" }, select: { id: true, purchaseAmount: true, receiptReference: true, uploadedAt: true } },
       floats: { orderBy: { allocatedAt: "desc" }, select: { id: true, amountAllocated: true, amountSpent: true, status: true, reference: true, allocatedAt: true, reconciledAt: true } },
-      logistics: { select: { externalDeliveryId: true, externalStatus: true, assignedRiderId: true, dispatchStatus: true } },
+      logistics: { select: { externalDeliveryId: true, externalStatus: true, assignedRiderId: true, dispatchStatus: true, dispatchCostKobo: true, riderEarningKobo: true, riderCommissionKobo: true, fleetCommissionKobo: true, costConfirmedAt: true } },
       assignments: { where: { agent: { adminId: admin.id } }, orderBy: { assignedAt: "desc" }, take: 1 },
     },
     orderBy: { updatedAt: "desc" },
@@ -96,32 +155,294 @@ export async function listAgentOrders(identity, filters = {}) {
   return rows;
 }
 
+export async function batchClaimBranchOrders(identity, orderIds = []) {
+  const { admin, profile } = await agentProfileFor(identity);
+  const dispatchConfig = getBranchDispatchConfig(profile.branch);
+  if (dispatchConfig.dispatchMode === "manual") {
+    throw Object.assign(
+      new Error("This branch uses manual admin assignment. Contact Operations to assign orders."),
+      { statusCode: 403 }
+    );
+  }
+  const uniqueIds = [...new Set((Array.isArray(orderIds) ? orderIds : []).map((id) => String(id || "").trim()).filter(Boolean))];
+  if (uniqueIds.length === 0) {
+    throw Object.assign(new Error("Select at least one order to claim."), { statusCode: 400 });
+  }
+  if (uniqueIds.length > dispatchConfig.maxBatchClaim) {
+    throw Object.assign(
+      new Error(`You can claim up to ${dispatchConfig.maxBatchClaim} orders in a single batch.`),
+      { statusCode: 400 }
+    );
+  }
+
+  const result = await prisma.$transaction(async (tx) => {
+    const currentActiveCount = await tx.shoppingOrder.count({
+      where: { assignedAgentId: admin.id, status: { in: activeOrderStatuses } },
+    });
+    const remainingSlots = Math.max(0, dispatchConfig.maxActiveOrdersPerAgent - currentActiveCount);
+    if (remainingSlots <= 0) {
+      throw Object.assign(
+        new Error(`You have reached your active order limit (${dispatchConfig.maxActiveOrdersPerAgent} active orders). Complete some orders first.`),
+        { statusCode: 409 }
+      );
+    }
+
+    const claimed = [];
+    const skipped = [];
+    for (const orderId of uniqueIds) {
+      if (claimed.length >= remainingSlots) {
+        skipped.push({ orderId, reason: "Active agent order limit reached" });
+        continue;
+      }
+      await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${orderId}::uuid FOR UPDATE`;
+      const order = await tx.shoppingOrder.findUnique({ where: { id: orderId } });
+      if (!order) {
+        skipped.push({ orderId, reason: "Order not found" });
+        continue;
+      }
+      if (profile.branchId && order.branchId && order.branchId !== profile.branchId && identity.role !== "super-admin") {
+        skipped.push({ orderId, orderReference: order.orderReference, reason: "Belongs to another branch" });
+        continue;
+      }
+      if (order.paymentStatus !== "paid" || order.status !== "confirmed" || order.assignedAgentId) {
+        skipped.push({ orderId, orderReference: order.orderReference, reason: "Already claimed or no longer available" });
+        continue;
+      }
+
+      const now = new Date();
+      const assignment = await tx.shoppingAssignment.create({
+        data: {
+          shoppingOrderId: order.id,
+          agentId: profile.id,
+          assignedBy: admin.id,
+          assignmentStatus: "accepted",
+          assignedAt: now,
+          acceptedAt: now,
+        },
+      });
+      const updated = await tx.shoppingOrder.update({
+        where: { id: order.id },
+        data: { assignedAgentId: admin.id, status: "shopping" },
+      });
+      await tx.goAuditEvent.create({
+        data: {
+          actorId: admin.id,
+          actorRole: identity.role || "agent",
+          action: "shopping.assignment.batch_claimed",
+          entityType: "ShoppingOrder",
+          entityId: order.id,
+          details: { assignmentId: assignment.id, batchSize: uniqueIds.length },
+        },
+      });
+      claimed.push(updated);
+    }
+
+    if (claimed.length === 0) {
+      throw Object.assign(
+        new Error(skipped[0]?.reason || "None of the selected orders were available to claim."),
+        { statusCode: 409 }
+      );
+    }
+    return { claimed, skipped, maxActiveOrdersPerAgent: dispatchConfig.maxActiveOrdersPerAgent };
+  });
+
+  for (const order of result.claimed || []) {
+    if (order?.customerId) {
+      notifyCustomerGoOrderStatus({
+        customerId: order.customerId,
+        orderId: order.id,
+        orderReference: order.orderReference,
+        service: "SHOP",
+        status: "shopping",
+      });
+    }
+  }
+  return result;
+}
+
 export async function acceptAgentAssignment(identity, orderId) {
   const { admin, profile } = await agentProfileFor(identity);
-  return prisma.$transaction(async (tx) => {
+  const updated = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${String(orderId)}::uuid FOR UPDATE`;
     const order = await tx.shoppingOrder.findUnique({ where: { id: String(orderId) }, include: { assignments: { where: { agentId: profile.id }, orderBy: { assignedAt: "desc" }, take: 1 } } });
     if (!order || order.assignedAgentId !== admin.id || order.paymentStatus !== "paid" || order.status !== "assigned") throw Object.assign(new Error("No paid assignment for this Agent was found."), { statusCode: 404 });
     const assignment = order.assignments[0];
     if (!assignment || !["assigned", "accepted"].includes(assignment.assignmentStatus)) throw Object.assign(new Error("This assignment is no longer active."), { statusCode: 409 });
     if (assignment.assignmentStatus === "assigned") await tx.shoppingAssignment.update({ where: { id: assignment.id }, data: { assignmentStatus: "accepted", acceptedAt: new Date() } });
-    const updated = await tx.shoppingOrder.update({ where: { id: order.id }, data: { status: "shopping" } });
+    const updatedOrder = await tx.shoppingOrder.update({ where: { id: order.id }, data: { status: "shopping" } });
     await tx.goAuditEvent.create({ data: { actorId: admin.id, actorRole: identity.role || "agent", action: "shopping.assignment.accepted", entityType: "ShoppingOrder", entityId: order.id, details: { assignmentId: assignment.id } } });
-    return updated;
+    return updatedOrder;
   });
+  if (updated?.customerId) {
+    notifyCustomerGoOrderStatus({
+      customerId: updated.customerId,
+      orderId: updated.id,
+      orderReference: updated.orderReference,
+      service: "SHOP",
+      status: "shopping",
+    });
+  }
+  return updated;
 }
 
 export async function issueAgentPickupCode(identity, orderId) {
+  await ensureGoFulfillmentSchema();
   const admin = await resolveAdminId(identity);
   const role = String(identity?.role || "");
   if (!["agent", "admin", "super-admin"].includes(role)) throw Object.assign(new Error("Only the assigned Agent or Operations staff can view the pickup code."), { statusCode: 403 });
-  const order = await prisma.shoppingOrder.findUnique({ where: { id: String(orderId) }, include: { logistics: true, floats: { where: { status: "reconciled" } }, receipts: true } });
+  const order = await prisma.shoppingOrder.findUnique({ where: { id: String(orderId) }, include: { logistics: true, floats: { where: { status: "reconciled" } }, receipts: true, pickupSource: true } });
   if (!order || order.paymentStatus !== "paid") throw Object.assign(new Error("Paid shopping order was not found."), { statusCode: 404 });
   if (role === "agent" && order.assignedAgentId !== admin.id) throw Object.assign(new Error("This order is not assigned to this Agent."), { statusCode: 403 });
-  if (order.status !== "rider_assigned" || !order.logistics?.externalDeliveryId || Number(order.logistics.externalStatus) < 3) throw Object.assign(new Error("Pickup code is available after shopping is complete and a rider is assigned."), { statusCode: 409 });
-  if (!order.logistics.assignedRiderId) throw Object.assign(new Error("Samka has not provided the assigned rider identity yet."), { statusCode: 409 });
-  if (!order.receipts.length || !order.floats.length || order.floats.some((float) => float.status !== "reconciled")) throw Object.assign(new Error("Receipt and financial reconciliation must be complete before viewing the pickup code."), { statusCode: 409 });
-  return issueGoVerificationCode({ sourceOrderId: order.id, service: "SHOP", codeType: "pickup", actorId: admin.id, actorRole: role, assignedRiderId: order.logistics.assignedRiderId });
+  const isSourceFulfilled = Boolean(order.pickupSourceId) || ["ops_marketer", "warehouse", "stationed_agent"].includes(order.fulfillmentMode);
+  if (!isSourceFulfilled) {
+    if (order.status !== "rider_assigned" || !order.logistics?.externalDeliveryId || Number(order.logistics.externalStatus) < 3) throw Object.assign(new Error("Pickup code is available after shopping is complete and a rider is assigned."), { statusCode: 409 });
+    if (!order.logistics.assignedRiderId) throw Object.assign(new Error("Samka has not provided the assigned rider identity yet."), { statusCode: 409 });
+    if (!order.receipts.length || !order.floats.length || order.floats.some((float) => float.status !== "reconciled")) throw Object.assign(new Error("Receipt and financial reconciliation must be complete before viewing the pickup code."), { statusCode: 409 });
+    return issueGoVerificationCode({ sourceOrderId: order.id, service: "SHOP", codeType: "pickup", actorId: admin.id, actorRole: role, assignedRiderId: order.logistics.assignedRiderId });
+  }
+  return issueGoVerificationCode({
+    sourceOrderId: order.id,
+    service: "SHOP",
+    codeType: "pickup",
+    actorId: admin.id,
+    actorRole: role,
+    assignedRiderId: order.logistics?.assignedRiderId || null,
+    expiresInMinutes: 240,
+  });
+}
+
+export async function issueMarketerPickupCode(identity, orderId, { forceReissue = false } = {}) {
+  await ensureGoFulfillmentSchema();
+  const admin = await resolveAdminId(identity);
+  const role = String(identity?.role || "");
+  if (!["agent", "admin", "super-admin"].includes(role)) {
+    throw Object.assign(new Error("Only Operations staff or Agents can issue a marketer pickup code."), { statusCode: 403 });
+  }
+  const order = await prisma.shoppingOrder.findUnique({ where: { id: String(orderId) }, include: { logistics: true } });
+  if (!order || order.paymentStatus !== "paid") throw Object.assign(new Error("Paid shopping order was not found."), { statusCode: 404 });
+  if (["cancelled", "refunded", "delivered"].includes(order.status)) {
+    throw Object.assign(new Error("Cannot issue a pickup code for a closed order."), { statusCode: 409 });
+  }
+  const existingAddr = order.deliveryAddress && typeof order.deliveryAddress === "object" ? order.deliveryAddress : {};
+  if (existingAddr.marketerDispatchedAt && !forceReissue) {
+    const activeCode = await prisma.goVerificationCode.findFirst({
+      where: { sourceOrderId: order.id, service: "SHOP", codeType: "pickup", verifiedAt: null, revokedAt: null, expiresAt: { gt: new Date() } },
+      select: { id: true },
+    });
+    if (activeCode) {
+      throw Object.assign(
+        new Error("This order already has an active pickup code sent to the marketer. Use 'Reissue Code' in Breakdown only if the code expired or was lost."),
+        { statusCode: 409, code: "ALREADY_SENT_TO_MARKETER" }
+      );
+    }
+  }
+  const issued = await issueGoVerificationCode({
+    sourceOrderId: order.id,
+    service: "SHOP",
+    codeType: "pickup",
+    actorId: admin.id,
+    actorRole: role,
+    assignedRiderId: order.logistics?.assignedRiderId || null,
+    expiresInMinutes: 240,
+  });
+  await prisma.shoppingOrder.update({
+    where: { id: order.id },
+    data: {
+      deliveryAddress: {
+        ...existingAddr,
+        marketerDispatchedAt: new Date().toISOString(),
+        marketerDispatchedBy: admin.id,
+      },
+    },
+  });
+  return { ...issued, marketerDispatchedAt: new Date().toISOString() };
+}
+
+export async function sendPickupCodeToAssignedRider(identity, orderId) {
+  await ensureGoFulfillmentSchema();
+  const admin = await resolveAdminId(identity);
+  const role = String(identity?.role || "");
+  if (!["agent", "admin", "super-admin"].includes(role)) {
+    throw Object.assign(new Error("Only Operations staff or Agents can send pickup codes."), { statusCode: 403 });
+  }
+  const order = await prisma.shoppingOrder.findUnique({ where: { id: String(orderId) }, include: { logistics: true, pickupSource: true, branch: true } });
+  if (!order || order.paymentStatus !== "paid") throw Object.assign(new Error("Paid shopping order was not found."), { statusCode: 404 });
+  const assignedRiderId = order.logistics?.assignedRiderId || null;
+  if (!assignedRiderId) {
+    throw Object.assign(new Error("No rider has been assigned to this order yet."), { statusCode: 409 });
+  }
+  const issued = await issueGoVerificationCode({
+    sourceOrderId: order.id,
+    service: "SHOP",
+    codeType: "pickup",
+    actorId: admin.id,
+    actorRole: role,
+    assignedRiderId,
+    expiresInMinutes: 60,
+  });
+  const pickupName = order.pickupPointMode !== "branch" && order.pickupSource?.name ? order.pickupSource.name : (order.branch?.name || "MelaChow Go");
+  let samkaPushResult = null;
+  if (order.logistics?.externalDeliveryId) {
+    samkaPushResult = await pushGoSamkaPickupCode({
+      externalDeliveryId: order.logistics.externalDeliveryId,
+      pickupCode: issued.code,
+      orderReference: order.orderReference,
+      pickupName,
+      expiresAt: issued.expiresAt,
+    }).catch((err) => {
+      console.warn("[GoOperations] Samka pickup code push failed:", err?.message);
+      return null;
+    });
+  }
+  await prisma.goAuditEvent.create({
+    data: {
+      actorId: admin.id,
+      actorRole: role,
+      action: "go.pickup_code.sent_to_rider",
+      entityType: "ShoppingOrder",
+      entityId: order.id,
+      details: { assignedRiderId, pickupName, deliveredDevices: samkaPushResult?.delivered ?? 0, expiresAt: issued.expiresAt.toISOString() },
+    },
+  }).catch(() => null);
+  return { ...issued, assignedRiderId, sent: true, deliveredDevices: samkaPushResult?.delivered ?? 0 };
+}
+
+export async function updateOrderPickupConfig(identity, orderId, body = {}) {
+  await ensureGoFulfillmentSchema();
+  const admin = await resolveAdminId(identity);
+  const order = await prisma.shoppingOrder.findUnique({ where: { id: String(orderId) } });
+  if (!order) throw Object.assign(new Error("Shopping order not found."), { statusCode: 404 });
+  if (["picked_up", "in_transit", "delivered", "cancelled", "refunded"].includes(order.status)) {
+    throw Object.assign(new Error("Pickup settings cannot be changed after pickup or cancellation."), { statusCode: 409 });
+  }
+  const data = {};
+  if (body.pickupPointMode && ["source", "branch"].includes(String(body.pickupPointMode))) {
+    data.pickupPointMode = String(body.pickupPointMode);
+  }
+  if (body.fulfillmentMode && ["ops_marketer", "stationed_agent", "mobile_agent", "warehouse"].includes(String(body.fulfillmentMode))) {
+    data.fulfillmentMode = String(body.fulfillmentMode);
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "pickupSourceId")) {
+    if (!body.pickupSourceId) {
+      data.pickupSourceId = null;
+    } else {
+      const src = await prisma.goFulfillmentSource.findUnique({ where: { id: String(body.pickupSourceId) } });
+      if (!src) throw Object.assign(new Error("Selected marketer or warehouse was not found."), { statusCode: 404 });
+      data.pickupSourceId = src.id;
+    }
+  }
+  const updated = await prisma.shoppingOrder.update({
+    where: { id: order.id },
+    data,
+    include: {
+      pickupSource: { select: { id: true, name: true, sourceType: true, contactName: true, phone: true, whatsappPhone: true, address: true, latitude: true, longitude: true } },
+      branch: { select: { id: true, name: true, address: true } },
+    },
+  });
+  await prisma.goAuditEvent.create({
+    data: { actorId: admin.id, actorRole: String(identity?.role || "admin"), action: "shopping.order.pickup_config_updated", entityType: "ShoppingOrder", entityId: order.id, details: data },
+  }).catch(() => null);
+  return updated;
 }
 
 export async function updateShoppingItem(identity, orderId, itemId, body) {
@@ -132,6 +453,9 @@ export async function updateShoppingItem(identity, orderId, itemId, body) {
     if (!order) throw Object.assign(new Error("Shopping order not found."), { statusCode: 404 });
     const item = order.items.find((row) => row.id === String(itemId));
     if (!item) throw Object.assign(new Error("Shopping item not found."), { statusCode: 404 });
+    if (item.productSnapshot && typeof item.productSnapshot === "object" && item.productSnapshot.customerRejected === true) {
+      throw Object.assign(new Error("This item was rejected by the customer and must not be purchased."), { statusCode: 409 });
+    }
     await assertCanProcessOrder({ admin: { ...identity, role: identity.role } }, order);
     if (order.paymentStatus !== "paid" || !["shopping", "assigned", "awaiting_customer_approval"].includes(order.status)) throw Object.assign(new Error("This order is not available for shopping updates."), { statusCode: 409 });
     const availabilityStatus = body.availabilityStatus || item.availabilityStatus;
@@ -157,6 +481,21 @@ export async function updateShoppingItem(identity, orderId, itemId, body) {
         const approval = await tx.shoppingApproval.create({ data: { shoppingOrderId: order.id, shoppingOrderItemId: item.id, approvalType: availabilityStatus === "unavailable" ? "unavailable_item" : itemName !== item.itemName ? "substitution" : Number(item.purchasedQuantity ?? item.requestedQuantity) !== purchasedQuantity ? "quantity_change" : "price_change", previousValue: currentProposal, proposedValue: proposed, customerId, expiryAt: new Date(Date.now() + 30 * 60_000) } });
         await tx.shoppingOrder.update({ where: { id: order.id }, data: { status: "awaiting_customer_approval" } });
         await tx.goAuditEvent.create({ data: { actorId: admin.id, actorRole: identity.role, action: "shopping.approval.requested", entityType: "ShoppingApproval", entityId: approval.id, details: { shoppingOrderId: order.id, itemId: item.id, proposedTotalKobo: String(existingTotal) } } });
+        setImmediate(() => {
+          const itemNotice = `Your personal shopper proposed an update for ${itemName} on order ${order.orderReference}. Tap to review and approve.`;
+          sendNotification(
+            customerId,
+            "order_update",
+            {
+              title: `Action Needed: Item Update · ${order.orderReference}`,
+              message: itemNotice,
+              body: itemNotice,
+              url: `/go/orders/${order.id}?type=shop`,
+              orderId: order.id,
+            },
+            "user"
+          ).catch(() => null);
+        });
         return { approvalRequired: true, approval };
       }
     }
@@ -190,7 +529,7 @@ export async function listShoppingReceipts(orderId) {
 
 export async function assignShoppingOrder(identity, orderId, { agentProfileId, branchId = null }) {
   const admin = await resolveAdminId(identity);
-  return prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${String(orderId)}::uuid FOR UPDATE`;
     const order = await tx.shoppingOrder.findUnique({ where: { id: String(orderId) } });
     if (!order) throw Object.assign(new Error("Shopping order not found."), { statusCode: 404 });
@@ -208,9 +547,20 @@ export async function assignShoppingOrder(identity, orderId, { agentProfileId, b
     await tx.goAuditEvent.create({ data: { actorId: admin.id, actorRole: identity.role, action: "shopping.order.assigned", entityType: "ShoppingOrder", entityId: order.id, details: { agentProfileId: agent.id, branchId: branch.id, assignmentId: assignment.id } } });
     return { order: updated, assignment };
   });
+  if (result?.order?.customerId) {
+    notifyCustomerGoOrderStatus({
+      customerId: result.order.customerId,
+      orderId: result.order.id,
+      orderReference: result.order.orderReference,
+      service: "SHOP",
+      status: "assigned",
+    });
+  }
+  return result;
 }
 
 export async function listOperationsOrders(filters = {}) {
+  await ensureGoFulfillmentSchema();
   const status = filters.status && allShoppingOrderStatuses.has(filters.status) ? filters.status : undefined;
   const where = { ...(status ? { status } : {}), ...(filters.branchId ? { branchId: String(filters.branchId) } : {}) };
   return prisma.shoppingOrder.findMany({
@@ -218,12 +568,13 @@ export async function listOperationsOrders(filters = {}) {
     include: {
       customer: { select: { id: true, fullName: true, firstname: true, lastname: true, email: true, phone: true } },
       items: true,
-      branch: { select: { id: true, name: true } },
+      branch: { select: { id: true, name: true, address: true } },
+      pickupSource: { select: { id: true, name: true, sourceType: true, contactName: true, phone: true, whatsappPhone: true, address: true, latitude: true, longitude: true } },
       assignedAgent: { select: { id: true, name: true, email: true } },
       approvals: { where: { customerDecision: "pending" } },
       receipts: { select: { id: true, purchaseAmount: true, receiptReference: true, uploadedAt: true } },
       floats: { orderBy: { allocatedAt: "desc" }, select: { id: true, amountAllocated: true, amountSpent: true, status: true, reference: true } },
-      logistics: { select: { externalDeliveryId: true, externalStatus: true, assignedRiderId: true, dispatchStatus: true } },
+      logistics: { select: { externalDeliveryId: true, externalStatus: true, assignedRiderId: true, dispatchStatus: true, dispatchCostKobo: true, riderEarningKobo: true, riderCommissionKobo: true, fleetCommissionKobo: true, costConfirmedAt: true } },
     },
     orderBy: { createdAt: "desc" },
     take: 100,
@@ -231,13 +582,14 @@ export async function listOperationsOrders(filters = {}) {
 }
 
 export async function listOperationsParcels(filters = {}) {
+  await ensureGoFulfillmentSchema();
   const status = filters.status && allParcelOrderStatuses.has(filters.status) ? filters.status : undefined;
   const where = status ? { status } : {};
   return prisma.parcelOrder.findMany({
     where,
     include: {
       customer: { select: { id: true, fullName: true, firstname: true, lastname: true, email: true, phone: true } },
-      logistics: { select: { externalDeliveryId: true, externalStatus: true, assignedRiderId: true, dispatchStatus: true, resolutionStatus: true } },
+      logistics: { select: { externalDeliveryId: true, externalStatus: true, assignedRiderId: true, dispatchStatus: true, dispatchCostKobo: true, riderEarningKobo: true, riderCommissionKobo: true, fleetCommissionKobo: true, costConfirmedAt: true, resolutionStatus: true } },
     },
     orderBy: { createdAt: "desc" },
     take: 100,
@@ -310,47 +662,171 @@ export async function allocateShoppingFloat(identity, orderId, body) {
 export const operationsJson = toGoJson;
 
 export async function completeShoppingOrder(identity, orderId) {
+  await ensureGoFulfillmentSchema();
   const admin = await resolveAdminId(identity);
-  return prisma.$transaction(async (tx) => {
+  const role = String(identity?.role || "");
+  const isOps = ["admin", "super-admin"].includes(role);
+  let walletRefundNotification = null;
+  let transitionedToReady = false;
+  const completedOrder = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${String(orderId)}::uuid FOR UPDATE`;
-    const order = await tx.shoppingOrder.findUnique({ where: { id: String(orderId) }, include: { items: true, receipts: true, floats: { where: { status: "allocated" } } } });
+    const order = await tx.shoppingOrder.findUnique({ where: { id: String(orderId) }, include: { items: true, receipts: true, floats: { where: { status: "allocated" } }, pickupSource: true } });
     if (!order) throw Object.assign(new Error("Shopping order not found."), { statusCode: 404 });
     if (["shopping_complete", "rider_assigned", "picked_up", "in_transit", "delivered"].includes(order.status)) return order;
-    if (order.status !== "shopping") throw Object.assign(new Error("Only an active shopping order can be completed."), { statusCode: 409 });
+    transitionedToReady = true;
+    const allowedStartStatuses = isOps ? ["confirmed", "assigned", "shopping"] : ["shopping"];
+    if (!allowedStartStatuses.includes(order.status)) throw Object.assign(new Error("Only an active paid shopping order can be marked ready for pickup."), { statusCode: 409 });
     await assertCanProcessOrder({ admin: { ...identity, role: identity.role } }, order);
     if (order.paymentStatus !== "paid" || order.status === "awaiting_customer_approval") throw Object.assign(new Error("Payment and all customer approvals must be complete first."), { statusCode: 409 });
     await tx.shoppingApproval.updateMany({ where: { shoppingOrderId: order.id, customerDecision: "pending", expiryAt: { lte: new Date() } }, data: { customerDecision: "expired", respondedAt: new Date() } });
     const pendingApprovals = await tx.shoppingApproval.count({ where: { shoppingOrderId: order.id, customerDecision: "pending" } });
     if (pendingApprovals) throw Object.assign(new Error("Customer approval is still required."), { statusCode: 409 });
-    if (!order.items.length || order.items.some((item) => item.actualTotal === null || item.actualUnitPrice === null || item.purchasedQuantity === null)) throw Object.assign(new Error("Record actual purchase details for each item before completing shopping."), { statusCode: 409 });
-    const actualPurchaseAmount = order.items.reduce((sum, item) => sum + item.actualTotal, 0n);
+    if (!order.items.length) throw Object.assign(new Error("Order has no items."), { statusCode: 409 });
+
+    const rejectedApprovals = await tx.shoppingApproval.findMany({
+      where: { shoppingOrderId: order.id, customerDecision: "rejected", shoppingOrderItemId: { not: null } },
+      select: { shoppingOrderItemId: true },
+    });
+    const rejectedItemIds = new Set(rejectedApprovals.map((a) => a.shoppingOrderItemId));
+
+    const isSourceFulfilled = Boolean(order.pickupSourceId) || ["ops_marketer", "warehouse", "stationed_agent"].includes(order.fulfillmentMode);
+
+    // Auto-confirm unedited items at their estimated unit price when Ops/Source marks ready directly
+    const resolvedItems = [];
+    for (const item of order.items) {
+      const snap = item.productSnapshot && typeof item.productSnapshot === "object" ? item.productSnapshot : {};
+      if (snap.customerRejected === true || rejectedItemIds.has(item.id)) {
+        const zeroed = await tx.shoppingOrderItem.update({
+          where: { id: item.id },
+          data: { availabilityStatus: "unavailable", purchasedQuantity: 0, actualTotal: 0n },
+        });
+        resolvedItems.push(zeroed);
+        continue;
+      }
+      if (item.actualTotal !== null && item.actualUnitPrice !== null && item.purchasedQuantity !== null) {
+        resolvedItems.push(item);
+        continue;
+      }
+      if (isSourceFulfilled || isOps) {
+        const unitPrice = item.actualUnitPrice ?? item.estimatedUnitPrice ?? 0n;
+        const qty = Number(item.purchasedQuantity ?? item.requestedQuantity ?? 0);
+        const total = unitPrice * BigInt(Math.max(0, Math.round(qty * 1000))) / 1000n;
+        const updatedItem = await tx.shoppingOrderItem.update({
+          where: { id: item.id },
+          data: { actualUnitPrice: unitPrice, purchasedQuantity: qty, actualTotal: total },
+        });
+        resolvedItems.push(updatedItem);
+      } else {
+        throw Object.assign(new Error("Record actual purchase details for each item before completing shopping."), { statusCode: 409 });
+      }
+    }
+
+    const actualPurchaseAmount = resolvedItems.reduce((sum, item) => sum + (item.actualTotal || 0n), 0n);
     if (actualPurchaseAmount > order.authorisedShoppingBudget) throw Object.assign(new Error("Actual shopping spend exceeds the customer's authorised budget."), { statusCode: 409 });
     const receiptAmount = order.receipts.reduce((sum, receipt) => sum + receipt.purchaseAmount, 0n);
-    if (!order.receipts.length || receiptAmount !== actualPurchaseAmount) throw Object.assign(new Error("Receipt totals must match the recorded purchase amount before completion."), { statusCode: 409 });
-    const allocation = order.floats[0];
-    if (!allocation || allocation.amountAllocated < actualPurchaseAmount) throw Object.assign(new Error("An authorised shopping float is required before completing this order."), { statusCode: 409 });
+    const allocation = order.floats[0] || null;
+
+    // Only enforce strict printed-receipt + cash-float check on legacy mobile_agent cash orders without a fulfillment source
+    if (!isSourceFulfilled) {
+      if (!order.receipts.length || receiptAmount !== actualPurchaseAmount) throw Object.assign(new Error("Receipt totals must match the recorded purchase amount before completion."), { statusCode: 409 });
+      if (!allocation || allocation.amountAllocated < actualPurchaseAmount) throw Object.assign(new Error("An authorised shopping float is required before completing this order."), { statusCode: 409 });
+    }
+
     const unused = order.authorisedShoppingBudget - actualPurchaseAmount;
     if (unused > 2_147_483_647n) throw Object.assign(new Error("Unused balance exceeds the current wallet ledger limit and requires Finance reconciliation."), { statusCode: 409 });
 
     const updated = await tx.shoppingOrder.update({ where: { id: order.id }, data: { actualPurchaseAmount, amountRefunded: unused, paymentStatus: unused > 0n ? "partially_refunded" : "paid", status: "shopping_complete" } });
     await tx.shoppingAssignment.updateMany({ where: { shoppingOrderId: order.id, assignmentStatus: { in: ["assigned", "accepted"] } }, data: { assignmentStatus: "completed", completedAt: new Date() } });
-    await tx.shoppingFloat.update({ where: { id: allocation.id }, data: { amountSpent: actualPurchaseAmount, status: "reconciled", reconciledAt: new Date() } });
+    if (allocation) {
+      await tx.shoppingFloat.update({ where: { id: allocation.id }, data: { amountSpent: actualPurchaseAmount, status: "reconciled", reconciledAt: new Date() } });
+    }
+    // Reconcile pending marketer wallet credits against final verified item totals
+    await syncPendingSourceCreditsForOrder(tx, order.id);
+
     const purchaseReference = `GO_PURCHASE_${order.id}`;
-    await tx.shoppingTransaction.upsert({ where: { reference: purchaseReference }, create: { shoppingOrderId: order.id, agentId: admin.id, transactionType: "agent_purchase", amount: actualPurchaseAmount, direction: "debit", reference: purchaseReference, paymentMethod: "shopping_float", description: "Reconciled agent shopping expenditure.", createdBy: admin.id }, update: {} });
-    if (unused > 0n) await tx.shoppingTransaction.upsert({ where: { reference: `${purchaseReference}:float_return` }, create: { shoppingOrderId: order.id, agentId: admin.id, transactionType: "float_return", amount: unused, direction: "credit", reference: `${purchaseReference}:float_return`, paymentMethod: "shopping_float", description: "Unused company float returned after receipt reconciliation.", createdBy: admin.id }, update: {} });
+    await tx.shoppingTransaction.upsert({
+      where: { reference: purchaseReference },
+      create: {
+        shoppingOrderId: order.id,
+        agentId: admin.id,
+        transactionType: isSourceFulfilled ? "source_fulfillment" : "agent_purchase",
+        amount: actualPurchaseAmount,
+        direction: "debit",
+        reference: purchaseReference,
+        paymentMethod: isSourceFulfilled ? "source_wallet" : "shopping_float",
+        description: isSourceFulfilled ? "Verified marketer/warehouse fulfillment cost (releases on rider pickup)." : "Reconciled agent shopping expenditure.",
+        createdBy: admin.id,
+      },
+      update: {},
+    });
+    if (unused > 0n && allocation) await tx.shoppingTransaction.upsert({ where: { reference: `${purchaseReference}:float_return` }, create: { shoppingOrderId: order.id, agentId: admin.id, transactionType: "float_return", amount: unused, direction: "credit", reference: `${purchaseReference}:float_return`, paymentMethod: "shopping_float", description: "Unused company float returned after receipt reconciliation.", createdBy: admin.id }, update: {} });
 
     if (unused > 0n) {
       const refundKey = `shopping_unused_budget_refund:${order.id}`;
       const existingRefund = await tx.walletTransaction.findUnique({ where: { idempotencyKey: refundKey }, select: { id: true } });
       if (!existingRefund) {
         const wallet = await tx.wallet.upsert({ where: { ownerId_ownerModel: { ownerId: order.customerId, ownerModel: "User" } }, create: { ownerId: order.customerId, ownerModel: "User", balance: Number(unused), totalEarned: 0, totalWithdrawn: 0 }, update: { balance: { increment: Number(unused) } } });
+        await tx.user.update({ where: { id: order.customerId }, data: { walletBalance: wallet.balance } }).catch(() => null);
         await tx.walletTransaction.create({ data: { walletId: wallet.id, type: "credit", amount: Number(unused), transactionType: "refund", reference: `GO_SHOP_REFUND_${order.id}`, idempotencyKey: refundKey, description: `Unused shopping budget refunded for ${order.orderReference}.`, metadata: { source: "melachow_go_shopping", shoppingOrderId: order.id, amountKobo: String(unused) } } });
         await tx.refund.create({ data: { userId: order.customerId, amount: unused, reason: "Unused authorised shopping budget", status: "completed", idempotencyKey: refundKey, paymentReference: `GO_SHOP_${order.id}`, refundChannel: "wallet", walletAmountKobo: unused, externalAmountKobo: 0n, reconciliationStatus: "reconciled", reconciledAt: new Date(), completedAt: new Date(), metadata: { shoppingOrderId: order.id, orderReference: order.orderReference } } });
         await tx.shoppingTransaction.upsert({ where: { reference: `${purchaseReference}:refund` }, create: { shoppingOrderId: order.id, agentId: admin.id, transactionType: "unused_budget_refund", amount: unused, direction: "debit", reference: `${purchaseReference}:refund`, paymentMethod: "wallet", description: "Unused customer-authorised shopping funds returned to the customer wallet.", createdBy: admin.id }, update: {} });
         await tx.transaction.upsert({ where: { reference: `GO_SHOP_REFUND_${order.id}` }, create: { userId: order.customerId, shoppingOrderId: order.id, reference: `GO_SHOP_REFUND_${order.id}`, amount: unused, type: "melachow_go_unused_budget_refund", status: "success", provider: "wallet", metadata: { orderReference: order.orderReference } }, update: {} });
+        walletRefundNotification = {
+          customerId: order.customerId,
+          orderId: order.id,
+          orderReference: order.orderReference,
+          amountKobo: unused,
+        };
       }
     }
-    await tx.goAuditEvent.create({ data: { actorId: admin.id, actorRole: identity.role, action: "shopping.order.completed", entityType: "ShoppingOrder", entityId: order.id, details: { actualPurchaseAmountKobo: String(actualPurchaseAmount), unusedBudgetRefundKobo: String(unused), receiptAmountKobo: String(receiptAmount) } } });
+    await tx.goAuditEvent.create({ data: { actorId: admin.id, actorRole: identity.role, action: "shopping.order.completed", entityType: "ShoppingOrder", entityId: order.id, details: { actualPurchaseAmountKobo: String(actualPurchaseAmount), unusedBudgetRefundKobo: String(unused), receiptAmountKobo: String(receiptAmount), isSourceFulfilled } } });
     return updated;
-  }, { isolationLevel: "Serializable" });
+  }, { isolationLevel: "Serializable", maxWait: 10000, timeout: 25000 });
+
+  if (transitionedToReady && completedOrder?.customerId) {
+    notifyCustomerGoOrderStatus({
+      customerId: completedOrder.customerId,
+      orderId: completedOrder.id,
+      orderReference: completedOrder.orderReference,
+      service: "SHOP",
+      status: "shopping_complete",
+    });
+  }
+
+  if (walletRefundNotification) {
+    setImmediate(() => {
+      const nairaText = `₦${Math.round(Number(walletRefundNotification.amountKobo || 0n) / 100).toLocaleString("en-NG")}`;
+      const refundMsg = `${nairaText} from unused shopping budget or unavailable items on ${walletRefundNotification.orderReference} has been credited back to your MelaChow Wallet.`;
+      sendNotification(
+        walletRefundNotification.customerId,
+        "general",
+        {
+          title: `Wallet Refund Credited · ${walletRefundNotification.orderReference}`,
+          message: refundMsg,
+          body: refundMsg,
+          url: "/profile/wallet",
+          orderId: walletRefundNotification.orderId,
+        },
+        "user"
+      ).catch(() => null);
+    });
+  }
+
+  return completedOrder;
+}
+
+export async function bulkCompleteShoppingOrders(identity, orderIds = []) {
+  const uniqueIds = [...new Set((orderIds || []).map((id) => String(id || "").trim()).filter(Boolean))].slice(0, 50);
+  if (!uniqueIds.length) throw Object.assign(new Error("Select at least one order to mark ready."), { statusCode: 400 });
+  const completed = [];
+  const failed = [];
+  for (const id of uniqueIds) {
+    try {
+      const order = await completeShoppingOrder(identity, id);
+      completed.push(order);
+    } catch (err) {
+      failed.push({ orderId: id, message: err?.message || "Failed to mark ready." });
+    }
+  }
+  return { completed, failed, completedCount: completed.length, failedCount: failed.length };
 }

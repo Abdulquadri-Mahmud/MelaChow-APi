@@ -1,11 +1,14 @@
 import axios from "axios";
 import crypto from "crypto";
+import { v2 as cloudinary } from "cloudinary";
 import prisma from "../../config/prisma.js";
 import { getPlatformConfig } from "../platformConfig.service.js";
-import { quoteGoDelivery, getGoPricingPolicy } from "./pricing.service.js";
-import { toGoJson } from "./shopping.service.js";
+import { quoteGoDelivery, getGoPricingPolicy, evaluateGoSendOpenStatus } from "./pricing.service.js";
+import { ensureGoPricingSchema } from "./goSchemaEnsure.js";
+import { toGoJson, resolveGoCallbackUrl } from "./shopping.service.js";
 import { queueGoSamkaDelivery } from "./samkaGoDelivery.service.js";
 import { idOrLegacyWhere } from "./identity.util.js";
+import { notifyCustomerGoOrderStatus } from "./verification.service.js";
 
 const coordinate = (value, min, max, label) => {
   const parsed = Number(value);
@@ -26,10 +29,30 @@ const customerIdentity = async (tokenUserId) => {
   return user;
 };
 
+function assertSendServiceOpen(policy) {
+  const status = evaluateGoSendOpenStatus(policy);
+  if (!status.isOpen) {
+    const detail = status.nextOpenText ? ` ${status.nextOpenText}.` : "";
+    const error = new Error(
+      `MelaChow Go Send is currently closed.${detail}`
+    );
+    error.statusCode = 409;
+    error.reasonCode = "send_outside_operating_hours";
+    error.operatingStatus = status;
+    throw error;
+  }
+  return status;
+}
+
 async function validateRestrictions(body) {
   const policy = await getGoPricingPolicy("SEND");
+  assertSendServiceOpen(policy);
   const description = String(body.parcelDescription || "").trim();
   if (description.length < 4 || description.length > 1000) throw Object.assign(new Error("Enter a clear parcel description."), { statusCode: 400 });
+  const rawImage = String(body.image || "").trim();
+  if (!rawImage || (!rawImage.startsWith("data:image/") && !/^https?:\/\//i.test(rawImage))) {
+    throw Object.assign(new Error("Please upload a photo of your parcel before continuing."), { statusCode: 400 });
+  }
   const weightGrams = Number(body.weightGrams);
   if (!Number.isInteger(weightGrams) || weightGrams < 1 || weightGrams > Number(policy.maximumWeightGrams || 30000)) throw Object.assign(new Error("Parcel weight exceeds the supported limit."), { statusCode: 400 });
   const haystack = description.toLowerCase();
@@ -51,8 +74,18 @@ async function validateRestrictions(body) {
 }
 
 export async function getSendPolicy() {
+  await ensureGoPricingSchema();
   const policy = await prisma.goPricingPolicy.findUnique({ where: { service: "SEND" } });
-  return { policyVersion: policy?.restrictionsPolicyVersion || "1", maximumWeightGrams: policy?.maximumWeightGrams || null, maximumDimensions: policy?.maximumDimensions || {}, prohibitedItems: policy?.prohibitedItems || [], restrictedItems: policy?.restrictedItems || [], pricingEnabled: Boolean(policy?.isEnabled) };
+  const operatingStatus = evaluateGoSendOpenStatus(policy);
+  return {
+    policyVersion: policy?.restrictionsPolicyVersion || "1",
+    maximumWeightGrams: policy?.maximumWeightGrams || null,
+    maximumDimensions: policy?.maximumDimensions || {},
+    prohibitedItems: policy?.prohibitedItems || [],
+    restrictedItems: policy?.restrictedItems || [],
+    pricingEnabled: Boolean(policy?.isEnabled),
+    operatingStatus,
+  };
 }
 
 export async function quoteParcel({ body }) {
@@ -63,18 +96,43 @@ export async function quoteParcel({ body }) {
   return { quote: { distanceMeters: quote.distanceMeters, deliveryFeeKobo: String(quote.deliveryFeeKobo), serviceFeeKobo: String(quote.serviceFeeKobo), totalKobo: String(quote.totalKobo), breakdown: quote.breakdown, policyVersion: quote.policyVersion, restrictionsPolicyVersion: policy.restrictionsPolicyVersion }, parcel: { pickup, destination, description, weightGrams, parcelSize, dimensions } };
 }
 
+const normalizeNigerianPhone = (raw) => {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (digits.startsWith("234") && digits.length === 13) return `0${digits.slice(3)}`;
+  if (digits.startsWith("2340") && digits.length === 14) return digits.slice(3);
+  if (/^[789][01]\d{8}$/.test(digits)) return `0${digits}`;
+  return digits;
+};
+const NG_PHONE_REGEX = /^0[789][01]\d{8}$/;
+
 export async function createParcelOrder({ tokenUserId, body }) {
   const customer = await customerIdentity(tokenUserId);
   const quoted = await quoteParcel({ body });
   const senderName = String(body.senderName || "").trim();
-  const senderPhone = String(body.senderPhone || "").trim();
+  const senderPhone = normalizeNigerianPhone(body.senderPhone);
   const recipientName = String(body.recipientName || "").trim();
-  const recipientPhone = String(body.recipientPhone || "").trim();
-  const phonePattern = /^\+?[0-9 ()-]{7,20}$/;
+  const recipientPhone = normalizeNigerianPhone(body.recipientPhone);
   if (!senderName || senderName.length > 120 || !recipientName || recipientName.length > 120) throw Object.assign(new Error("Enter valid sender and recipient names."), { statusCode: 400 });
-  if (!phonePattern.test(senderPhone) || !phonePattern.test(recipientPhone)) throw Object.assign(new Error("Enter valid sender and recipient phone numbers."), { statusCode: 400 });
+  if (!NG_PHONE_REGEX.test(senderPhone)) throw Object.assign(new Error("Enter a valid 11-digit Nigerian sender phone number (e.g. 08012345678)."), { statusCode: 400 });
+  if (!NG_PHONE_REGEX.test(recipientPhone)) throw Object.assign(new Error("Enter a valid 11-digit Nigerian recipient phone number (e.g. 08012345678)."), { statusCode: 400 });
   const id = crypto.randomUUID();
   const orderReference = `SEND-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+  let storedImage = String(body.image || "").trim();
+  if (storedImage.startsWith("data:image/")) {
+    try {
+      const uploaded = await cloudinary.uploader.upload(storedImage, {
+        folder: "melachow/go/parcels",
+        resource_type: "image",
+        transformation: [{ width: 1200, height: 1200, crop: "limit", quality: "auto:good" }],
+      });
+      if (uploaded?.secure_url) storedImage = uploaded.secure_url;
+    } catch (uploadErr) {
+      console.warn("[GoSend] Cloudinary parcel photo upload skipped, keeping inline photo:", uploadErr?.message);
+      storedImage = storedImage.slice(0, 400000);
+    }
+  } else {
+    storedImage = storedImage.slice(0, 2000);
+  }
   return prisma.parcelOrder.create({
     data: {
       id,
@@ -91,7 +149,7 @@ export async function createParcelOrder({ tokenUserId, body }) {
       destinationAddress: quoted.parcel.destination,
       deliveryInstructions: String(body.deliveryInstructions || "").slice(0, 1000),
       parcelDescription: quoted.parcel.description,
-      image: String(body.image || "").slice(0, 2000) || null,
+      image: storedImage || null,
       parcelSize: quoted.parcel.parcelSize,
       weightGrams: quoted.parcel.weightGrams,
       dimensions: quoted.parcel.dimensions,
@@ -107,8 +165,10 @@ export async function createParcelOrder({ tokenUserId, body }) {
   });
 }
 
-export async function initializeParcelPayment({ tokenUserId, orderId, paymentMethod = "paystack" }) {
+export async function initializeParcelPayment({ tokenUserId, orderId, paymentMethod = "paystack", callbackUrl = null }) {
   const customer = await customerIdentity(tokenUserId);
+  const policy = await getGoPricingPolicy("SEND");
+  assertSendServiceOpen(policy);
   const order = await prisma.parcelOrder.findFirst({ where: { id: String(orderId), customerId: customer.id } });
   if (!order) throw Object.assign(new Error("Send order not found."), { statusCode: 404 });
   if (order.paymentStatus === "paid") return { paid: true, order: toGoJson(order) };
@@ -139,7 +199,7 @@ export async function initializeParcelPayment({ tokenUserId, orderId, paymentMet
   const feeBearer = platformConfig?.paystackFeeBearer || "customer";
   await prisma.paymentAttempt.create({ data: { reference, provider: "paystack", transactionType: "melachow_go_send", paymentMethod: "paystack", parcelOrderId: order.id, orderCode: order.orderReference, userId: customer.id, status: "initialized", expectedAmount: order.quotedTotal, expectedAmountKobo: order.quotedTotal, orderSnapshot: { service: "SEND", orderId: order.id, totalKobo: String(order.quotedTotal) }, events: [{ type: "payment_initialized", at: new Date().toISOString() }] } });
   try {
-    const response = await axios.post("https://api.paystack.co/transaction/initialize", { email: customer.email, amount: Number(order.quotedTotal), reference, callback_url: process.env.CALL_BACK_URL, metadata: { platform: "melachow", transactionType: "melachow_go_send", parcelOrderId: order.id, userId: customer.id, feeBearer } }, { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`, "Content-Type": "application/json" }, timeout: 15000 });
+    const response = await axios.post("https://api.paystack.co/transaction/initialize", { email: customer.email, amount: Number(order.quotedTotal), reference, callback_url: callbackUrl || resolveGoCallbackUrl(), metadata: { platform: "melachow", transactionType: "melachow_go_send", parcelOrderId: order.id, userId: customer.id, feeBearer } }, { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`, "Content-Type": "application/json" }, timeout: 15000 });
     const data = response.data?.data;
     if (!data?.authorization_url || !data?.reference) throw new Error("Paystack did not return a payment authorization URL.");
     await prisma.paymentAttempt.update({ where: { reference }, data: { status: "pending", authorizationUrl: data.authorization_url, accessCode: data.access_code || "", providerReference: data.reference, providerPayload: { authorizationUrl: data.authorization_url, accessCode: data.access_code || "" }, events: [{ type: "payment_provider_initialized", at: new Date().toISOString() }] } });
@@ -163,6 +223,7 @@ async function finalizeParcelPayment(reference, payData, source) {
     await prisma.paymentAttempt.update({ where: { reference }, data: { status: payData?.status === "success" ? "amount_mismatch" : "failed", recoveryState: payData?.status === "success" ? "review" : "failed", paidAmount: BigInt(Number.isSafeInteger(paid) ? paid : 0), paidAmountKobo: BigInt(Number.isSafeInteger(paid) ? paid : 0), currency: String(payData?.currency || ""), providerStatus: String(payData?.status || ""), failureReason: !amountValid ? "Provider amount mismatch" : "Payment not successful", events: [{ type: "payment_verification_rejected", source, at: new Date().toISOString(), amount: paid }] } });
     throw Object.assign(new Error("Payment could not be confirmed. If you were charged, contact support with your payment reference."), { statusCode: 409 });
   }
+  let newlyConfirmed = false;
   const confirmed = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "parcel_orders" WHERE id = ${order.id}::uuid FOR UPDATE`;
     const current = await tx.parcelOrder.findUnique({ where: { id: order.id } });
@@ -172,8 +233,18 @@ async function finalizeParcelPayment(reference, payData, source) {
     await tx.paymentAttempt.update({ where: { reference }, data: { status: "success", recoveryState: "recovered", paidAmount: BigInt(paid), paidAmountKobo: BigInt(paid), currency: "NGN", providerStatus: "success", verifiedAt: new Date(), completedAt: new Date(), providerPayload: { reference, status: "success", amount: paid, currency: "NGN", source }, events: [...(Array.isArray(freshAttempt?.events) ? freshAttempt.events : []), { type: "payment_verified", source, at: new Date().toISOString() }] } });
     await tx.transaction.upsert({ where: { reference }, create: { userId: order.customerId, parcelOrderId: order.id, reference, amount: expected, type: "melachow_go_send_payment", status: "success", provider: "paystack", metadata: { feeBearer, serviceFeeKobo: String(order.serviceFee), deliveryFeeKobo: String(order.deliveryFee), source } }, update: {} });
     await tx.goAuditEvent.create({ data: { actorId: order.customerId, actorRole: "system", action: "parcel.payment.confirmed", entityType: "ParcelOrder", entityId: order.id, details: { reference, amountKobo: String(expected) } } });
+    newlyConfirmed = true;
     return updated;
   });
+  if (newlyConfirmed && confirmed?.customerId) {
+    notifyCustomerGoOrderStatus({
+      customerId: confirmed.customerId,
+      orderId: confirmed.id,
+      orderReference: confirmed.orderReference,
+      service: "SEND",
+      status: "confirmed",
+    });
+  }
   queueGoSamkaDelivery("SEND", confirmed.id).catch(() => null);
   return confirmed;
 }
@@ -188,6 +259,41 @@ export async function verifyParcelPayment({ tokenUserId, reference }) {
   return finalizeParcelPayment(String(reference), response.data?.data, "customer_verify");
 }
 
+export async function adminReconcileParcelPayment(orderId) {
+  const order = await prisma.parcelOrder.findUnique({ where: { id: String(orderId) } });
+  if (!order) throw Object.assign(new Error("Send parcel order not found."), { statusCode: 404 });
+  if (order.paymentStatus === "paid") return { alreadyPaid: true, order };
+  const attempts = await prisma.paymentAttempt.findMany({
+    where: { parcelOrderId: order.id, provider: "paystack" },
+    orderBy: { createdAt: "desc" },
+    take: 5,
+  });
+  if (!attempts.length) {
+    throw Object.assign(new Error("No Paystack payment attempt exists for this parcel order."), { statusCode: 404 });
+  }
+  let lastStatus = "unpaid";
+  for (const attempt of attempts) {
+    try {
+      const response = await axios.get(
+        `https://api.paystack.co/transaction/verify/${encodeURIComponent(attempt.reference)}`,
+        { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` }, timeout: 15000 }
+      );
+      const payData = response.data?.data;
+      lastStatus = String(payData?.status || "unknown");
+      if (payData?.status === "success") {
+        const updated = await finalizeParcelPayment(attempt.reference, payData, "admin_reconcile");
+        return { alreadyPaid: false, reference: attempt.reference, order: updated };
+      }
+    } catch (err) {
+      lastStatus = err?.response?.data?.message || err?.message || lastStatus;
+    }
+  }
+  throw Object.assign(
+    new Error(`Paystack has not confirmed payment for this parcel order yet (latest status: ${lastStatus}).`),
+    { statusCode: 409 }
+  );
+}
+
 export async function processParcelPaymentWebhook(payData) {
   const reference = String(payData?.reference || "");
   const attempt = reference ? await prisma.paymentAttempt.findUnique({ where: { reference }, select: { parcelOrderId: true } }) : null;
@@ -198,7 +304,7 @@ export async function processParcelPaymentWebhook(payData) {
 
 export async function getCustomerParcelOrders(tokenUserId) {
   const customer = await customerIdentity(tokenUserId);
-  return prisma.parcelOrder.findMany({ where: { customerId: customer.id }, orderBy: { createdAt: "desc" } });
+  return prisma.parcelOrder.findMany({ where: { customerId: customer.id, status: { not: "pending_payment" } }, orderBy: { createdAt: "desc" } });
 }
 
 export async function getCustomerParcelOrder(tokenUserId, orderId) {

@@ -11,6 +11,10 @@ const db = {
     update: jest.fn(),
     updateMany: jest.fn(),
   },
+  goLogisticsDelivery: {
+    findFirst: jest.fn(),
+    update: jest.fn(),
+  },
   vendorOrder: {
     findUnique: jest.fn(),
     update: jest.fn(),
@@ -26,10 +30,14 @@ const db = {
   walletTransaction: {
     createMany: jest.fn(),
   },
+  $executeRawUnsafe: jest.fn(),
   $transaction: jest.fn(),
 };
 
 jest.unstable_mockModule("../config/prisma.js", () => ({ default: db }));
+jest.unstable_mockModule("../services/go/verification.service.js", () => ({
+  applyGoLogisticsStatus: jest.fn().mockResolvedValue({ id: "go-order-1", status: "delivered" }),
+}));
 jest.unstable_mockModule("../services/platformConfig.service.js", () => ({
   getPlatformConfig: jest.fn().mockResolvedValue({
     riderSplitMode: "ownership_tiers",
@@ -349,6 +357,71 @@ describe("SamkaTech Logistics Net-Fee, Business Sync & Fleet Admin Integration",
       });
       expect(tx.walletTransaction.createMany).not.toHaveBeenCalled();
       expect(tx.order.update.mock.calls[0][0].data.riderEarnings).toBeUndefined();
+    });
+  });
+
+  describe("E. Go dispatch settlement callback", () => {
+    it("stores the provider final fee as a confirmed Go dispatch cost in kobo", async () => {
+      const goDelivery = {
+        id: "go-logistics-1",
+        sourceOrderId: "go-order-1",
+        externalDeliveryId: EXT_DELIVERY_UUID,
+        externalStatus: 7,
+        resolutionStatus: "open",
+      };
+      db.goLogisticsDelivery.findFirst.mockResolvedValue(goDelivery);
+      db.goLogisticsDelivery.update.mockImplementation(async ({ data }) => ({ ...goDelivery, ...data }));
+      db.$executeRawUnsafe.mockResolvedValue(1);
+
+      const result = await processSamkaCallback({
+        eventType: "delivery.completed",
+        externalDeliveryId: EXT_DELIVERY_UUID,
+        sourceOrderId: "go-order-1",
+        data: {
+          status: "Delivered",
+          finalFee: 5.75,
+          riderEarning: 5.75,
+          riderCommission: 0,
+          fleetCommissionAmount: 0,
+        },
+        payload: { eventType: "delivery.completed" },
+      });
+
+      expect(db.goLogisticsDelivery.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: goDelivery.id },
+        data: expect.objectContaining({
+          dispatchCostKobo: 575n,
+          riderEarningKobo: 575n,
+          riderCommissionKobo: 0n,
+          fleetCommissionKobo: 0n,
+          costConfirmedAt: expect.any(Date),
+        }),
+      }));
+      expect(result.goDelivery.dispatchCostKobo).toBe(575n);
+    });
+
+    it("does not invent a dispatch cost when the completion callback omits finalFee", async () => {
+      const goDelivery = {
+        id: "go-logistics-2",
+        sourceOrderId: "go-order-2",
+        externalDeliveryId: EXT_DELIVERY_UUID,
+        externalStatus: 7,
+        resolutionStatus: "open",
+      };
+      db.goLogisticsDelivery.findFirst.mockResolvedValue(goDelivery);
+      db.goLogisticsDelivery.update.mockImplementation(async ({ data }) => ({ ...goDelivery, ...data }));
+
+      await processSamkaCallback({
+        eventType: "delivery.completed",
+        externalDeliveryId: EXT_DELIVERY_UUID,
+        sourceOrderId: "go-order-2",
+        data: { status: "Delivered" },
+        payload: { eventType: "delivery.completed" },
+      });
+
+      const updateData = db.goLogisticsDelivery.update.mock.calls[0][0].data;
+      expect(updateData).not.toHaveProperty("dispatchCostKobo");
+      expect(updateData).not.toHaveProperty("costConfirmedAt");
     });
   });
 });

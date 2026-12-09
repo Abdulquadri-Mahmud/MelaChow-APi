@@ -1,4 +1,4 @@
-﻿import { jest } from '@jest/globals';
+import { jest } from '@jest/globals';
 import mongoose from 'mongoose';
 import ActivityLog from '../../model/ActivityLog.js';
 

@@ -5,6 +5,11 @@ import Wallet from "../model/wallet/wallet.mode.js";
 import { verifyPaystackTransfer } from "./paystackTransfer.service.js";
 import { usePostgresPayoutWrites } from "./postgres/compat.js";
 import { payoutRepository } from "./postgres/payout.repository.js";
+import {
+    MARKETER_AUTO_PAYOUT_PREFIX,
+    applyMarketerTransferOutcome,
+    reconcileStaleMarketerPayouts,
+} from "./go/marketerAutoPayout.service.js";
 
 const TERMINAL_FAILURES = new Set(["failed", "reversed"]);
 const IN_FLIGHT = new Set(["pending", "processing", "otp"]);
@@ -41,6 +46,10 @@ export const applyTransferOutcome = async ({ reference, providerData, source = "
     if (!reference) throw new Error("Transfer outcome is missing a reference");
     const providerStatus = String(providerData?.status || "").toLowerCase();
     if (!providerStatus) throw new Error("Transfer outcome is missing a provider status");
+
+    if (String(reference).startsWith(MARKETER_AUTO_PAYOUT_PREFIX)) {
+        return applyMarketerTransferOutcome({ reference, providerData, source });
+    }
 
     if (usePostgresPayoutWrites()) {
         const found = await payoutRepository.findByReference(reference);
@@ -160,6 +169,15 @@ export const reconcileStaleWithdrawals = async ({ olderThanMinutes = 10, limit =
                 summary.reconciled += 1;
                 if (["manual_review", "amount_mismatch", "status_mismatch"].includes(result?.outcome)) summary.manualReview += 1;
             } catch (error) { summary.errors.push({ reference: row.paystackReference, message: error.message }); }
+        }
+        try {
+            const marketerSummary = await reconcileStaleMarketerPayouts({ olderThanMinutes, limit });
+            summary.checked += marketerSummary.checked;
+            summary.reconciled += marketerSummary.reconciled;
+            summary.manualReview += marketerSummary.manualReview;
+            summary.errors.push(...marketerSummary.errors);
+        } catch (err) {
+            summary.errors.push({ reference: "marketer_sweep", message: err.message });
         }
         return summary;
     }

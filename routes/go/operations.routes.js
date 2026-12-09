@@ -3,6 +3,7 @@ import multer from "multer";
 import { agentOrOperationsAuth, adminAuth } from "../../middleware/adminAuth.js";
 import { requireGoPermission } from "../../middleware/goPermissions.js";
 import * as controller from "../../controller/go/operations.controller.js";
+import { getBankList, resolveAccount } from "../../controller/wallet/bankAccount.controller.js";
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 }, fileFilter: (_req, file, cb) => {
   if (["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) return cb(null, true);
@@ -13,8 +14,12 @@ const agent = express.Router();
 agent.use(agentOrOperationsAuth);
 agent.get("/me", controller.agentMe);
 agent.get("/orders", requireGoPermission("shopping.orders.view"), controller.agentOrders);
+agent.post("/orders/batch-claim", requireGoPermission("shopping.orders.process"), controller.batchClaimOrders);
+agent.post("/orders/bulk-complete", requireGoPermission("shopping.orders.process"), controller.bulkCompleteOrders);
 agent.post("/orders/:orderId/accept", requireGoPermission("shopping.orders.process"), controller.acceptAssignment);
 agent.post("/orders/:orderId/pickup-code", requireGoPermission("shopping.pickup-code.view"), controller.pickupCode);
+agent.post("/orders/:orderId/marketer-pickup-code", requireGoPermission("shopping.pickup-code.view"), controller.marketerPickupCode);
+agent.post("/orders/:orderId/send-pickup-code-rider", requireGoPermission("shopping.pickup-code.view"), controller.sendPickupCodeToRider);
 agent.patch("/orders/:orderId/items/:itemId", requireGoPermission("shopping.items.update"), controller.updateItem);
 agent.post("/orders/:orderId/receipts", requireGoPermission("shopping.receipts.upload"), upload.single("receipt"), controller.uploadReceipt);
 agent.post("/orders/:orderId/complete", requireGoPermission("shopping.orders.process"), controller.completeOrder);
@@ -28,6 +33,18 @@ operations.post("/delivery-issues/:service/:orderId/resolve", requireGoPermissio
 operations.get("/orders/:orderId/receipts", requireGoPermission("shopping.receipts.view"), controller.orderReceipts);
 operations.post("/orders/:orderId/assign", requireGoPermission("shopping.orders.assign"), controller.assignOrder);
 operations.post("/orders/:orderId/float", requireGoPermission("shopping.float.allocate"), controller.allocateFloat);
+operations.post("/orders/:orderId/verify-payment", requireGoPermission("shopping.orders.view"), controller.verifyOrderPayment);
+operations.patch("/orders/:orderId/pickup-source", requireGoPermission("shopping.orders.process"), controller.updateOrderPickupSource);
+operations.get("/sources", requireGoPermission("shopping.orders.view"), controller.fulfillmentSources);
+operations.post("/sources", requireGoPermission("shopping.branches.manage"), controller.saveFulfillmentSourceHandler);
+operations.patch("/sources/:sourceId", requireGoPermission("shopping.branches.manage"), controller.saveFulfillmentSourceHandler);
+operations.post("/sources/bulk-assign-products", requireGoPermission("shopping.products.manage"), controller.bulkAssignSourceProducts);
+operations.get("/sources/:sourceId/ledger", requireGoPermission("shopping.orders.view"), controller.fulfillmentSourceLedger);
+operations.post("/sources/:sourceId/settle", requireGoPermission("shopping.finance.manage"), controller.settleFulfillmentSourcePayout);
+operations.get("/finance/summary", requireGoPermission("shopping.finance.manage"), controller.goFinanceSummary);
+operations.post("/finance/run-marketer-payout-sweep", requireGoPermission("shopping.finance.manage"), controller.runMarketerPayoutSweep);
+operations.get("/banks", requireGoPermission("shopping.branches.manage"), getBankList);
+operations.get("/resolve-bank-account", requireGoPermission("shopping.branches.manage"), resolveAccount);
 operations.get("/branches", requireGoPermission("shopping.orders.view"), controller.branches);
 operations.post("/branches", requireGoPermission("shopping.branches.manage"), controller.createBranch);
 operations.patch("/branches/:branchId", requireGoPermission("shopping.branches.manage"), controller.updateBranch);
@@ -42,6 +59,7 @@ operations.get("/agents", requireGoPermission("shopping.agents.manage"), control
 operations.put("/agents", requireGoPermission("shopping.agents.manage"), controller.saveAgent);
 operations.get("/pricing", requireGoPermission("shopping.branches.manage"), controller.getPricingPolicies);
 operations.put("/pricing/:service", requireGoPermission("shopping.branches.manage"), controller.savePricingPolicy);
+operations.get("/demand-alerts", requireGoPermission("shopping.orders.view"), controller.demandAlerts);
 
 const router = express.Router();
 router.use("/agent", agent);

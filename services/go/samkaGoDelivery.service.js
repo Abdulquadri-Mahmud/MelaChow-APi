@@ -43,15 +43,38 @@ const distanceKm = (a, b) => {
 
 async function loadDispatchContext(delivery) {
   if (delivery.shoppingOrderId) {
-    const order = await prisma.shoppingOrder.findUnique({ where: { id: delivery.shoppingOrderId }, include: { branch: true, items: true } });
+    const order = await prisma.shoppingOrder.findUnique({ where: { id: delivery.shoppingOrderId }, include: { branch: true, pickupSource: true, items: true } });
     if (!order || order.status !== "shopping_complete" || order.paymentStatus !== "paid") throw new Error("Shop order is not ready for dispatch.");
-    const pickup = validLocation(location({ latitude: order.branch?.latitude, longitude: order.branch?.longitude, address: order.branch?.address }), "Shop pickup");
+    const useSourcePickup =
+      order.pickupPointMode !== "branch" &&
+      order.pickupSource &&
+      Number.isFinite(Number(order.pickupSource.latitude)) &&
+      Number.isFinite(Number(order.pickupSource.longitude)) &&
+      String(order.pickupSource.address || "").trim().length > 0;
+    const pickupRaw = useSourcePickup
+      ? { latitude: order.pickupSource.latitude, longitude: order.pickupSource.longitude, address: order.pickupSource.address }
+      : { latitude: order.branch?.latitude, longitude: order.branch?.longitude, address: order.branch?.address };
+    const pickup = validLocation(location(pickupRaw), "Shop pickup");
     const dropoff = validLocation(location(order.deliveryAddress), "Shop delivery address");
-    return { order, pickup, dropoff, pickupPhone: null, dropoffPhone: order.deliveryAddress?.phone || null, items: order.items.map((item) => ({ name: item.itemName, quantity: Math.max(1, Math.ceil(Number(item.purchasedQuantity || item.requestedQuantity))), description: item.description || null })) };
+    const buyableItems = order.items.filter((item) => {
+      const snap = item.productSnapshot && typeof item.productSnapshot === "object" ? item.productSnapshot : {};
+      if (snap.customerRejected === true) return false;
+      if (item.availabilityStatus === "unavailable" && Number(item.purchasedQuantity ?? 0) === 0) return false;
+      return true;
+    });
+    return {
+      order,
+      pickup,
+      dropoff,
+      pickupPhone: useSourcePickup ? (order.pickupSource.phone || order.pickupSource.whatsappPhone || null) : null,
+      pickupBusinessName: useSourcePickup ? `${order.pickupSource.name} (MelaChow Go)` : "MelaChow Go",
+      dropoffPhone: order.deliveryAddress?.phone || null,
+      items: (buyableItems.length ? buyableItems : order.items).map((item) => ({ name: item.itemName, quantity: Math.max(1, Math.ceil(Number(item.purchasedQuantity || item.requestedQuantity))), description: item.description || null })),
+    };
   }
   const order = await prisma.parcelOrder.findUnique({ where: { id: delivery.parcelOrderId } });
   if (!order || order.paymentStatus !== "paid" || order.status !== "confirmed") throw new Error("Send order is not ready for dispatch.");
-  return { order, pickup: validLocation(location(order.pickupAddress), "Send pickup"), dropoff: validLocation(location(order.destinationAddress), "Send destination"), pickupPhone: order.senderPhone, dropoffPhone: order.recipientPhone, items: [{ name: order.parcelDescription, quantity: 1, description: `${order.parcelSize}; ${order.weightGrams}g` }] };
+  return { order, pickup: validLocation(location(order.pickupAddress), "Send pickup"), dropoff: validLocation(location(order.destinationAddress), "Send destination"), pickupPhone: order.senderPhone, pickupBusinessName: "MelaChow Go", dropoffPhone: order.recipientPhone, items: [{ name: order.parcelDescription, quantity: 1, description: `${order.parcelSize}; ${order.weightGrams}g` }] };
 }
 
 export async function queueGoSamkaDelivery(service, orderId) {
@@ -77,7 +100,7 @@ export async function dispatchGoSamkaDelivery(id) {
   const attempt = await prisma.goLogisticsDelivery.findUnique({ where: { id } });
   try {
     const context = await loadDispatchContext(attempt);
-    const basePayload = { source: SOURCE, sourceOrderId: attempt.sourceOrderId, sourceOrderReference: attempt.sourceOrderReference, pickup: context.pickup, dropoff: context.dropoff, requiredVehicleType: String(process.env.SAMKA_REQUIRED_VEHICLE_TYPE || "Motorcycle"), estimatedDistance: distanceKm(context.pickup, context.dropoff), commercialPolicyVersion: Number(process.env.SAMKA_COMMERCIAL_POLICY_VERSION || 1), currency: "NGN", pickupContactPhone: context.pickupPhone, dropoffContactPhone: context.dropoffPhone, pickupBusinessName: "MelaChow Go", items: context.items };
+    const basePayload = { source: SOURCE, sourceOrderId: attempt.sourceOrderId, sourceOrderReference: attempt.sourceOrderReference, pickup: context.pickup, dropoff: context.dropoff, requiredVehicleType: String(process.env.SAMKA_REQUIRED_VEHICLE_TYPE || "Motorcycle"), estimatedDistance: distanceKm(context.pickup, context.dropoff), commercialPolicyVersion: Number(process.env.SAMKA_COMMERCIAL_POLICY_VERSION || 1), currency: "NGN", pickupContactPhone: context.pickupPhone, dropoffContactPhone: context.dropoffPhone, pickupBusinessName: context.pickupBusinessName || "MelaChow Go", items: context.items };
     const netFee = String(process.env.SAMKA_NET_FEE_ENABLED ?? "true").toLowerCase() !== "false";
     const payload = netFee ? { ...basePayload, riderFee: Number((Number(context.order.deliveryFee) / 100).toFixed(2)) } : { ...basePayload, estimatedFee: Number((Number(context.order.deliveryFee) / 100).toFixed(2)), riderCommission: 0 };
     const result = await request(netFee ? "/api/source-deliveries/net-fee" : "/api/source-deliveries", { method: "POST", body: JSON.stringify(payload) });
@@ -97,6 +120,19 @@ export async function dispatchGoSamkaDelivery(id) {
     await prisma.goLogisticsDelivery.update({ where: { id }, data: { dispatchStatus: isFinal ? "failed" : "retry", lastError: String(error.message || "Samka dispatch failed").slice(0, 1000), nextAttemptAt: isFinal ? new Date("9999-12-31T23:59:59.999Z") : retryAt(attempt.attempts) } });
     throw error;
   }
+}
+
+export async function pushGoSamkaPickupCode({ externalDeliveryId, pickupCode, orderReference, pickupName, expiresAt }) {
+  if (!externalDeliveryId) return { delivered: 0 };
+  return request(`/api/source-deliveries/${externalDeliveryId}/pickup-code-notification?source=${SOURCE}`, {
+    method: "POST",
+    body: JSON.stringify({
+      pickupCode: String(pickupCode || ""),
+      orderReference: orderReference || null,
+      pickupName: pickupName || null,
+      expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
+    }),
+  });
 }
 
 export async function processGoSamkaLogistics(limit = 20) {
@@ -119,8 +155,9 @@ export async function processGoSamkaLogistics(limit = 20) {
       const status = Number(remote?.status) || ({ Pending: 1, SearchingForRider: 2, Assigned: 3, Accepted: 4, ArrivedAtPickup: 5, PickedUp: 6, InTransit: 7, Delivered: 8, Cancelled: 9, Failed: 10 })[remote?.status];
       if (Number.isInteger(status) && status >= 1 && status <= 10) {
         const riderId = remote?.assignedRiderId || remote?.rider?.id || null;
+        const previousExternalStatus = Number(delivery.externalStatus || 0);
         await prisma.goLogisticsDelivery.update({ where: { id: delivery.id }, data: { externalStatus: status, ...(riderId ? { assignedRiderId: String(riderId) } : {}), lastSyncedAt: new Date(), responsePayload: remote, dispatchStatus: [8, 9, 10].includes(status) ? "terminal" : "dispatched", lastError: null } });
-        await applyGoLogisticsStatus({ sourceOrderId: delivery.sourceOrderId, externalDeliveryId: delivery.externalDeliveryId, status });
+        await applyGoLogisticsStatus({ sourceOrderId: delivery.sourceOrderId, externalDeliveryId: delivery.externalDeliveryId, status, previousExternalStatus });
       }
     } catch (error) {
       failed++;

@@ -6,6 +6,7 @@ import { sendOrderNotification, sendVendorNotification } from "../notification.s
 import { registerSamkaCallHooks, terminateActiveCallsForOrder } from "../call/callSession.service.js";
 import { getPlatformConfig } from "../platformConfig.service.js";
 import { calculateDeliveryRevenueSplitKobo } from "../postgres/riderPayout.js";
+import { ensureGoLogisticsFinancialSchema } from "../go/goSchemaEnsure.js";
 
 const SOURCE_MELACHOW = "MelaChow";
 const TERMINAL_STATUSES = new Set([8, 9, 10]);
@@ -25,6 +26,13 @@ const numberFrom = (...values) => {
     if (Number.isFinite(parsed)) return parsed;
   }
   return null;
+};
+
+const moneyToKobo = (value) => {
+  if (value == null || value === "") return null;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > Number.MAX_SAFE_INTEGER / 100) return null;
+  return BigInt(Math.round(parsed * 100));
 };
 
 const locationFrom = (value = {}, fallbackAddress = "") => ({
@@ -881,6 +889,7 @@ export async function processSamkaCallback({ eventType, externalDeliveryId, sour
   const normalizedSourceId = String(sourceOrderId || "").trim();
   const goDelivery = await prisma.goLogisticsDelivery.findFirst({ where: normalizedExternalId ? { externalDeliveryId: normalizedExternalId } : { sourceOrderId: normalizedSourceId } });
   if (goDelivery) {
+    await ensureGoLogisticsFinancialSchema();
     if (normalizedSourceId && normalizedSourceId !== goDelivery.sourceOrderId) throw new Error("Samka callback source order does not match the mapped Go delivery");
     if (normalizedExternalId && normalizedExternalId !== goDelivery.externalDeliveryId) throw new Error("Samka callback delivery does not match the mapped Go delivery");
     if (eventType === "delivery.rider.location.updated") {
@@ -899,9 +908,19 @@ export async function processSamkaCallback({ eventType, externalDeliveryId, sour
     const issue = status === 9 || status === 10;
     const issueMessage = String(data.reason || data.failureReason || (status === 9 ? "Samka cancelled this delivery" : "Samka failed this delivery")).slice(0, 1000);
     const reopenIssue = issue && Number(goDelivery.externalStatus) !== status && ["refunded", "closed"].includes(goDelivery.resolutionStatus);
-    const updatedOrder = await applyGoLogisticsStatus({ sourceOrderId: goDelivery.sourceOrderId, externalDeliveryId: goDelivery.externalDeliveryId, status });
-    await prisma.goLogisticsDelivery.update({ where: { id: goDelivery.id }, data: { externalStatus: status, ...(assignedRiderId ? { assignedRiderId: String(assignedRiderId) } : {}), dispatchStatus: [8, 9, 10].includes(status) ? "terminal" : "dispatched", lastSyncedAt: new Date(), responsePayload: payload, lastError: issue ? issueMessage : null, ...(reopenIssue ? { resolutionStatus: "open", resolutionNotes: null, resolvedAt: null, resolvedBy: null } : {}) } });
-    return { goDelivery, goOrder: updatedOrder, status, statusChanged: Boolean(updatedOrder) };
+    const settlement = {};
+    if (eventType === "delivery.completed" && data.finalFee != null) {
+      const dispatchCostKobo = moneyToKobo(data.finalFee);
+      if (dispatchCostKobo == null) throw new Error("Samka completion callback contains an invalid finalFee.");
+      settlement.dispatchCostKobo = dispatchCostKobo;
+      settlement.riderEarningKobo = moneyToKobo(data.riderEarning);
+      settlement.riderCommissionKobo = moneyToKobo(data.riderCommission);
+      settlement.fleetCommissionKobo = moneyToKobo(data.fleetCommissionAmount);
+      settlement.costConfirmedAt = new Date();
+    }
+    const updatedOrder = await applyGoLogisticsStatus({ sourceOrderId: goDelivery.sourceOrderId, externalDeliveryId: goDelivery.externalDeliveryId, status, previousExternalStatus: Number(goDelivery.externalStatus || 0) });
+    const updatedGoDelivery = await prisma.goLogisticsDelivery.update({ where: { id: goDelivery.id }, data: { externalStatus: status, ...(assignedRiderId ? { assignedRiderId: String(assignedRiderId) } : {}), dispatchStatus: [8, 9, 10].includes(status) ? "terminal" : "dispatched", lastSyncedAt: new Date(), responsePayload: payload, lastError: issue ? issueMessage : null, ...settlement, ...(reopenIssue ? { resolutionStatus: "open", resolutionNotes: null, resolvedAt: null, resolvedBy: null } : {}) } });
+    return { goDelivery: updatedGoDelivery, goOrder: updatedOrder, status, statusChanged: Boolean(updatedOrder) };
   }
   const delivery = await prisma.logisticsDelivery.findFirst({
     where: normalizedExternalId ? { externalDeliveryId: normalizedExternalId } : { sourceOrderId: normalizedSourceId },

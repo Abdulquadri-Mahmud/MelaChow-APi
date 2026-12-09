@@ -1,5 +1,6 @@
 import prisma from "../../config/prisma.js";
 import { idOrLegacyWhere } from "./identity.util.js";
+import { notifyCustomerGoOrderStatus } from "./verification.service.js";
 
 async function customerIdFromToken(tokenUserId) {
   const where = idOrLegacyWhere(tokenUserId);
@@ -41,7 +42,8 @@ async function ensureCancellable(tx, service, order) {
 export async function cancelCustomerGoOrder(tokenUserId, service, orderId) {
   const customerId = await customerIdFromToken(tokenUserId);
   const model = service === "SHOP" ? "shoppingOrder" : "parcelOrder";
-  return prisma.$transaction(async (tx) => {
+  let newlyCancelledOrder = null;
+  const result = await prisma.$transaction(async (tx) => {
     if (service === "SHOP") await tx.$queryRaw`SELECT id FROM "shopping_orders" WHERE id = ${String(orderId)}::uuid FOR UPDATE`;
     else await tx.$queryRaw`SELECT id FROM "parcel_orders" WHERE id = ${String(orderId)}::uuid FOR UPDATE`;
     const order = await tx[model].findFirst({ where: { id: String(orderId), customerId }, ...(service === "SHOP" ? { include: { items: true, receipts: true, floats: true } } : {}) });
@@ -79,6 +81,18 @@ export async function cancelCustomerGoOrder(tokenUserId, service, orderId) {
     }
     await tx.goVerificationCode.updateMany({ where: { sourceOrderId: order.id, verifiedAt: null, revokedAt: null }, data: { revokedAt: new Date() } });
     await tx.goAuditEvent.create({ data: { actorId: customerId, actorRole: "customer", action: `go.${service.toLowerCase()}_order.cancelled`, entityType: service === "SHOP" ? "ShoppingOrder" : "ParcelOrder", entityId: order.id, details: { orderReference: order.orderReference, refundKobo: String(refundAmount), verifiedSpendKobo: String(spent), refundChannel: refundAmount > 0n ? "wallet" : null } } });
+    newlyCancelledOrder = updated;
     return { order: updated, refund };
   }, { isolationLevel: "Serializable" });
+
+  if (newlyCancelledOrder?.customerId) {
+    notifyCustomerGoOrderStatus({
+      customerId: newlyCancelledOrder.customerId,
+      orderId: newlyCancelledOrder.id,
+      orderReference: newlyCancelledOrder.orderReference,
+      service: String(service || "SHOP").toUpperCase(),
+      status: "cancelled",
+    });
+  }
+  return result;
 }

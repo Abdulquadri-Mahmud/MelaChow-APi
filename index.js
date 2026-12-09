@@ -72,7 +72,7 @@ import { retryPendingRiderAssignments } from "./jobs/riderAssignmentRetry.job.js
 import cron from "node-cron";
 import { assertSamkaSchemaReady, processSamkaLogistics, usesSamkaLogistics } from "./services/logistics/samkaLogistics.service.js";
 import { reconcileStaleWithdrawals } from "./services/transferReconciliation.service.js";
-import { RIDER_SWEEP_CRON, VENDOR_SWEEP_CRON } from "./config/payouts.js";
+import { RIDER_SWEEP_CRON, VENDOR_SWEEP_CRON, MARKETER_SWEEP_CRON } from "./config/payouts.js";
 import { releaseExpiredOptionStockReservations, releaseExpiredPortionStockReservations } from "./services/optionStock.service.js";
 import { cancelStalePostgresOrders } from "./jobs/postgresOrderTimeout.job.js";
 import { shutdownPostHog } from "./services/analytics/posthog.service.js";
@@ -224,17 +224,21 @@ app.use((req, res, next) => {
 // All other routes keep the strict 10kb limit.
 app.use((req, res, next) => {
     if (req.path === '/api/orders/webhook' || req.path.startsWith('/api/integrations/logistics/')) return next();
+    const isGoRoute = req.path.startsWith('/api/go');
     const isOrderRoute =
         req.path.startsWith('/api/orders') ||
         req.path.startsWith('/v1/cart');
-    express.json({ limit: isOrderRoute ? '100kb' : '10kb' })(req, res, next);
+    const limit = isGoRoute ? '12mb' : isOrderRoute ? '100kb' : '10kb';
+    express.json({ limit })(req, res, next);
 });
 app.use((req, res, next) => {
     if (req.path === '/api/orders/webhook' || req.path.startsWith('/api/integrations/logistics/')) return next();
+    const isGoRoute = req.path.startsWith('/api/go');
     const isOrderRoute =
         req.path.startsWith('/api/orders') ||
         req.path.startsWith('/v1/cart');
-    express.urlencoded({ extended: true, limit: isOrderRoute ? '100kb' : '10kb' })(req, res, next);
+    const limit = isGoRoute ? '12mb' : isOrderRoute ? '100kb' : '10kb';
+    express.urlencoded({ extended: true, limit })(req, res, next);
 });
 app.use(cookieParser()); // Parse cookies
 // Manual sanitization Ã¢â‚¬â€ avoids express-mongo-sanitize's req.query getter conflict
@@ -712,7 +716,16 @@ const startServer = async () => {
         { scheduled: true }
     );
 
-    console.log(`Scheduled payout crons registered (RIDER_SWEEP_CRON: ${RIDER_SWEEP_CRON}, VENDOR_SWEEP_CRON: ${VENDOR_SWEEP_CRON})`);
+    cron.schedule(
+        MARKETER_SWEEP_CRON,
+        async () => {
+            console.log("[CRON] Partnered marketer payout sweep triggered (06:30 UTC / 7:30 AM WAT)...");
+            await triggerScheduledPayouts("marketer");
+        },
+        { scheduled: true }
+    );
+
+    console.log(`Scheduled payout crons registered (RIDER_SWEEP_CRON: ${RIDER_SWEEP_CRON}, VENDOR_SWEEP_CRON: ${VENDOR_SWEEP_CRON}, MARKETER_SWEEP_CRON: ${MARKETER_SWEEP_CRON})`);
 
     cron.schedule(
         "*/5 * * * *",
