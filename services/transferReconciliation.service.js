@@ -7,6 +7,7 @@ import { usePostgresPayoutWrites } from "./postgres/compat.js";
 import { payoutRepository } from "./postgres/payout.repository.js";
 import {
     MARKETER_AUTO_PAYOUT_PREFIX,
+    MARKETER_MANUAL_PAYOUT_PREFIX,
     applyMarketerTransferOutcome,
     reconcileStaleMarketerPayouts,
 } from "./go/marketerAutoPayout.service.js";
@@ -47,7 +48,10 @@ export const applyTransferOutcome = async ({ reference, providerData, source = "
     const providerStatus = String(providerData?.status || "").toLowerCase();
     if (!providerStatus) throw new Error("Transfer outcome is missing a provider status");
 
-    if (String(reference).startsWith(MARKETER_AUTO_PAYOUT_PREFIX)) {
+    if (
+        String(reference).startsWith(MARKETER_AUTO_PAYOUT_PREFIX) ||
+        String(reference).startsWith(MARKETER_MANUAL_PAYOUT_PREFIX)
+    ) {
         return applyMarketerTransferOutcome({ reference, providerData, source });
     }
 
@@ -156,6 +160,18 @@ export const reconcileWithdrawal = async ({ id, reference, source = "manual" }) 
     });
 };
 
+const reconcileMarketerPayouts = async (summary, { olderThanMinutes, limit }) => {
+      try {
+          const marketerSummary = await reconcileStaleMarketerPayouts({ olderThanMinutes, limit });
+          summary.checked += marketerSummary.checked;
+          summary.reconciled += marketerSummary.reconciled;
+          summary.manualReview += marketerSummary.manualReview;
+          summary.errors.push(...marketerSummary.errors);
+      } catch (error) {
+          summary.errors.push({ reference: "marketer_sweep", message: error.message });
+      }
+};
+
 export const reconcileStaleWithdrawals = async ({ olderThanMinutes = 10, limit = 100 } = {}) => {
     const cutoff = new Date(Date.now() - olderThanMinutes * 60 * 1000);
     const query = { status: { $in: ["pending", "processing"] }, updatedAt: { $lte: cutoff } };
@@ -170,15 +186,7 @@ export const reconcileStaleWithdrawals = async ({ olderThanMinutes = 10, limit =
                 if (["manual_review", "amount_mismatch", "status_mismatch"].includes(result?.outcome)) summary.manualReview += 1;
             } catch (error) { summary.errors.push({ reference: row.paystackReference, message: error.message }); }
         }
-        try {
-            const marketerSummary = await reconcileStaleMarketerPayouts({ olderThanMinutes, limit });
-            summary.checked += marketerSummary.checked;
-            summary.reconciled += marketerSummary.reconciled;
-            summary.manualReview += marketerSummary.manualReview;
-            summary.errors.push(...marketerSummary.errors);
-        } catch (err) {
-            summary.errors.push({ reference: "marketer_sweep", message: err.message });
-        }
+        await reconcileMarketerPayouts(summary, { olderThanMinutes, limit });
         return summary;
     }
     const [vendorRows, riderRows] = await Promise.all([
@@ -198,5 +206,6 @@ export const reconcileStaleWithdrawals = async ({ olderThanMinutes = 10, limit =
             summary.errors.push({ reference: row.paystackReference, message: error.message });
         }
     }
+    await reconcileMarketerPayouts(summary, { olderThanMinutes, limit });
     return summary;
 };

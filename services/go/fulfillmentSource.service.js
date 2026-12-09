@@ -3,6 +3,7 @@ import prisma from "../../config/prisma.js";
 import { ensureGoFulfillmentSchema } from "./goSchemaEnsure.js";
 import { createTransferRecipient } from "../paystackTransfer.service.js";
 import { calculateGoDeliveryMarginKobo } from "./samkaSettlement.js";
+import { initiateManualMarketerPayout, verifyMarketerPayout } from "./marketerAutoPayout.service.js";
 
 const VALID_SOURCE_TYPES = new Set(["market", "marketer", "warehouse", "supermarket"]);
 const VALID_STORE_CATEGORIES = new Set(["local_market", "groceries", "supermarket", "pharmacy", "gadgets", "warehouse"]);
@@ -386,58 +387,78 @@ export async function listSourceLedger(sourceId, limit = 60) {
   return { source, entries };
 }
 
-export async function settleSourcePayout(identity, sourceId, { amountKobo = null, reference = "", notes = "" } = {}) {
+export async function listAllSourceLedger({ branchId = null, days = 90, page = 1, limit = 50, search = "" } = {}) {
   await ensureGoFulfillmentSchema();
-  const actorId = await resolveAdminId(identity);
-  return prisma.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM "go_fulfillment_sources" WHERE id = ${String(sourceId)}::uuid FOR UPDATE`;
-    const source = await tx.goFulfillmentSource.findUnique({ where: { id: String(sourceId) } });
-    if (!source) throw Object.assign(new Error("Fulfillment source not found."), { statusCode: 404 });
-    if (!PAYABLE_SOURCE_TYPES.has(source.sourceType)) {
-      throw Object.assign(new Error("Internal warehouses do not require external payouts."), { statusCode: 409 });
-    }
-    const available = source.availableBalanceKobo || 0n;
-    if (available <= 0n) {
-      throw Object.assign(new Error("No available balance to settle for this marketer."), { statusCode: 409 });
-    }
-    const payoutAmount = amountKobo !== null && amountKobo !== undefined && amountKobo !== ""
-      ? BigInt(String(amountKobo))
-      : available;
-    if (payoutAmount <= 0n || payoutAmount > available) {
-      throw Object.assign(new Error("Payout amount must be between ₦1 and the available balance."), { statusCode: 400 });
-    }
+  const windowDays = Math.min(365, Math.max(1, Number(days) || 90));
+  const pageSize = Math.min(200, Math.max(1, Number.parseInt(limit, 10) || 50));
+  const requestedPage = Math.max(1, Number.parseInt(page, 10) || 1);
+  const since = new Date(Date.now() - windowDays * 24 * 60 * 60_000);
+  const sources = await prisma.goFulfillmentSource.findMany({
+    where: branchId ? { branchId: String(branchId) } : {},
+    select: { id: true, name: true },
+  });
+  const sourceIds = sources.map((source) => source.id);
+  if (sourceIds.length === 0) return { entries: [], total: 0, page: 1, pageSize };
 
-    const ref = String(reference || "").trim() || `SRC_PAYOUT_${source.id.slice(0, 8).toUpperCase()}_${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
-    const updatedSource = await tx.goFulfillmentSource.update({
-      where: { id: source.id },
-      data: {
-        availableBalanceKobo: { decrement: payoutAmount },
-        totalPaidOutKobo: { increment: payoutAmount },
+  const query = String(search || "").trim();
+  const matchingSourceIds = query
+    ? sources.filter((source) => source.name.toLowerCase().includes(query.toLowerCase())).map((source) => source.id)
+    : [];
+  const where = {
+    sourceId: { in: sourceIds },
+    createdAt: { gte: since },
+    ...(query
+      ? {
+          OR: [
+            { entryType: { contains: query, mode: "insensitive" } },
+            { status: { contains: query, mode: "insensitive" } },
+            { reference: { contains: query, mode: "insensitive" } },
+            { notes: { contains: query, mode: "insensitive" } },
+            { shoppingOrder: { is: { orderReference: { contains: query, mode: "insensitive" } } } },
+            ...(matchingSourceIds.length > 0 ? [{ sourceId: { in: matchingSourceIds } }] : []),
+          ],
+        }
+      : {}),
+  };
+  const total = await prisma.goSourceLedgerEntry.count({ where });
+  const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  const currentPage = Math.min(requestedPage, pageCount);
+  const entries = await prisma.goSourceLedgerEntry.findMany({
+    where,
+    include: {
+      source: {
+        select: {
+          id: true,
+          name: true,
+          sourceType: true,
+          contactName: true,
+          bankName: true,
+          bankAccountNumber: true,
+          bankAccountName: true,
+          bankCode: true,
+          pendingBalanceKobo: true,
+          availableBalanceKobo: true,
+          totalPaidOutKobo: true,
+          autoPayoutEnabled: true,
+          branch: { select: { id: true, name: true } },
+        },
       },
-    });
-    const entry = await tx.goSourceLedgerEntry.create({
-      data: {
-        sourceId: source.id,
-        entryType: "payout_settled",
-        amountKobo: payoutAmount,
-        status: "settled",
-        reference: ref,
-        notes: String(notes || `Bank settlement to ${source.bankName || "marketer bank"} ${source.bankAccountNumber || ""}`).trim().slice(0, 500),
-        createdBy: actorId,
-      },
-    });
-    await tx.goAuditEvent.create({
-      data: {
-        actorId,
-        actorRole: String(identity?.role || "admin"),
-        action: "go.fulfillment_source.payout_settled",
-        entityType: "GoFulfillmentSource",
-        entityId: source.id,
-        details: { payoutAmountKobo: String(payoutAmount), reference: ref, remainingAvailableKobo: String(updatedSource.availableBalanceKobo) },
-      },
-    });
-    return { source: updatedSource, entry };
-  }, { isolationLevel: "Serializable", maxWait: 10000, timeout: 20000 });
+      shoppingOrder: { select: { id: true, orderReference: true, status: true, createdAt: true } },
+    },
+    orderBy: { createdAt: "desc" },
+    skip: (currentPage - 1) * pageSize,
+    take: pageSize,
+  });
+  return { entries, total, page: currentPage, pageSize };
+}
+
+export async function initiateSourcePayout(identity, sourceId, { amountKobo = null, notes = "" } = {}) {
+  const actorId = await resolveAdminId(identity);
+  return initiateManualMarketerPayout(sourceId, { amountKobo, notes, actorId });
+}
+
+export async function verifySourcePayout(sourceId, entryId) {
+  return verifyMarketerPayout(sourceId, entryId);
 }
 
 /**

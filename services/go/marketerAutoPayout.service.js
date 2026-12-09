@@ -14,6 +14,8 @@ const TERMINAL_FAILURES = new Set(["failed", "reversed"]);
 const IN_FLIGHT = new Set(["pending", "processing", "otp"]);
 
 export const MARKETER_AUTO_PAYOUT_PREFIX = "AUTO_MARKETER_";
+export const MARKETER_MANUAL_PAYOUT_PREFIX = "MANUAL_MARKETER_";
+const SOURCE_PAYOUT_TYPES = ["payout_auto", "payout_manual"];
 
 const providerFailureReason = (data) =>
   String(
@@ -127,8 +129,8 @@ export async function processMarketerPayout(sourceId, { actorId = null, triggerS
   const inFlight = await prisma.goSourceLedgerEntry.findFirst({
     where: {
       sourceId: source.id,
-      entryType: "payout_auto",
-      status: { in: ["pending", "processing"] },
+      entryType: { in: SOURCE_PAYOUT_TYPES },
+      status: { in: ["pending", "processing", "manual_review"] },
     },
     select: { id: true, reference: true },
   });
@@ -136,40 +138,99 @@ export async function processMarketerPayout(sourceId, { actorId = null, triggerS
     return { skipped: true, reason: `in-flight payout already exists (${inFlight.reference})` };
   }
 
+  return submitMarketerPayoutTransfer(source, amountKobo, { actorId, triggerSource, payoutKind: "auto" });
+}
+
+export async function initiateManualMarketerPayout(sourceId, { amountKobo = null, notes = "", actorId = null } = {}) {
+  await ensureGoFulfillmentSchema();
+  const source = await prisma.goFulfillmentSource.findUnique({ where: { id: String(sourceId) } });
+  if (!source) throw Object.assign(new Error("Fulfillment source not found."), { statusCode: 404 });
+  if (!PAYABLE_SOURCE_TYPES.has(source.sourceType)) {
+    throw Object.assign(new Error("Internal warehouses do not require external payouts."), { statusCode: 409 });
+  }
+
+  const availableKobo = source.availableBalanceKobo || 0n;
+  if (availableKobo <= 0n) {
+    throw Object.assign(new Error("No available balance to pay for this store."), { statusCode: 409 });
+  }
+
+  let payoutAmount;
+  try {
+    payoutAmount = amountKobo === null || amountKobo === undefined || amountKobo === ""
+      ? availableKobo
+      : BigInt(String(amountKobo));
+  } catch {
+    throw Object.assign(new Error("Payout amount must be a valid whole number of kobo."), { statusCode: 400 });
+  }
+  if (payoutAmount < 100n || payoutAmount > availableKobo) {
+    throw Object.assign(new Error("Payout amount must be between ₦1 and the available balance."), { statusCode: 400 });
+  }
+  if (payoutAmount > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw Object.assign(new Error("Payout amount exceeds Paystack's supported amount range."), { statusCode: 400 });
+  }
+
+  const result = await submitMarketerPayoutTransfer(source, payoutAmount, {
+    actorId,
+    triggerSource: "finance_admin",
+    payoutKind: "manual",
+    notes,
+  });
+  if (result.skipped) {
+    throw Object.assign(new Error(result.reason), { statusCode: 409 });
+  }
+  return result;
+}
+
+async function submitMarketerPayoutTransfer(source, amountKobo, {
+  actorId = null,
+  triggerSource = "scheduled",
+  payoutKind = "auto",
+  notes = "",
+} = {}) {
+  const isManual = payoutKind === "manual";
+  const entryType = isManual ? "payout_manual" : "payout_auto";
+  const referencePrefix = isManual ? MARKETER_MANUAL_PAYOUT_PREFIX : MARKETER_AUTO_PAYOUT_PREFIX;
   let recipientCode = String(source.paystackRecipientCode || "").trim();
   if (!recipientCode) {
     try {
       recipientCode = await ensureMarketerRecipientCode(source);
-    } catch (recErr) {
-      return {
-        skipped: true,
-        reason: `could not register Paystack transfer recipient: ${recErr?.response?.data?.message || recErr.message}`,
-      };
+    } catch (error) {
+      const message = `Could not register Paystack transfer recipient: ${error?.response?.data?.message || error.message}`;
+      if (!isManual) return { skipped: true, reason: message };
+      throw Object.assign(new Error(message), { statusCode: 502 });
     }
   }
   if (!recipientCode) {
-    return { skipped: true, reason: "verified bank account details missing" };
+    const reason = "Verified bank account details are missing.";
+    if (!isManual) return { skipped: true, reason };
+    throw Object.assign(new Error(reason), { statusCode: 409 });
   }
 
   const localBypass =
     process.env.NODE_ENV !== "production" && process.env.LOCAL_VENDOR_PAYOUT_BYPASS === "true";
-
   if (!localBypass) {
-    const { sufficient } = await checkPaystackBalance(Number(amountKobo));
-    if (!sufficient) {
-      throw new Error("Insufficient Paystack platform balance");
+    let balance;
+    try {
+      balance = await checkPaystackBalance(Number(amountKobo));
+    } catch (error) {
+      if (!isManual) throw error;
+      throw Object.assign(new Error("Could not verify Paystack balance. No payout was submitted."), { statusCode: 503 });
+    }
+    if (!balance.sufficient) {
+      const error = new Error("Insufficient Paystack platform balance. No payout was submitted.");
+      if (!isManual) throw error;
+      throw Object.assign(error, { statusCode: 409 });
     }
   }
 
-  const reference = `${MARKETER_AUTO_PAYOUT_PREFIX}${randomUUID().replace(/-/g, "").toUpperCase()}`;
-
-  // Step 1: Atomically lock source row, verify balance & no in-flight payout, deduct availableBalanceKobo
+  const amountNaira = Number(amountKobo) / 100;
+  const reference = `${referencePrefix}${randomUUID().replace(/-/g, "").toUpperCase()}`;
   const reserved = await prisma.$transaction(
     async (tx) => {
       await tx.$queryRaw`SELECT id FROM "go_fulfillment_sources" WHERE id = ${source.id}::uuid FOR UPDATE`;
-
       const fresh = await tx.goFulfillmentSource.findUnique({ where: { id: source.id } });
-      if (!fresh || !fresh.isActive) return { error: "marketer source unavailable" };
+      if (!fresh || (!isManual && !fresh.isActive)) return { error: "marketer source unavailable" };
+      if (!PAYABLE_SOURCE_TYPES.has(fresh.sourceType)) return { error: "source is not eligible for external payouts" };
       if ((fresh.availableBalanceKobo || 0n) < amountKobo) {
         return { error: "available balance changed before reservation" };
       }
@@ -177,31 +238,33 @@ export async function processMarketerPayout(sourceId, { actorId = null, triggerS
       const active = await tx.goSourceLedgerEntry.findFirst({
         where: {
           sourceId: source.id,
-          entryType: "payout_auto",
-          status: { in: ["pending", "processing"] },
+          entryType: { in: SOURCE_PAYOUT_TYPES },
+          status: { in: ["pending", "processing", "manual_review"] },
         },
         select: { id: true },
       });
-      if (active) return { error: "in-flight payout already exists" };
+      if (active) return { error: "another payout is pending or requires manual review" };
 
       await tx.goFulfillmentSource.update({
         where: { id: source.id },
         data: {
           availableBalanceKobo: { decrement: amountKobo },
-          lastAutoPayoutAt: new Date(),
-          lastAutoPayoutStatus: "processing",
+          ...(!isManual ? { lastAutoPayoutAt: new Date(), lastAutoPayoutStatus: "processing" } : {}),
         },
       });
 
       const entry = await tx.goSourceLedgerEntry.create({
         data: {
           sourceId: source.id,
-          entryType: "payout_auto",
+          entryType,
           amountKobo,
           status: "processing",
           reference,
           providerStatus: "pending",
-          notes: `T+1 auto-payout (${triggerSource}) to ${fresh.bankName || "bank"} ${fresh.bankAccountNumber || ""}`.trim().slice(0, 500),
+          notes: (isManual
+            ? `Finance-triggered Paystack payout to ${fresh.bankName || "bank"} ${fresh.bankAccountNumber || ""}${notes ? ` · ${String(notes).trim()}` : ""}`
+            : `T+1 auto-payout (${triggerSource}) to ${fresh.bankName || "bank"} ${fresh.bankAccountNumber || ""}`
+          ).trim().slice(0, 500),
           createdBy: actorId || null,
         },
       });
@@ -210,16 +273,12 @@ export async function processMarketerPayout(sourceId, { actorId = null, triggerS
         data: {
           actorId: actorId || null,
           actorRole: actorId ? "finance-admin" : "system",
-          action: "go.fulfillment_source.auto_payout_initiated",
+          action: isManual
+            ? "go.fulfillment_source.manual_payout_initiated"
+            : "go.fulfillment_source.auto_payout_initiated",
           entityType: "GoFulfillmentSource",
           entityId: source.id,
-          details: {
-            reference,
-            amountKobo: String(amountKobo),
-            amountNaira: requestedAmountNaira,
-            triggerSource,
-            recipientCode,
-          },
+          details: { reference, amountKobo: String(amountKobo), amountNaira, triggerSource },
         },
       });
 
@@ -227,66 +286,56 @@ export async function processMarketerPayout(sourceId, { actorId = null, triggerS
     },
     { isolationLevel: "Serializable", maxWait: 10000, timeout: 20000 }
   );
-
   if (reserved.error) {
-    return { skipped: true, reason: reserved.error };
+    if (!isManual) return { skipped: true, reason: reserved.error };
+    throw Object.assign(new Error(reserved.error), { statusCode: 409 });
   }
 
   if (localBypass) {
-    await prisma.goSourceLedgerEntry.update({
+    const entry = await prisma.goSourceLedgerEntry.update({
       where: { reference },
-      data: {
-        transferCode: `local_${reference}`,
-        providerStatus: "local_test",
-      },
+      data: { transferCode: `local_${reference}`, providerStatus: "local_test" },
     });
-    return {
-      success: true,
-      reference,
-      amount: requestedAmountNaira,
-      amountKobo: Number(amountKobo),
-      localBypass: true,
-    };
+    return { success: true, reference, amountNaira, amountKobo: Number(amountKobo), localBypass: true, entry };
   }
 
-  // Step 2: Initiate Paystack Transfer
   try {
     const provider = await initiatePaystackTransfer({
       recipientCode,
       amountKobo: Number(amountKobo),
       reference,
-      reason: `MelaChow Go T+1 auto-payout — ${source.name}`,
+      reason: `MelaChow Go ${isManual ? "finance" : "T+1"} payout — ${source.name}`,
     });
-
-    await prisma.goSourceLedgerEntry.update({
+    const entry = await prisma.goSourceLedgerEntry.update({
       where: { reference },
       data: {
         transferCode: provider.transferCode || "",
         providerStatus: provider.status || "pending",
       },
     });
-
-    console.log(
-      `✅ [MarketerAutoPayout] Initiated ${source.name} (${source.id}) | ₦${requestedAmountNaira.toLocaleString("en-NG")} | ref: ${reference}`
-    );
+    console.log(`✅ [MarketerPayout] Submitted ${source.name} | ₦${amountNaira.toLocaleString("en-NG")} | ref: ${reference}`);
     return {
       success: true,
       reference,
       transferCode: provider.transferCode,
-      amount: requestedAmountNaira,
+      amountNaira,
       amountKobo: Number(amountKobo),
+      status: entry.status,
+      providerStatus: entry.providerStatus,
+      entry,
     };
   } catch (error) {
     const definitive = error.response && error.response.status >= 400 && error.response.status < 500;
     const reason = String(error.response?.data?.message || error.message || "Paystack transfer error").slice(0, 500);
-
     if (definitive) {
-      await restoreFailedMarketerPayout(reference, "failed", reason);
-      console.error(`❌ [MarketerAutoPayout] Paystack rejected ${reference} for ${source.name}: ${reason}`);
-      throw error;
+      await restoreFailedMarketerPayout(reference, "failed", reason, {
+        transferCode: error.response?.data?.data?.transfer_code,
+      });
+      console.error(`❌ [MarketerPayout] Paystack rejected ${reference} for ${source.name}: ${reason}`);
+      if (!isManual) throw error;
+      throw Object.assign(new Error(`Paystack rejected the transfer: ${reason}. The balance was restored.`), { statusCode: 502 });
     }
 
-    // Uncertain outcome (timeout / 5xx): keep funds reserved until reconciliation verifies with Paystack
     await prisma.goSourceLedgerEntry.update({
       where: { reference },
       data: {
@@ -294,27 +343,82 @@ export async function processMarketerPayout(sourceId, { actorId = null, triggerS
         failureReason: `Submission uncertain: ${reason}`.slice(0, 500),
       },
     });
-    console.error(`⚠️ [MarketerAutoPayout] Uncertain outcome for ${reference}; queued for reconciliation.`);
-    return { success: true, uncertain: true, reference, amountKobo: Number(amountKobo) };
+    console.error(`⚠️ [MarketerPayout] Uncertain submission for ${reference}; funds remain reserved for verification.`);
+    return { success: true, uncertain: true, reference, amountKobo: Number(amountKobo), status: "processing" };
   }
 }
 
-async function restoreFailedMarketerPayout(reference, finalStatus, reason) {
+async function restoreFailedMarketerPayout(reference, finalStatus, reason, { transferCode = "" } = {}) {
   return prisma.$transaction(
     async (tx) => {
       const entry = await tx.goSourceLedgerEntry.findUnique({ where: { reference } });
       if (!entry) return null;
-      if (entry.status === "failed" || entry.status === "reversed" || entry.status === "settled") {
+      if (entry.status === "reversed") {
         return entry;
       }
+      if (entry.status === "failed" && finalStatus !== "reversed") return entry;
 
       await tx.$queryRaw`SELECT id FROM "go_fulfillment_sources" WHERE id = ${entry.sourceId}::uuid FOR UPDATE`;
+
+      const wasSettled = entry.status === "settled";
+      if (wasSettled && finalStatus !== "reversed") {
+        const conflict = await tx.goSourceLedgerEntry.update({
+          where: { id: entry.id },
+          data: {
+            status: "manual_review",
+            providerStatus: finalStatus,
+            transferCode: String(transferCode || entry.transferCode || ""),
+            failureReason: `Paystack reported ${finalStatus} after this payout was recorded as successful. No balance was changed.`,
+          },
+        });
+        if (entry.entryType === "payout_auto") {
+          await tx.goFulfillmentSource.update({
+            where: { id: entry.sourceId },
+            data: { lastAutoPayoutStatus: "manual_review" },
+          });
+        }
+        await tx.goAuditEvent.create({
+          data: {
+            actorId: null,
+            actorRole: "system",
+            action: "go.fulfillment_source.payout_status_conflict",
+            entityType: "GoFulfillmentSource",
+            entityId: entry.sourceId,
+            details: { reference, previousStatus: "settled", providerStatus: finalStatus, amountKobo: String(entry.amountKobo) },
+          },
+        });
+        return conflict;
+      }
+
+      if (entry.status === "failed" && finalStatus === "reversed") {
+        const updated = await tx.goSourceLedgerEntry.update({
+          where: { id: entry.id },
+          data: {
+            status: "reversed",
+            providerStatus: "reversed",
+            transferCode: String(transferCode || entry.transferCode || ""),
+            failureReason: String(reason || "Transfer reversed").slice(0, 500),
+          },
+        });
+        await tx.goAuditEvent.create({
+          data: {
+            actorId: null,
+            actorRole: "system",
+            action: "go.fulfillment_source.payout_reversed_after_failure",
+            entityType: "GoFulfillmentSource",
+            entityId: entry.sourceId,
+            details: { reference, amountKobo: String(entry.amountKobo), reason },
+          },
+        });
+        return updated;
+      }
 
       await tx.goFulfillmentSource.update({
         where: { id: entry.sourceId },
         data: {
           availableBalanceKobo: { increment: entry.amountKobo },
-          lastAutoPayoutStatus: finalStatus,
+          ...(wasSettled ? { totalPaidOutKobo: { decrement: entry.amountKobo } } : {}),
+          ...(entry.entryType === "payout_auto" ? { lastAutoPayoutStatus: finalStatus } : {}),
         },
       });
 
@@ -323,6 +427,7 @@ async function restoreFailedMarketerPayout(reference, finalStatus, reason) {
         data: {
           status: finalStatus,
           providerStatus: finalStatus,
+          transferCode: String(transferCode || entry.transferCode || ""),
           failureReason: String(reason || "Transfer failed").slice(0, 500),
           notes: `${entry.notes} | ${finalStatus.toUpperCase()}: ${String(reason || "Funds restored").slice(0, 200)}`.slice(0, 500),
         },
@@ -332,7 +437,11 @@ async function restoreFailedMarketerPayout(reference, finalStatus, reason) {
         data: {
           actorId: null,
           actorRole: "system",
-          action: "go.fulfillment_source.auto_payout_restored",
+          action: entry.entryType === "payout_auto"
+            ? "go.fulfillment_source.auto_payout_restored"
+            : finalStatus === "reversed"
+              ? "go.fulfillment_source.manual_payout_reversed"
+              : "go.fulfillment_source.manual_payout_failed",
           entityType: "GoFulfillmentSource",
           entityId: entry.sourceId,
           details: { reference, finalStatus, amountKobo: String(entry.amountKobo), reason },
@@ -345,8 +454,64 @@ async function restoreFailedMarketerPayout(reference, finalStatus, reason) {
   );
 }
 
+const payoutProviderMismatch = (entry, reference, providerData) => {
+  if (String(providerData?.reference || "") !== String(reference)) {
+    return "Paystack reference is missing or does not match the ledger reference.";
+  }
+  const amountText = String(providerData?.amount ?? "");
+  if (!/^\d+$/.test(amountText)) {
+    return "Paystack did not return a valid transfer amount.";
+  }
+  if (BigInt(amountText) !== BigInt(entry.amountKobo)) {
+    return `Paystack amount mismatch: expected ${entry.amountKobo} kobo, received ${amountText} kobo.`;
+  }
+  if (String(providerData?.currency || "").toUpperCase() !== "NGN") {
+    return "Paystack currency is missing or is not NGN.";
+  }
+  return "";
+};
+
+async function markPayoutManualReview(entry, providerData, reason) {
+  return prisma.$transaction(
+    async (tx) => {
+      const fresh = await tx.goSourceLedgerEntry.findUnique({ where: { id: entry.id } });
+      if (!fresh) return { found: false };
+      const terminalStatus = ["failed", "reversed"].includes(fresh.status)
+        ? fresh.status
+        : "manual_review";
+      const updated = await tx.goSourceLedgerEntry.update({
+        where: { id: fresh.id },
+        data: {
+          status: terminalStatus,
+          providerStatus: String(providerData?.status || fresh.providerStatus || ""),
+          transferCode: String(providerData?.transfer_code || fresh.transferCode || ""),
+          failureReason: `PAYSTACK VERIFICATION REVIEW: ${reason}`.slice(0, 500),
+        },
+      });
+      await tx.goAuditEvent.create({
+        data: {
+          actorId: null,
+          actorRole: "system",
+          action: "go.fulfillment_source.payout_verification_review",
+          entityType: "GoFulfillmentSource",
+          entityId: fresh.sourceId,
+          details: { reference: fresh.reference, amountKobo: String(fresh.amountKobo), reason },
+        },
+      });
+      if (fresh.entryType === "payout_auto") {
+        await tx.goFulfillmentSource.update({
+          where: { id: fresh.sourceId },
+          data: { lastAutoPayoutStatus: "manual_review" },
+        });
+      }
+      return { found: true, type: "marketer", outcome: "manual_review", entry: updated };
+    },
+    { isolationLevel: "Serializable", maxWait: 10000, timeout: 20000 }
+  );
+}
+
 /**
- * Applies Paystack webhook / verification outcome for AUTO_MARKETER_* transfers.
+ * Applies Paystack webhook / verification outcomes for Go source payouts.
  * Idempotent for transfer.success, transfer.failed, and transfer.reversed.
  */
 export async function applyMarketerTransferOutcome({ reference, providerData, source = "webhook" }) {
@@ -357,7 +522,14 @@ export async function applyMarketerTransferOutcome({ reference, providerData, so
   if (!entry) return { found: false, reference };
 
   const providerStatus = String(providerData?.status || "").toLowerCase();
-  if (!providerStatus) return { found: true, type: "marketer", outcome: "ignored" };
+  if (!providerStatus) {
+    return markPayoutManualReview(entry, providerData, "Paystack returned a transfer without a status.");
+  }
+
+  if (providerStatus === "success" || TERMINAL_FAILURES.has(providerStatus)) {
+    const mismatch = payoutProviderMismatch(entry, reference, providerData);
+    if (mismatch) return markPayoutManualReview(entry, providerData, mismatch);
+  }
 
   if (providerStatus === "success") {
     const result = await prisma.$transaction(
@@ -371,8 +543,26 @@ export async function applyMarketerTransferOutcome({ reference, providerData, so
           await tx.goSourceLedgerEntry.update({
             where: { id: fresh.id },
             data: {
+              status: "manual_review",
               providerStatus: "success",
+              transferCode: String(providerData?.transfer_code || fresh.transferCode || ""),
               failureReason: "CRITICAL: Paystack reported success after local funds were restored",
+            },
+          });
+          if (fresh.entryType === "payout_auto") {
+            await tx.goFulfillmentSource.update({
+              where: { id: fresh.sourceId },
+              data: { lastAutoPayoutStatus: "manual_review" },
+            });
+          }
+          await tx.goAuditEvent.create({
+            data: {
+              actorId: null,
+              actorRole: "system",
+              action: "go.fulfillment_source.payout_success_after_restore",
+              entityType: "GoFulfillmentSource",
+              entityId: fresh.sourceId,
+              details: { reference, amountKobo: String(fresh.amountKobo), source },
             },
           });
           return { found: true, type: "marketer", outcome: "manual_review" };
@@ -384,7 +574,7 @@ export async function applyMarketerTransferOutcome({ reference, providerData, so
           where: { id: fresh.sourceId },
           data: {
             totalPaidOutKobo: { increment: fresh.amountKobo },
-            lastAutoPayoutStatus: "settled",
+            ...(fresh.entryType === "payout_auto" ? { lastAutoPayoutStatus: "settled" } : {}),
           },
         });
 
@@ -402,7 +592,9 @@ export async function applyMarketerTransferOutcome({ reference, providerData, so
           data: {
             actorId: null,
             actorRole: "system",
-            action: "go.fulfillment_source.auto_payout_settled",
+            action: fresh.entryType === "payout_auto"
+              ? "go.fulfillment_source.auto_payout_settled"
+              : "go.fulfillment_source.manual_payout_settled",
             entityType: "GoFulfillmentSource",
             entityId: fresh.sourceId,
             details: { reference, source, amountKobo: String(fresh.amountKobo) },
@@ -420,7 +612,9 @@ export async function applyMarketerTransferOutcome({ reference, providerData, so
 
   if (TERMINAL_FAILURES.has(providerStatus)) {
     const reason = providerFailureReason(providerData);
-    await restoreFailedMarketerPayout(reference, providerStatus, reason);
+    await restoreFailedMarketerPayout(reference, providerStatus, reason, {
+      transferCode: providerData?.transfer_code,
+    });
     console.log(`💸 [MarketerAutoPayout] Transfer ${providerStatus} via ${source}: ${reference} — funds restored`);
     return { found: true, type: "marketer", outcome: "matched", providerStatus };
   }
@@ -436,11 +630,46 @@ export async function applyMarketerTransferOutcome({ reference, providerData, so
     return { found: true, type: "marketer", outcome: "matched", providerStatus };
   }
 
-  return { found: true, type: "marketer", outcome: "manual_review", providerStatus };
+  return markPayoutManualReview(entry, providerData, `Unrecognized Paystack transfer status: ${providerStatus}.`);
+}
+
+export async function verifyMarketerPayout(sourceId, entryId) {
+  await ensureGoFulfillmentSchema();
+  const entry = await prisma.goSourceLedgerEntry.findFirst({
+    where: {
+      id: String(entryId),
+      sourceId: String(sourceId),
+      entryType: { in: SOURCE_PAYOUT_TYPES },
+    },
+  });
+  if (!entry) throw Object.assign(new Error("Paystack payout ledger entry not found."), { statusCode: 404 });
+
+  let providerData;
+  try {
+    providerData = await verifyPaystackTransfer(entry.reference);
+  } catch (error) {
+    throw Object.assign(new Error("Could not verify this payout with Paystack. No ledger balance was changed."), {
+      statusCode: 502,
+      cause: error,
+    });
+  }
+  if (!providerData) {
+    throw Object.assign(new Error("Paystack returned no transfer record for this reference. No ledger balance was changed."), {
+      statusCode: 502,
+    });
+  }
+
+  const outcome = await applyMarketerTransferOutcome({
+    reference: entry.reference,
+    providerData,
+    source: "admin_manual",
+  });
+  const updatedEntry = await prisma.goSourceLedgerEntry.findUnique({ where: { id: entry.id } });
+  return { entry: updatedEntry, outcome };
 }
 
 /**
- * Reconciles stale processing marketer auto-payouts against Paystack Transfer Verify API.
+ * Reconciles stale Go source payouts against the Paystack Transfer Verify API.
  * Runs inside the 5-minute transfer reconciliation cron alongside Vendor & Rider reconciliation.
  */
 export async function reconcileStaleMarketerPayouts({ olderThanMinutes = 10, limit = 50 } = {}) {
@@ -448,7 +677,7 @@ export async function reconcileStaleMarketerPayouts({ olderThanMinutes = 10, lim
   const cutoff = new Date(Date.now() - olderThanMinutes * 60 * 1000);
   const rows = await prisma.goSourceLedgerEntry.findMany({
     where: {
-      entryType: "payout_auto",
+      entryType: { in: SOURCE_PAYOUT_TYPES },
       status: { in: ["pending", "processing"] },
       updatedAt: { lte: cutoff },
     },

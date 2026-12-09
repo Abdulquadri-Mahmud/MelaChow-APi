@@ -36,10 +36,12 @@ import { adminReconcileParcelPayment } from "../../services/go/parcel.service.js
 import {
   bulkAssignProductsToSource,
   getGoFinanceSummary,
+  listAllSourceLedger,
   listFulfillmentSources,
   listSourceLedger,
+  initiateSourcePayout,
   saveFulfillmentSource,
-  settleSourcePayout,
+  verifySourcePayout,
 } from "../../services/go/fulfillmentSource.service.js";
 import { triggerScheduledPayouts } from "../../jobs/scheduledPayout.job.js";
 
@@ -670,9 +672,23 @@ export const fulfillmentSourceLedger = async (req, res) => {
   } catch (error) { return fail(res, error); }
 };
 
-export const settleFulfillmentSourcePayout = async (req, res) => {
+export const goSourceLedger = async (req, res) => {
   try {
-    const data = await settleSourcePayout(req.admin, req.params.sourceId, req.body || {});
+    const data = await listAllSourceLedger(req.query || {});
+    return res.json({ success: true, ...operationsJson(data) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const initiateFulfillmentSourcePayout = async (req, res) => {
+  try {
+    const data = await initiateSourcePayout(req.admin, req.params.sourceId, req.body || {});
+    return res.json({ success: true, ...operationsJson(data) });
+  } catch (error) { return fail(res, error); }
+};
+
+export const verifyFulfillmentSourcePayout = async (req, res) => {
+  try {
+    const data = await verifySourcePayout(req.params.sourceId, req.params.entryId);
     return res.json({ success: true, ...operationsJson(data) });
   } catch (error) { return fail(res, error); }
 };

@@ -450,8 +450,8 @@ const enqueueMarketerPayouts = async (today, { triggeredByAdminId = null, trigge
             const hasActive = await prisma.goSourceLedgerEntry.findFirst({
                 where: {
                     sourceId: marketer.id,
-                    entryType: "payout_auto",
-                    status: { in: ["pending", "processing"] },
+                    entryType: { in: ["payout_auto", "payout_manual"] },
+                    status: { in: ["pending", "processing", "manual_review"] },
                 },
                 select: { id: true },
             });
