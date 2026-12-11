@@ -1,5 +1,6 @@
 import './config/env.js';   // Ã¢â€ Â MUST BE FIRST IMPORT
 import express from 'express';
+import compression from 'compression';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import mongoSanitize from 'express-mongo-sanitize';
@@ -160,6 +161,7 @@ const corsOptions = {
 };
 
 app.use(cors(corsOptions));
+app.use(compression({ threshold: 1024 }));
 
 // Reject browser cross-site writes while allowing packaged Capacitor & Tauri WebViews.
 // Android uses http(s)://localhost, iOS uses capacitor://localhost, Windows Tauri uses

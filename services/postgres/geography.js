@@ -105,3 +105,73 @@ export const getPostgisDistancesFromAddress = async ({ addressId, vendorIds }) =
   `);
   return new Map(rows.map((row) => [String(row.vendorId), Number(row.distanceMeters)]));
 };
+
+export const getPostgisNearbyVendorIds = async ({ addressId = null, lat = null, lng = null, radiusMeters = 15000 }) => {
+  if (!(await hasPostgis())) return null;
+  const parsedLat = Number(lat);
+  const parsedLng = Number(lng);
+  const hasCoords = Number.isFinite(parsedLat) && Number.isFinite(parsedLng);
+  if (!addressId && !hasCoords) return null;
+
+  try {
+    const rows = hasCoords
+      ? await prisma.$queryRaw(Prisma.sql`
+          SELECT v."id"::text AS "vendorId",
+                 CASE
+                   WHEN v."pickup_location" IS NOT NULL THEN ROUND(ST_Distance(
+                     v."pickup_location",
+                     ST_SetSRID(ST_MakePoint(${parsedLng}, ${parsedLat}), 4326)::geography
+                   ))::int
+                   ELSE NULL
+                 END AS "distanceMeters"
+          FROM "vendors" v
+          WHERE v."verified" = true
+            AND v."is_approved" = true
+            AND v."is_live" = true
+            AND v."active" = true
+            AND v."suspended" = false
+            AND v."deleted_at" IS NULL
+            AND (
+              v."pickup_location" IS NULL
+              OR ST_DWithin(
+                v."pickup_location",
+                ST_SetSRID(ST_MakePoint(${parsedLng}, ${parsedLat}), 4326)::geography,
+                ${Number(radiusMeters)}
+              )
+            )
+        `)
+      : await prisma.$queryRaw(Prisma.sql`
+          SELECT v."id"::text AS "vendorId",
+                 CASE
+                   WHEN v."pickup_location" IS NOT NULL AND a."location" IS NOT NULL THEN ROUND(ST_Distance(v."pickup_location", a."location"))::int
+                   ELSE NULL
+                 END AS "distanceMeters"
+          FROM "vendors" v
+          CROSS JOIN "user_addresses" a
+          WHERE a."id" = ${String(addressId)}::uuid
+            AND v."verified" = true
+            AND v."is_approved" = true
+            AND v."is_live" = true
+            AND v."active" = true
+            AND v."suspended" = false
+            AND v."deleted_at" IS NULL
+            AND (
+              a."location" IS NULL
+              OR v."pickup_location" IS NULL
+              OR ST_DWithin(v."pickup_location", a."location", ${Number(radiusMeters)})
+            )
+        `);
+    const vendorIds = [];
+    const distanceMap = new Map();
+    for (const row of rows) {
+      const vid = String(row.vendorId);
+      vendorIds.push(vid);
+      if (row.distanceMeters != null && Number.isFinite(Number(row.distanceMeters))) {
+        distanceMap.set(vid, Number(row.distanceMeters));
+      }
+    }
+    return { vendorIds, distanceMap };
+  } catch {
+    return null;
+  }
+};

@@ -1,6 +1,7 @@
 import prisma from "../../config/prisma.js";
 import { getGlobalDeliveryConfig, quoteVendorDelivery } from "../deliveryPricing.service.js";
 import { getPostgisDistancesFromAddress } from "./geography.js";
+import { safeRedisGet, safeRedisSet } from "../../config/redis.js";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -326,11 +327,13 @@ const listTaggedRecommendations = async ({ tags, vendorIds, sortField, limit }) 
     prisma.menuItem.findMany({
       where: baseMenuWhere(vendorIds),
       orderBy: { [sortField]: "desc" },
+      take: 30,
       include: menuInclude,
     }),
     prisma.comboItem.findMany({
       where: baseComboWhere(vendorIds),
       orderBy: { [sortField]: "desc" },
+      take: 20,
       include: comboInclude,
     }),
   ]);
@@ -391,7 +394,7 @@ const listTrendingNearby = async ({ city, vendorIds = [] }) => {
     const orders = await prisma.order.findMany({
       where: orderWhere,
       orderBy: { createdAt: "desc" },
-      take: 250,
+      take: 60,
       select: {
         items: {
           select: {
@@ -519,15 +522,41 @@ export const recommendationRepository = {
     }
 
     const weatherTags = getWeatherTags(weather);
-    const [timeOfDayRaw, underratedRaw, weatherBasedRaw, trendingNearbyRaw, budgetFriendlyRaw] = await Promise.all([
-      listTaggedRecommendations({ tags: timeContext.tags, vendorIds, sortField: "ratingCount", limit: 6 }),
-      listUnderratedRecommendations({ vendorIds }),
-      weatherTags.length
-        ? listTaggedRecommendations({ tags: weatherTags, vendorIds, sortField: "ratingCount", limit: 6 })
-        : Promise.resolve([]),
-      listTrendingNearby({ city: targetCity, vendorIds }),
-      listBudgetFriendly({ vendorIds }),
-    ]);
+    const cacheKey = `rec:raw:v1:${String(targetCity || "").toLowerCase()}:${String(targetState || "").toLowerCase()}:${timeContext.label}:${String(weather || "none").toLowerCase()}`;
+    let timeOfDayRaw = [];
+    let underratedRaw = [];
+    let weatherBasedRaw = [];
+    let trendingNearbyRaw = [];
+    let budgetFriendlyRaw = [];
+
+    const cachedRaw = await safeRedisGet(cacheKey);
+    let cacheHit = false;
+    if (cachedRaw) {
+      try {
+        const parsed = JSON.parse(cachedRaw);
+        if (parsed && Array.isArray(parsed.trendingNearbyRaw)) {
+          ({ timeOfDayRaw, underratedRaw, weatherBasedRaw, trendingNearbyRaw, budgetFriendlyRaw } = parsed);
+          cacheHit = true;
+        }
+      } catch {}
+    }
+
+    if (!cacheHit) {
+      [timeOfDayRaw, underratedRaw, weatherBasedRaw, trendingNearbyRaw, budgetFriendlyRaw] = await Promise.all([
+        listTaggedRecommendations({ tags: timeContext.tags, vendorIds, sortField: "ratingCount", limit: 6 }),
+        listUnderratedRecommendations({ vendorIds }),
+        weatherTags.length
+          ? listTaggedRecommendations({ tags: weatherTags, vendorIds, sortField: "ratingCount", limit: 6 })
+          : Promise.resolve([]),
+        listTrendingNearby({ city: targetCity, vendorIds }),
+        listBudgetFriendly({ vendorIds }),
+      ]);
+      void safeRedisSet(
+        cacheKey,
+        { timeOfDayRaw, underratedRaw, weatherBasedRaw, trendingNearbyRaw, budgetFriendlyRaw },
+        { EX: 180 }
+      );
+    }
 
     const deliveryContext = await buildVendorDeliveryContext({
       itemsLists: [timeOfDayRaw, underratedRaw, weatherBasedRaw, trendingNearbyRaw, budgetFriendlyRaw],

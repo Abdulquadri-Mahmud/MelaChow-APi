@@ -1,6 +1,6 @@
 import prisma from "../../config/prisma.js";
 import { getGlobalDeliveryConfig, quoteVendorDelivery } from "../deliveryPricing.service.js";
-import { getPostgisDistancesFromAddress } from "./geography.js";
+import { getPostgisDistancesFromAddress, getPostgisNearbyVendorIds } from "./geography.js";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const idOf = (row) => row?.legacyMongoId || row?.id;
@@ -57,13 +57,33 @@ export const nearbyVendorsRepository = {
       },
     };
 
+    const globalConfig = await getGlobalDeliveryConfig();
     let vendors = [];
+    let precomputedDistances = new Map();
     if (addressHasCoordinates) {
-      vendors = await prisma.vendor.findMany({
-        where: baseVendorWhere,
-        include: vendorInclude,
-        orderBy: [{ rating: "desc" }, { createdAt: "desc" }],
+      const discoveryMeters = Number(globalConfig.discoveryDistanceKm || 15) * 1000;
+      const postgisNearby = await getPostgisNearbyVendorIds({
+        addressId: savedHasCoords ? savedAddress?.id : null,
+        lat: address?.latitude,
+        lng: address?.longitude,
+        radiusMeters: discoveryMeters,
       });
+      if (postgisNearby) {
+        precomputedDistances = postgisNearby.distanceMap;
+        vendors = postgisNearby.vendorIds.length > 0
+          ? await prisma.vendor.findMany({
+              where: { ...baseVendorWhere, id: { in: postgisNearby.vendorIds } },
+              include: vendorInclude,
+              orderBy: [{ rating: "desc" }, { createdAt: "desc" }],
+            })
+          : [];
+      } else {
+        vendors = await prisma.vendor.findMany({
+          where: baseVendorWhere,
+          include: vendorInclude,
+          orderBy: [{ rating: "desc" }, { createdAt: "desc" }],
+        });
+      }
     } else {
       const trimmedCity = String(targetCity).trim();
       const normalizedStates = stateNames(targetState);
@@ -99,10 +119,11 @@ export const nearbyVendorsRepository = {
         });
       }
     }
-    const globalConfig = await getGlobalDeliveryConfig();
-    const postgisDistances = savedHasCoords && savedAddress?.id
-      ? await getPostgisDistancesFromAddress({ addressId: savedAddress.id, vendorIds: vendors.map((vendor) => vendor.id) })
-      : new Map();
+    const postgisDistances = precomputedDistances.size > 0
+      ? precomputedDistances
+      : savedHasCoords && savedAddress?.id
+        ? await getPostgisDistancesFromAddress({ addressId: savedAddress.id, vendorIds: vendors.map((vendor) => vendor.id) })
+        : new Map();
     const quotes = address ? await Promise.all(vendors.map((vendor) => quoteVendorDelivery({ vendor, address, checkout: false, globalConfig, estimatedDistanceMeters: postgisDistances.get(vendor.id) }))) : [];
     const quoteByVendor = new Map(quotes.map((quote) => [String(quote.vendorId), quote]));
     return vendors.map((vendor) => {
